@@ -78,7 +78,8 @@ first trips its rule, and the fix reports nothing.
 - orphan: an allocation made in the arguments of a call that can fail, or
   in an initializer before another, with no name to free it by.
 - cancel: an `Io` call's error dropped in a task's loop, so whoever
-  cancels the task waits for good, or a wait's returned as another error.
+  cancels the task waits for good, or a wait's returned as another error,
+  or any `Io` call's in a function whose error set leaves Canceled out.
 - fit: a number printed into a buffer too small for it, under
   `catch unreachable`.
 - alias: an anonymous initializer assigned to a place its own later
@@ -677,7 +678,8 @@ In a task's loop, an `Io` call whose error is dropped with `catch {}` or
 or one it calls. `error.Canceled` comes once, so the task runs on, and
 whoever cancels it waits for good. And in any function, a wait (`sleep`,
 `wait`, `waitTimeout`, `lock`) under `catch return error.X`, which hands
-the cancel on under another name.
+the cancel on under another name, and any `Io` call so handled in a
+function whose error set is written out without `error.Canceled`.
 
 ```zig
 fn start(io: std.Io) !std.Io.Future(void) {
