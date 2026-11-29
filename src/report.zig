@@ -14,7 +14,8 @@ const Writer = std.Io.Writer;
 pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone };
 
 /// Where a value made on the stack leaves the function that made it, or,
-/// for `outer_local`, the turn of the loop that made it.
+/// for `outer_local` and `branch_local`, the turn of the loop or the
+/// branch of the `if` that made it.
 pub const Sink = enum {
     @"return",
     field,
@@ -22,11 +23,14 @@ pub const Sink = enum {
     out_param,
     /// A local declared outside the loop whose capture it points into.
     outer_local,
+    /// A local that outlives the `if` whose capture it points into (#270).
+    branch_local,
 
     pub fn text(sink: Sink) []const u8 {
         return switch (sink) {
             .out_param => "out param",
             .outer_local => "outer local",
+            .branch_local => "branch local",
             else => @tagName(sink),
         };
     }
@@ -539,6 +543,9 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
     switch (finding.detail) {
         .escape => |e| switch (e.sink) {
             .outer_local => try w.print("{s} made here leaves its turn of the loop through local '{s}'", .{
+                e.what, e.local,
+            }),
+            .branch_local => try w.print("{s} made here leaves its branch of the if through local '{s}'", .{
                 e.what, e.local,
             }),
             else => try w.print("{s} made here leaves {s} through {s}", .{
