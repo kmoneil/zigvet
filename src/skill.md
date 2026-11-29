@@ -54,6 +54,8 @@ first trips its rule, and the fix reports nothing.
   call that can move them.
 - copy: a `std.Io.Writer` or `Reader` interface copied out of the struct
   it belongs to.
+- gone: a value read through after a statement before it in its block
+  released it (`s.destroy();`, then `s.id`).
 - refill: a place freed, then given new memory by something that can
   fail first.
 - owner: one allocation freed by two errdefers, the caller's and the
@@ -258,6 +260,49 @@ fn greet(gpa: Allocator) ![]u8 {
     const w = &aw.writer;
     try w.writeAll("hello");
     return aw.toOwnedSlice();
+}
+```
+
+### gone
+
+A value read through after a statement earlier in its block released
+it: `gpa.destroy(x)`, `gpa.free(x)`, `x.deinit(...)`, or a function of the
+file's own that destroys what it is handed. The memory is freed, so Debug
+reads what its allocator wrote over it, or faults, and a release build
+reads whatever was put there since, often the right value by luck.
+
+```zig
+const Stream = struct {
+    gpa: std.mem.Allocator,
+    id: u32,
+
+    fn destroy(s: *Stream) void {
+        s.gpa.destroy(s);
+    }
+};
+
+fn close(s: *Stream) u32 {
+    s.destroy();
+    return s.id;
+}
+```
+
+Read what is needed first, or release it after the last read.
+
+```zig
+const Stream = struct {
+    gpa: std.mem.Allocator,
+    id: u32,
+
+    fn destroy(s: *Stream) void {
+        s.gpa.destroy(s);
+    }
+};
+
+fn close(s: *Stream) u32 {
+    const id = s.id;
+    s.destroy();
+    return id;
 }
 ```
 

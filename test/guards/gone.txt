@@ -1,0 +1,40 @@
+# gone's guards: each what keeps a report out, and the edit that takes it
+# away. Run with scripts/guardcheck.sh; with any one of them gone, a test
+# must fail.
+file src/gone.zig
+
+== a deinit of a type the file does not show counts only for std's containers
+-            return if (isStdContainer(tree, type_expr)) .{ .call = call, .place = place } else null;
++            return if (isStdContainer(tree, type_expr) or true) .{ .call = call, .place = place } else null;
+
+== free or destroy on what names an allocator, handed what does not
+-        if (!allocatorLike(tree, receiver) or allocatorLike(tree, place)) return null;
++        if (false and (!allocatorLike(tree, receiver) or allocatorLike(tree, place))) return null;
+
+== a function that starts with self.* = undefined fills it in after
+-        if (!last or tree.nodeTag(lhs) != .deref or !isName(tree, rhs, "undefined")) return null;
++        if ((false and !last) or tree.nodeTag(lhs) != .deref or !isName(tree, rhs, "undefined")) return null;
+
+== a slice keeps its length and pointer in the local
+-            return same(tree, lhs, place) and !std.mem.eql(u8, name, "len") and !std.mem.eql(u8, name, "ptr");
++            return same(tree, lhs, place) and name.len > 0;
+
+== a store to all of the place, or to what holds it
+-        .assign => covers(tree, tree.nodeData(node).node_and_node[0], place),
++        .assign => false,
+
+== the taking of its address
+-        .address_of => covers(tree, tree.nodeData(node).node, place),
++        .address_of => false,
+
+== a release again is the double free other rules report
+-            return same(tree, operand, place);
++            return same(tree, operand, place) and false;
+
+== a deferred read
+-            if (tree.nodeTag(node) == .@"defer" or tree.nodeTag(node) == .@"errdefer") continue;
++            if (false) continue;
+
+== a nested function or type
+-            if (kept.isNested(tree.nodeTag(node))) continue;
++            if (false and kept.isNested(tree.nodeTag(node))) continue;
