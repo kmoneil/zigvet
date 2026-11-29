@@ -60,8 +60,8 @@ file src/escape.zig
 +            if (false and !try r.holdsParam(proto, f.value, param)) continue;
 
 == a capture declared after the local or in the value stored, not one the local is declared within (#270)
--                if (capture < site.since) return null;
-+                if (false and capture < site.since) return null;
+-                    if (capture < site.since) return null;
++                    if (false and capture < site.since) return null;
 
 == an if capture's pointer hint only for a local that outlives the branch (#270)
 -                if (sink != .branch_local) return otherwise;
@@ -70,3 +70,15 @@ file src/escape.zig
 == an if capture's pointer hint only on a place, not a call's result (#270)
 -                if (!isPlace(r.tree, input)) return hint_branch;
 +                if (false and !isPlace(r.tree, input)) return hint_branch;
+
+== a local of a block inside the one that declares the local stored to (#278)
+-                if (r.bindings.items[local].depth <= r.bindings.items[site.local.?].depth) return null;
++                if (false and r.bindings.items[local].depth <= r.bindings.items[site.local.?].depth) return null;
+
+== the local stored to, named after the block, not anything (#278)
+-            if (std.mem.eql(u8, tree.tokenSlice(token), binding.name)) return true;
++            if (true or std.mem.eql(u8, tree.tokenSlice(token), binding.name)) return true;
+
+== after the statement that holds the block, not another branch of it (#278)
+-        for (tree.lastToken(statement) + 1..tree.lastToken(outer)) |at| {
++        for (tree.lastToken(block.unwrap().?) + 1..tree.lastToken(outer)) |at| {

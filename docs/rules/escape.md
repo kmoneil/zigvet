@@ -143,6 +143,28 @@ only while nothing reuses its stack slot. Capturing by pointer,
 an `if` on a call's result has nothing that outlives it, so copy what it
 points at.
 
+A local declared in a block is gone at the block's `}` the same way
+([#278](https://github.com/kmoneil/zigvet/issues/278)). What points into
+its own memory is reported kept in a local of a block around it, through
+a labeled block's `break` or a store, when that local is named after the
+statement that holds the block:
+
+```zig
+const s = blk: {
+    var buf: [16]u8 = undefined;
+    break :blk std.fmt.bufPrint(&buf, "{d}", .{n}) catch "";
+};
+```
+
+`s` points into `buf`, whose scope ended with the block. It works today
+because Zig gives every local its own stack slot, and the standard
+library writes it too (`Thread.setName`), but the language promises
+nothing past the `}`. Declare the buffer in the block of what points into
+it, or copy what it points at. Not reported: the outer local named only
+inside the block, or only in another branch of the `if` or `switch` the
+block is one of; and the next turn of a loop around the block that reads
+it, which is not followed.
+
 Not reported: the same passed to a call, such as
 `try map.put(gpa, topic.name.slice(), at)`, which is wrong or right by what
 the callee keeps (a `StringHashMap` keeps the key, a `BufMap` copies it);
@@ -223,7 +245,9 @@ path:line:col: escape: <what> made here leaves <function> through <return | fiel
 or, for a loop's capture stored to a local declared outside the loop,
 `<what> made here leaves its turn of the loop through local '<name>'`, and
 for an `if`'s capture kept in a local that outlives the `if`,
-`<what> made here leaves its branch of the if through local '<name>'`.
+`<what> made here leaves its branch of the if through local '<name>'`, and
+for a block's own local kept in a local of a block around it,
+`<what> made here leaves its block through local '<name>'`.
 
 ## Found in real code
 

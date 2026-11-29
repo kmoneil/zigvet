@@ -56,6 +56,13 @@
 //! loop or the `if`, or one whose initializer is the `if` (`const text = if
 //! (said) |g| g.buf[0..g.len] else "";`). A store through a pointer capture
 //! is a store into what its loop or `if` walks.
+//!
+//! A local declared in a block is gone at the block's `}` the same way
+//! (#278): what points into its own memory, kept in a local of a block
+//! around it, through a labeled block's `break` or a store, is reported
+//! when that local is named after the statement that holds the block, in
+//! the block that declares it. Named only inside, or only in another
+//! branch of the `if` or `switch` the block is one of, it is not.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -128,6 +135,7 @@ const hint_storage = "return the value itself, have the caller pass in the memor
 const hint_storage_comptime = hint_storage ++ "; if it only runs at compile time, say so with `return comptime blk: { ... }`";
 const hint_turn = "copy what it points at, or use it only within the turn";
 const hint_branch = "copy what it points at, or use it only within the if";
+const hint_block = "declare it in the block of what points into it, or copy what it points at";
 const hint_allocator = "allocate what leaves with the caller's allocator, and use this one only for what is dropped before returning";
 
 const Rule = struct {
@@ -173,6 +181,9 @@ const Rule = struct {
     deferred_resets: std.StringHashMapUnmanaged(void) = .empty,
     reported: std.AutoHashMapUnmanaged(struct { Ast.TokenIndex, Sink }, void) = .empty,
     comptime_depth: u32 = 0,
+    /// The blocks the walk is in, innermost last, for each local's `depth`
+    /// and `block` (#278).
+    blocks: std.ArrayList(Node.Index) = .empty,
     /// Whether the function has a comptime parameter, as one only ever run
     /// at compile time always does: its storage hint names that fix too.
     comptime_params: bool = false,
@@ -277,6 +288,7 @@ const Rule = struct {
         r.deferred_resets.clearRetainingCapacity();
         r.reported.clearRetainingCapacity();
         r.comptime_depth = 0;
+        r.blocks.clearRetainingCapacity();
         r.comptime_params = false;
 
         var params = proto.iterate(tree);
@@ -310,7 +322,7 @@ const Rule = struct {
                 if (gop.found_existing) continue;
                 try r.findings.append(r.arena, .{
                     .offset = tree.tokenStart(source.token),
-                    .hint = if (source.capture) |capture| try r.captureHint(capture, sink, source.hint) else source.hint,
+                    .hint = if (source.capture) |capture| try r.captureHint(capture, sink, source.hint) else if (sink == .block_local) hint_block else source.hint,
                     .detail = .{ .escape = .{
                         .what = source.what,
                         .function = r.function_name,
@@ -331,11 +343,17 @@ const Rule = struct {
             // is, and only when it is declared after the local, in scope at
             // the store, or in the value stored.
             .outer_local => {
-                const capture = source.capture orelse return null;
-                if (capture < site.since) return null;
-                return if (r.bindings.items[capture].copy == .@"if") .branch_local else .outer_local;
+                if (source.capture) |capture| {
+                    if (capture < site.since) return null;
+                    return if (r.bindings.items[capture].copy == .@"if") .branch_local else .outer_local;
+                }
+                // A local of a block inside the one that declares the
+                // local stored to, which is read after that block (#278).
+                const local = source.local orelse return null;
+                if (r.bindings.items[local].depth <= r.bindings.items[site.local.?].depth) return null;
+                return if (r.namedAfter(site.local.?, r.bindings.items[local].block)) .block_local else null;
             },
-            .branch_local => unreachable,
+            .branch_local, .block_local => unreachable,
             // A named local stored outward is often deliberate: a context
             // pointer for the length of a call, a thread's `current`, `argv`
             // just before `execve`. A temporary stored outward never is, nor
@@ -343,6 +361,28 @@ const Rule = struct {
             // Returned, all are wrong.
             else => return if (!source.temporary and source.capture == null) null else site.sink,
         }
+    }
+
+    /// Whether binding `index`, a local, is named after the statement
+    /// that holds `block` ends, within the block that declares it: the
+    /// value stored in it is read once what it points into is gone. After
+    /// the statement, not the block, so as not to count another branch of
+    /// the `if` or `switch` the block is one of. Zig allows no shadowing,
+    /// so its name there is it.
+    fn namedAfter(r: *const Rule, index: u32, block: Node.OptionalIndex) bool {
+        const tree = r.tree;
+        const binding = r.bindings.items[index];
+        const outer = binding.block.unwrap() orelse return true;
+        var statement = block.unwrap() orelse return true;
+        while (r.types.parents[@backingInt(statement)].unwrap()) |parent| : (statement = parent) {
+            if (parent == outer) break;
+        } else return true;
+        for (tree.lastToken(statement) + 1..tree.lastToken(outer)) |at| {
+            const token: Ast.TokenIndex = @intCast(at);
+            if (tree.tokenTag(token) != .identifier or tree.tokenTag(token - 1) == .period) continue;
+            if (std.mem.eql(u8, tree.tokenSlice(token), binding.name)) return true;
+        }
+        return false;
     }
 
     // Pass one: scopes, bindings and sinks.
@@ -388,6 +428,8 @@ const Rule = struct {
 
             .block, .block_semicolon, .block_two, .block_two_semicolon => {
                 const outer = r.scope.items.len;
+                try r.blocks.append(r.arena, node);
+                defer _ = r.blocks.pop();
                 try r.walkChildren(node);
                 r.scope.shrinkRetainingCapacity(outer);
             },
@@ -531,6 +573,8 @@ const Rule = struct {
     fn declare(r: *Rule, binding: Binding) Allocator.Error!void {
         var b = binding;
         b.is_comptime = b.is_comptime or r.comptime_depth > 0;
+        b.depth = @intCast(r.blocks.items.len);
+        b.block = if (r.blocks.items.len > 0) r.blocks.items[r.blocks.items.len - 1].toOptional() else .none;
         try r.scope.append(r.arena, @intCast(r.bindings.items.len));
         try r.bindings.append(r.arena, b);
     }
@@ -658,29 +702,31 @@ const Rule = struct {
         return p.storage == storage;
     }
 
-    /// Whether a capture held by value in a loop or an `if`, declared after
-    /// binding `index`, is in scope, or was declared at binding `from` or
-    /// after: a store to `index` from there outlives the capture's turn or
-    /// branch.
+    /// Whether something gone before binding `index` is in scope, or was
+    /// declared at binding `from` or after: a capture held by value in a
+    /// loop or an `if`, declared after `index`, or a local of a block inside
+    /// the one that declares `index` (#278). A store to `index` from there
+    /// outlives it.
     fn capturedSince(r: *const Rule, index: u32, from: u32) bool {
         if (r.copiedSince(from)) return true;
+        const depth = r.bindings.items[index].depth;
         // Scope holds binding indices in the order they were declared.
         var i = r.scope.items.len;
         while (i > 0) {
             i -= 1;
-            const later = r.scope.items[i];
-            if (later <= index) return false;
-            if (r.bindings.items[later].copy != .other) return true;
+            const later = r.bindings.items[r.scope.items[i]];
+            if (r.scope.items[i] <= index) return false;
+            if (later.copy != .other or (later.kind == .local and later.depth > depth)) return true;
         }
         return false;
     }
 
-    /// Whether a capture held by value in a loop or an `if` was declared
-    /// at binding `from` or after: within an expression walked since, and
-    /// out of scope again at its end.
+    /// Whether a capture held by value in a loop or an `if`, or a local,
+    /// was declared at binding `from` or after: within an expression
+    /// walked since, and out of scope again at its end.
     fn copiedSince(r: *const Rule, from: u32) bool {
         for (r.bindings.items[from..]) |binding| {
-            if (binding.copy != .other) return true;
+            if (binding.copy != .other or binding.kind == .local) return true;
         }
         return false;
     }
@@ -883,6 +929,9 @@ const Rule = struct {
         /// The capture held by value in a loop or an `if` that it points
         /// into: a copy gone with its turn or branch.
         capture: ?u32 = null,
+        /// The local whose own memory it points into: gone at the end of
+        /// its block, before a local of an outer block (#278).
+        local: ?u32 = null,
         /// The field of the value that holds the pointer, when a call's
         /// result holds it in one (`carriedField`): `headers` of
         /// `parse(bytes, &buf)`, whose result holds `headers_buf[0..n]`
@@ -1656,6 +1705,7 @@ const Rule = struct {
             .hint = r.storageHint(),
             .temporary = false,
             .capture = if (binding.copy != .other) index else null,
+            .local = if (binding.kind == .local) index else null,
         };
     }
 
@@ -2046,6 +2096,10 @@ const Binding = struct {
     /// made for one turn, or for the if's branch. `.other` for anything
     /// else.
     copy: Captor = .other,
+    /// How many blocks deep in the function it is declared, and the
+    /// innermost of them (#278).
+    depth: u16 = 0,
+    block: Node.OptionalIndex = .none,
 
     const Kind = enum { local, parameter, capture };
 };
@@ -2446,7 +2500,9 @@ fn expectEscapes(source: [:0]const u8, expected: []const u8) !void {
     for (findings.items) |finding| {
         const loc = report.location(tree.source, finding.offset);
         const e = finding.detail.escape;
-        if (e.sink == .branch_local) {
+        if (e.sink == .block_local) {
+            try out.writer.print("{d}:{d} {s} -> a block in {s} through local '{s}'\n", .{ loc.line + 1, loc.column + 1, e.what, e.function, e.local });
+        } else if (e.sink == .branch_local) {
             try out.writer.print("{d}:{d} {s} -> an if in {s} through local '{s}'\n", .{ loc.line + 1, loc.column + 1, e.what, e.function, e.local });
         } else if (e.sink == .outer_local) {
             try out.writer.print("{d}:{d} {s} -> a loop in {s} through local '{s}'\n", .{ loc.line + 1, loc.column + 1, e.what, e.function, e.local });
@@ -3090,6 +3146,32 @@ test "a capture held by value in an if or a while on an optional is a copy (#270
         \\13:71 slice of a field of capture 'g' -> an if in errorUnion through local 'text'
         \\14:88 slice of a field of capture 'g' -> an if in tried through local 'text'
         \\15:74 address of capture 's' -> an if in address through local 'info'
+        \\
+    );
+}
+
+test "a block's own local, kept past the block in a local of an outer one (#278)" {
+    try expectEscapes(
+        \\fn labeled(n: u8) usize { const s = blk: { var buf: [16]u8 = undefined; break :blk std.fmt.bufPrint(&buf, "{d}", .{n}) catch ""; }; return s.len; }
+        \\fn plain(n: u8) usize { var s: []const u8 = ""; { var buf: [16]u8 = undefined; s = std.fmt.bufPrint(&buf, "{d}", .{n}) catch ""; } return s.len; }
+        \\fn inIf(c: bool, n: u8) usize { var s: []const u8 = ""; if (c) { var buf: [4]u8 = .{ n, n, n, n }; s = buf[0..]; } return s.len; }
+        \\fn perTurn(xs: []const u8) u8 { var last: *const u8 = &xs[0]; for (xs) |x| { var y: u8 = x; last = &y; } return last.*; }
+        \\fn arrayInit(n: u8) usize { const s = blk: { const a = [_]u8{ n, n }; break :blk a[0..]; }; return s.len; }
+        \\fn same(n: u8) usize { var buf: [16]u8 = undefined; const s = std.fmt.bufPrint(&buf, "{d}", .{n}) catch ""; return s.len; }
+        \\fn inner(n: u8) usize { var total: usize = 0; { var buf: [4]u8 = .{ n, n, n, n }; const s = buf[0..]; total += s.len; } return total; }
+        \\fn outerBuf(n: u8) usize { var buf: [4]u8 = .{ n, n, n, n }; const s = blk: { break :blk buf[0..]; }; return s.len; }
+        \\fn copied(n: u8) u8 { const v = blk: { var buf: [4]u8 = .{ n, n, n, n }; break :blk buf[0]; }; return v; }
+        \\fn literal() usize { const s = blk: { const a = [_]u8{ 1, 2 }; break :blk a[0..]; }; return s.len; }
+        \\fn sameBlock(n: u8) usize { var s: []const u8 = ""; var buf: [4]u8 = .{ n, n, n, n }; s = buf[0..]; return s.len; }
+        \\fn onlyInside(n: u8) usize { var s: []const u8 = ""; var total: usize = 0; { var buf: [4]u8 = .{ n, n, n, n }; s = buf[0..]; total += s.len; } return total; }
+        \\fn otherLocal(n: u8) usize { var outer: [4]u8 = .{ n, n, n, n }; var s: []const u8 = ""; { var tmp: u8 = n; tmp += 1; s = outer[0..tmp]; } return s.len; }
+        \\fn elseBranch(c: bool, n: u8) usize { var opts: Opts = .{}; const r = if (c) blk: { var m: u8 = n; opts.p = &m; break :blk use(opts); } else use(opts); return r; }
+    ,
+        \\1:101 address of local 'buf' -> a block in labeled through local 's'
+        \\2:101 address of local 'buf' -> a block in plain through local 's'
+        \\3:104 slice of local 'buf' -> a block in inIf through local 's'
+        \\4:100 address of local 'y' -> a block in perTurn through local 'last'
+        \\5:82 slice of local 'a' -> a block in arrayInit through local 's'
         \\
     );
 }
