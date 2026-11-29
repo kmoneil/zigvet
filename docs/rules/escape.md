@@ -60,9 +60,13 @@ Leaving the function:
   holds it (`whole[i]` of `const whole = [_][]const T{ &.{}, &.{f()} };`),
   a `std` call that returns part of its argument
   (`std.fmt.bufPrint(&buf, ...)`, `std.mem.trim(u8, &buf, " ")`), a `std`
-  reader or writer made over it (`file.writer(io, &buf)`), memory from an
+  reader or writer made over it (`file.writer(io, &buf)`), or what its
+  `buffered()` returns (`var w: std.Io.Writer = .fixed(&buf); ...
+  return w.buffered();`), memory from an
   allocator made over it (below), or one of the file's own that does, such as `return id.slice();` with `id` held by
   value and `fn slice(self: *const Id) []const u8 { return self.bytes[0..self.len]; }`,
+  or `return part(&buf);` with `fn part(bytes: []const u8) []const u8 {
+  return bytes[1..]; }`,
   or one of the file's own whose result holds a copy of the argument, such
   as `return ctx.render(.{ .errors = &errs });` with a `render` that copies
   its `params` into memory its result points at, or `return buffer.reader();`
@@ -137,23 +141,33 @@ writers: `fixed`, `init` and `initStreaming` through a `Writer` or a
 `.fixed(&buf)` in a file that declares no `fixed` of its own, and the
 `writer`, `reader`, `writerStreaming` and `readerStreaming` methods of a
 file or a stream (`file.writer(io, &buf)`), when the file declares no
-method of that name for the receiver's type. A store into a field of a
+method of that name for the receiver's type; and as returning part of that
+buffer, `buffered()` called on a local made with one of these, on its
+`interface` (`fw.interface.buffered()`), or on a local pointing at either
+(`const w = &fw.interface;`). A store into a field of a
 local counts only for a local held by value, through as many fields as
 the file's types show held by value, and into an element only for a local
 array: a store through a local pointer is a store outward, as one through
 a parameter is.
 One of the file's own functions returns part of an argument when it
 returns, directly, a slice of an array that a pointer parameter points at
-or the address of one of its fields. Its result holds a copy of an
-argument when it holds the parameter in a field or element of what it
-returns (`return .{ .config = config };`), or in a local it returns or
-holds so, at the local's declaration, in a field of it, or through it
-(`p.* = params;`). A method's receiver is such an argument too: taken by
-pointer, it stands for the address of a binding held by value, or where a
-pointer binding points; taken by value, for what the receiver holds. Not
-followed: a parameter returned whole, maybe through a cast, whose argument
-may be a function's address (so not a `self` returned for chaining); and a
-function declared in another file. A type is known only when the file
+or the address of one of its fields, or a slice or a many-item pointer
+parameter, sliced or whole (`return bytes[1..];`)
+([#257](https://github.com/kmoneil/zigvet/issues/257)). Its result holds a
+copy of an argument when it holds the parameter, or a slice of one that
+points where the argument does (`.{ .bytes = bytes[1..] }`), in a field or
+element of what it returns (`return .{ .config = config };`), or in a
+local it returns or holds so, at the local's declaration, in a field of
+it, or through it (`p.* = params;`). A method's receiver is such an
+argument too: taken by pointer, it stands for the address of a binding
+held by value, or where a pointer binding points; taken by value, for what
+the receiver holds. When one field of the result holds the argument
+(`head.headers = headers_buf[0..n]; return head;`), a local the caller
+keeps the result in, and stores that field of after, no longer holds it:
+`var out = h; out.headers = kept[0..n]; return out;` is not reported. Not
+followed: a pointer to one value returned whole, maybe through a cast,
+whose argument may be a function's address (so not a `self` returned for
+chaining); and a function declared in another file. A type is known only when the file
 declares it, by name or as `@This()`, and a method only through its
 receiver's written type: `const p = &id; return p.slice();` is not
 followed, `const p: *const Id = &id;` is. A function whose

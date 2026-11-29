@@ -34,3 +34,27 @@ file src/escape.zig
 == only std's allocators over a buffer
 -    if (std.mem.eql(u8, type_name, "FixedBufferAllocator") or std.mem.eql(u8, type_name, "BufferFirstAllocator")) return .buffer;
 +    if (true or std.mem.eql(u8, type_name, "FixedBufferAllocator") or std.mem.eql(u8, type_name, "BufferFirstAllocator")) return .buffer;
+
+== a pointer to one value returned whole may be a function's address (#257)
+-            .one, .c => null,
++            .one, .c => index,
+
+== a field of the result stored to after the value it held (#257)
+-            if (store.binding != index or store.at <= tree.lastToken(value)) continue;
++            if (store.binding != index) continue;
+
+== the field stored to is the one that held the pointer (#257)
+-            if (std.mem.eql(u8, store.field, field)) return true;
++            if (true or std.mem.eql(u8, store.field, field)) return true;
+
+== a value wrapped in an initializer holds it in a field of its own (#257)
+-        for (wholes.items) |whole| if (isInit(tree.nodeTag(whole))) return false;
++        for (wholes.items) |whole| if (false and isInit(tree.nodeTag(whole))) return false;
+
+== one field of the result holds the parameter, not two (#257)
+-            if (found) |name| if (!std.mem.eql(u8, name, f.name)) return null;
++            if (found) |name| if (false and !std.mem.eql(u8, name, f.name)) return null;
+
+== only a field whose value is the parameter holds it (#257)
+-            if (!try r.holdsParam(proto, f.value, param)) continue;
++            if (false and !try r.holdsParam(proto, f.value, param)) continue;
