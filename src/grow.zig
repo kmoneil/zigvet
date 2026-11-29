@@ -50,7 +50,9 @@
 //! Not reported: the `AssumeCapacity` calls, which cannot move anything; a
 //! use in another branch of the `if` or another prong of the `switch` the
 //! call is in, or after a `continue` to a loop the local is declared in,
-//! which takes it again; a call that comes, on every path from the
+//! which takes it again; a call a `return` holds, after which nothing runs,
+//! and a use in the condition of a loop a `break` after the call leaves
+//! (#279); a call that comes, on every path from the
 //! pointer, after the list or map, or what holds it, is stored again
 //! (`s.list = saved;`, `list.* = .empty;`), which grows what was stored; a
 //! pointer taken again before the use; a length, or `found_existing` or
@@ -125,6 +127,11 @@ const Watch = struct {
     scope: Node.Index,
     loop: bool,
 };
+
+/// What the statements after a moving call say of a pointer watched:
+/// found or ruled out, a jump to a loop or block the path goes on after, or
+/// nothing, the path going on after their block.
+const Following = union(enum) { decided: bool, jump: Node.Index, on };
 
 /// A method that grows a list field, and the call in it that does.
 const Grower = struct { method: Node.Index, call: Node.Index };
@@ -378,15 +385,20 @@ const Rule = struct {
         const parents = (try r.lazyTypes()).parents;
         var child = call;
         var up = parents[@backingInt(call)].unwrap();
+        // Where a `break` or `continue` goes on from: the loop or block it
+        // leaves, whose parent the climb takes next (#279).
+        var jumped: ?Node.Index = null;
         climb: while (up) |parent| : ({
-            child = parent;
-            up = parents[@backingInt(parent)].unwrap();
+            child = jumped orelse parent;
+            up = parents[@backingInt(child)].unwrap();
+            jumped = null;
         }) {
             // The end of the loop's body: the next turn.
             if (watch.loop and parent == watch.scope) return child == tree.fullFor(parent).?.ast.then_expr;
             if (kept.isNested(tree.nodeTag(parent))) return false;
             switch (tree.nodeTag(parent)) {
-                .fn_decl, .test_decl => return false,
+                // The call is in the `return`: the function leaves (#279).
+                .fn_decl, .test_decl, .@"return" => return false,
                 .while_simple, .while_cont, .@"while", .for_simple, .@"for" => {
                     // The next turn of a loop around the call, declared
                     // after the pointer: it may read it again.
@@ -398,28 +410,51 @@ const Rule = struct {
             var buffer: [2]Node.Index = undefined;
             const statements = tree.blockStatements(&buffer, parent) orelse continue;
             const at = std.mem.findScalar(Node.Index, statements, child) orelse return false;
-            for (statements[at + 1 ..]) |next| {
-                if (assigns(tree, next, watch.name)) return false;
-                if (uses(tree, next, watch.name)) return true;
-                switch (tree.nodeTag(next)) {
-                    .@"return" => return false,
-                    .@"break", .@"continue" => {
-                        const target = jumpTarget(tree, parents, next) orelse return false;
-                        const again = tree.nodeTag(next) == .@"continue";
-                        if (watch.loop and target == watch.scope) return again;
-                        if (!inside(parents, target, watch.scope)) return false;
-                        if (again and !watch.loop and uses(tree, target, watch.name)) return true;
-                        // On after the loop or block it leaves.
-                        child = target;
-                        up = parents[@backingInt(target)].unwrap();
-                        continue :climb;
-                    },
-                    else => {},
-                }
+            switch (try r.following(statements[at + 1 ..], watch)) {
+                .decided => |found| return found,
+                // On after the loop or block it leaves.
+                .jump => |target| {
+                    jumped = target;
+                    continue :climb;
+                },
+                .on => {},
             }
             if (!watch.loop and parent == watch.scope) return false;
         }
         return false;
+    }
+
+    /// What the statements after a moving call, in its block, say of
+    /// `watch`: found or ruled out, a `break` or `continue` to a loop or
+    /// block inside the pointer's scope that the path goes on after, or
+    /// nothing, the path going on after the block.
+    fn following(r: *Rule, statements: []const Node.Index, watch: Watch) Allocator.Error!Following {
+        const tree = r.tree;
+        for (statements) |next| {
+            if (assigns(tree, next, watch.name)) return .{ .decided = false };
+            if (uses(tree, next, watch.name)) return .{ .decided = true };
+            switch (tree.nodeTag(next)) {
+                .@"return" => return .{ .decided = false },
+                .@"break", .@"continue" => return r.afterJump(next, watch),
+                else => {},
+            }
+        }
+        return .on;
+    }
+
+    /// What `jump`, a `break` or `continue` after a moving call, says of
+    /// `watch`: the next turn of the `for` watched, or of a loop around
+    /// the call that uses the pointer, a path leaving the pointer's
+    /// scope, or the loop or block the path goes on after.
+    fn afterJump(r: *Rule, jump: Node.Index, watch: Watch) Allocator.Error!Following {
+        const tree = r.tree;
+        const parents = (try r.lazyTypes()).parents;
+        const target = jumpTarget(tree, parents, jump) orelse return .{ .decided = false };
+        const again = tree.nodeTag(jump) == .@"continue";
+        if (watch.loop and target == watch.scope) return .{ .decided = again };
+        if (!inside(parents, target, watch.scope)) return .{ .decided = false };
+        if (again and !watch.loop and uses(tree, target, watch.name)) return .{ .decided = true };
+        return .{ .jump = target };
     }
 
     /// Methods of `container` that hand out a slice of a list field's
@@ -1107,6 +1142,24 @@ test "reported: the list stored again on some paths only, after the call, or ano
         \\2:86 s.list.append `s.list.items` p
         \\3:101 s.list.append `s.list.items` p
         \\4:95 s.list.append `s.list.items` p
+        \\
+    );
+}
+
+test "not reported: a break that leaves the loop before the pointer is read again, a call a return holds (#279)" {
+    try expectGrow(
+        \\fn descend(gpa: Allocator, frames: *std.ArrayList(Frame)) !void { while (frames.items.len > 0) { const frame = &frames.items[frames.items.len - 1]; var down = false; while (frame.item < 4) { frame.item += 1; try frames.append(gpa, .{ .item = 0 }); down = true; break; } if (down) continue; _ = frames.pop(); } }
+        \\fn find(gpa: Allocator, list: *std.ArrayList(u32), key: u32) !void { for (list.items) |e| { if (e == key) return try list.append(gpa, e); } }
+    , "");
+}
+
+test "reported: a use after the loop a break leaves, a use in the return after the call (#279)" {
+    try expectGrow(
+        \\fn after(gpa: Allocator, list: *std.ArrayList(u32)) !void { const p = &list.items[0]; while (true) { try list.append(gpa, 1); break; } p.* = 1; }
+        \\fn returned(gpa: Allocator, list: *std.ArrayList(u32)) !u32 { const p = &list.items[0]; try list.append(gpa, 1); return p.*; }
+    ,
+        \\1:106 list.append `list.items` p
+        \\2:93 list.append `list.items` p
         \\
     );
 }
