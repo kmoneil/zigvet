@@ -48,7 +48,12 @@ Made on the stack, and not comptime-known:
   through as many fields held by value as its types show
   (`t.name.bytes[0..]` with `t: Topic` and `name: Name`). A `for` loop's
   capture held by value has the type of an element of its input when the
-  function writes the input's type (`topics: []const Topic`).
+  function writes the input's type (`topics: []const Topic`), and an `if`
+  or `while` capture held by value the payload of its condition's type:
+  the optional or error union a binding or field is declared with
+  (`said: ?Said`), or that a function of the file's own returns, called in
+  the condition or in the initializer of a local written without a type
+  (`const said = lastSaid(flag);`).
 
 Leaving the function:
 
@@ -73,8 +78,8 @@ Leaving the function:
   with a `reader` that returns `.{ .buffer = self }`;
 - stored through a parameter (`self.items = ...`, `out.* = ...`), through a
   pointer capture of what one points at (`for (into) |*out| out.* = ...`),
-  or to a container-level variable. Stores report temporaries and loop
-  captures only (below): a named local stored outward is usually
+  or to a container-level variable. Stores report temporaries and the
+  captures of loops and `if`s only (below): a named local stored outward is usually
   deliberate (a context pointer for the length of a call, a thread's
   `current`), and a store a `defer` undoes is not reported at all.
 
@@ -118,11 +123,32 @@ for (topics) |topic| last = topic.name.slice();
 ```
 
 Capturing by pointer, `|*topic|`, points into what the loop walks instead.
+A `while` on an optional makes the same copy for each turn.
+
+A capture held by value in an `if` on an optional or error union is the
+if's own copy of the payload, gone with the `if`
+([#270](https://github.com/kmoneil/zigvet/issues/270)). What points into
+it is reported where a loop's capture is, and also kept in a local that
+outlives the `if`: one declared before it, or one the `if` initializes:
+
+```zig
+const said = lastSaid(flag);
+const text = if (said) |g| g.buf[0..g.len] else "";
+```
+
+`text` points into `g`, not into `said`: the two have different addresses,
+in Debug and in ReleaseFast, and the code reads a dead copy that works
+only while nothing reuses its stack slot. Capturing by pointer,
+`if (said) |*g|`, points into `said` instead, when `said` outlives the use;
+an `if` on a call's result has nothing that outlives it, so copy what it
+points at.
+
 Not reported: the same passed to a call, such as
 `try map.put(gpa, topic.name.slice(), at)`, which is wrong or right by what
 the callee keeps (a `StringHashMap` keeps the key, a `BufMap` copies it);
-and a capture whose type is declared in another file or made by a type
-function (`name: Small(249)`), whose fields the file cannot show.
+what points into a capture used only inside its branch or turn; and a
+capture whose type is declared in another file or made by a type function
+(`name: Small(249)`), whose fields the file cannot show.
 
 Comptime-known memory is static and never reported: literals, `comptime`
 expressions, container-level declarations, `comptime` parameters, and calls
@@ -195,7 +221,9 @@ path:line:col: escape: <what> made here leaves <function> through <return | fiel
 ```
 
 or, for a loop's capture stored to a local declared outside the loop,
-`<what> made here leaves its turn of the loop through local '<name>'`.
+`<what> made here leaves its turn of the loop through local '<name>'`, and
+for an `if`'s capture kept in a local that outlives the `if`,
+`<what> made here leaves its branch of the if through local '<name>'`.
 
 ## Found in real code
 

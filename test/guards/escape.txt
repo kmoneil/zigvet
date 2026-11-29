@@ -58,3 +58,15 @@ file src/escape.zig
 == only a field whose value is the parameter holds it (#257)
 -            if (!try r.holdsParam(proto, f.value, param)) continue;
 +            if (false and !try r.holdsParam(proto, f.value, param)) continue;
+
+== a capture declared after the local or in the value stored, not one the local is declared within (#270)
+-                if (capture < site.since) return null;
++                if (false and capture < site.since) return null;
+
+== an if capture's pointer hint only for a local that outlives the branch (#270)
+-                if (sink != .branch_local) return otherwise;
++                if (false and sink != .branch_local) return otherwise;
+
+== an if capture's pointer hint only on a place, not a call's result (#270)
+-                if (!isPlace(r.tree, input)) return hint_branch;
++                if (false and !isPlace(r.tree, input)) return hint_branch;

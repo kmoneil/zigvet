@@ -28,7 +28,11 @@
 //! `[8]u8`, and not when it is a slice, which points elsewhere. Fields held
 //! by value are followed as deep as the file's types show them
 //! (`t.name.bytes`), and a `for` loop's capture held by value has the type
-//! of an element of its input, when the file writes that input's type.
+//! of an element of its input, when the file writes that input's type. An
+//! `if` or `while` capture held by value has the payload of its condition's
+//! type: the optional or error union a binding or field is declared with,
+//! or that a function of the file's own returns, called in the condition or
+//! in the initializer of a local declared without a type.
 //!
 //! Comptime-known memory is static, so `&.{"literal"}` is fine and
 //! `&.{f()}` is not: a call is evaluated at run time unless it is under
@@ -46,10 +50,12 @@
 //! to a container-level variable, only a temporary (`&.{...}`, `&f()`) is:
 //! a named local stored outward is usually deliberate and bounded by the
 //! call, and a store a `defer` undoes is not reported at all. A capture held
-//! by value in a loop is the exception: it is a copy made for one turn, so
-//! what points into it is reported stored outward, and stored to a local
-//! declared outside the loop. A store through a pointer capture is a store
-//! into what its loop or `if` walks.
+//! by value in a loop or an `if` is the exception: it is a copy made for one
+//! turn, or for the if's branch, so what points into it is reported stored
+//! outward, and kept in a local that outlives it: one declared outside the
+//! loop or the `if`, or one whose initializer is the `if` (`const text = if
+//! (said) |g| g.buf[0..g.len] else "";`). A store through a pointer capture
+//! is a store into what its loop or `if` walks.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -66,6 +72,7 @@ const Types = types.Types;
 const elementOf = types.elementOf;
 const fieldType = types.fieldType;
 const memberFn = types.memberFn;
+const payload = types.payload;
 const pointee = types.pointee;
 
 /// Appends a finding for every escape in `tree`. Everything, findings
@@ -120,6 +127,7 @@ const hint_literal = "make it comptime-known (`comptime` on the runtime elements
 const hint_storage = "return the value itself, have the caller pass in the memory, or allocate it";
 const hint_storage_comptime = hint_storage ++ "; if it only runs at compile time, say so with `return comptime blk: { ... }`";
 const hint_turn = "copy what it points at, or use it only within the turn";
+const hint_branch = "copy what it points at, or use it only within the if";
 const hint_allocator = "allocate what leaves with the caller's allocator, and use this one only for what is dropped before returning";
 
 const Rule = struct {
@@ -297,35 +305,43 @@ const Rule = struct {
             try r.leaves(site.value, &values);
             for (values.items) |value| {
                 const source = try r.stackSource(value, 0) orelse continue;
-                switch (site.sink) {
-                    .@"return" => {},
-                    // Only a loop's capture is gone before the local is,
-                    // and only when the capture is declared after it, so
-                    // that its loop runs inside the local's scope.
-                    .outer_local => {
-                        const capture = source.capture orelse continue;
-                        if (capture < site.local.?) continue;
-                    },
-                    // A named local stored outward is often deliberate: a
-                    // context pointer for the length of a call, a thread's
-                    // `current`, `argv` just before `execve`. A temporary
-                    // stored outward never is, nor a loop's capture, which
-                    // the next turn writes over. Returned, all are wrong.
-                    else => if (!source.temporary and source.capture == null) continue,
-                }
-                const gop = try r.reported.getOrPut(r.arena, .{ source.token, site.sink });
+                const sink = r.reportedSink(site, source) orelse continue;
+                const gop = try r.reported.getOrPut(r.arena, .{ source.token, sink });
                 if (gop.found_existing) continue;
                 try r.findings.append(r.arena, .{
                     .offset = tree.tokenStart(source.token),
-                    .hint = if (source.capture) |capture| try r.captureHint(capture, site.sink, source.hint) else source.hint,
+                    .hint = if (source.capture) |capture| try r.captureHint(capture, sink, source.hint) else source.hint,
                     .detail = .{ .escape = .{
                         .what = source.what,
                         .function = r.function_name,
-                        .sink = site.sink,
+                        .sink = sink,
                         .local = if (site.local) |local| r.bindings.items[local].name else "",
                     } },
                 });
             }
+        }
+    }
+
+    /// The sink `source`, a value `site` stores, is reported through, if
+    /// it is reported at all.
+    fn reportedSink(r: *const Rule, site: SinkSite, source: Source) ?Sink {
+        switch (site.sink) {
+            .@"return" => return .@"return",
+            // Only a capture of a loop or an `if` is gone before the local
+            // is, and only when it is declared after the local, in scope at
+            // the store, or in the value stored.
+            .outer_local => {
+                const capture = source.capture orelse return null;
+                if (capture < site.since) return null;
+                return if (r.bindings.items[capture].copy == .@"if") .branch_local else .outer_local;
+            },
+            .branch_local => unreachable,
+            // A named local stored outward is often deliberate: a context
+            // pointer for the length of a call, a thread's `current`, `argv`
+            // just before `execve`. A temporary stored outward never is, nor
+            // a capture of a loop or an `if`, gone with its turn or branch.
+            // Returned, all are wrong.
+            else => return if (!source.temporary and source.capture == null) null else site.sink,
         }
     }
 
@@ -368,20 +384,7 @@ const Rule = struct {
                 }
             },
 
-            .local_var_decl, .simple_var_decl, .aligned_var_decl => {
-                // The initializer is walked first: it cannot name the local.
-                try r.walkChildren(node);
-                const decl = tree.fullVarDecl(node).?;
-                try r.declare(.{
-                    .name = tree.tokenSlice(decl.ast.mut_token + 1),
-                    .kind = .local,
-                    .mutable = tree.tokenTag(decl.ast.mut_token) == .keyword_var,
-                    .is_comptime = decl.comptime_token != null or (if (decl.ast.type_node.unwrap()) |t| isComptimeType(tree, t) else false),
-                    .storage = storageOfLocal(tree, decl.ast.type_node, decl.ast.init_node),
-                    .type_expr = typeOfLocal(tree, decl.ast.type_node, decl.ast.init_node),
-                    .init = decl.ast.init_node,
-                });
-            },
+            .local_var_decl, .simple_var_decl, .aligned_var_decl => try r.localDecl(node),
 
             .block, .block_semicolon, .block_two, .block_two_semicolon => {
                 const outer = r.scope.items.len;
@@ -393,11 +396,11 @@ const Rule = struct {
                 const full = tree.fullIf(node).?;
                 try r.walk(full.ast.cond_expr);
                 const outer = r.scope.items.len;
-                if (full.payload_token) |t| try r.declareCaptures(t, false, &.{full.ast.cond_expr}, .none);
+                if (full.payload_token) |t| try r.declareCaptures(t, false, &.{full.ast.cond_expr}, .@"if");
                 try r.walk(full.ast.then_expr);
                 r.scope.shrinkRetainingCapacity(outer);
                 if (full.ast.else_expr.unwrap()) |else_expr| {
-                    if (full.error_token) |t| try r.declareCaptures(t, false, &.{}, .none);
+                    if (full.error_token) |t| try r.declareCaptures(t, false, &.{}, .other);
                     try r.walk(else_expr);
                     r.scope.shrinkRetainingCapacity(outer);
                 }
@@ -412,7 +415,7 @@ const Rule = struct {
                 try r.walk(full.ast.then_expr);
                 r.scope.shrinkRetainingCapacity(outer);
                 if (full.ast.else_expr.unwrap()) |else_expr| {
-                    if (full.error_token) |t| try r.declareCaptures(t, false, &.{}, .none);
+                    if (full.error_token) |t| try r.declareCaptures(t, false, &.{}, .other);
                     try r.walk(else_expr);
                     r.scope.shrinkRetainingCapacity(outer);
                 }
@@ -432,7 +435,7 @@ const Rule = struct {
                 const full = tree.fullSwitchCase(node).?;
                 for (full.ast.values) |value| try r.walk(value);
                 const outer = r.scope.items.len;
-                if (full.payload_token) |t| try r.declareCaptures(t, full.inline_token != null, &.{}, .none);
+                if (full.payload_token) |t| try r.declareCaptures(t, full.inline_token != null, &.{}, .other);
                 try r.walk(full.ast.target_expr);
                 r.scope.shrinkRetainingCapacity(outer);
             },
@@ -442,7 +445,7 @@ const Rule = struct {
                 try r.walk(lhs);
                 const outer = r.scope.items.len;
                 const catch_token = tree.nodeMainToken(node);
-                if (tree.tokenTag(catch_token + 1) == .pipe) try r.declareCaptures(catch_token + 2, false, &.{}, .none);
+                if (tree.tokenTag(catch_token + 1) == .pipe) try r.declareCaptures(catch_token + 2, false, &.{}, .other);
                 try r.walk(rhs);
                 r.scope.shrinkRetainingCapacity(outer);
             },
@@ -467,13 +470,43 @@ const Rule = struct {
             },
 
             .assign => {
+                const from: u32 = @intCast(r.bindings.items.len);
                 try r.walkChildren(node);
                 if (r.comptime_depth > 0) return;
-                try r.assignment(node);
+                try r.assignment(node, from);
             },
 
             else => try r.walkChildren(node),
         }
+    }
+
+    /// Declares the local `node` declares, after walking its initializer,
+    /// which cannot name it. A capture made in the initializer is gone
+    /// before the local is, so a value pointing into one is a sink:
+    /// `const text = if (said) |g| g.buf[0..g.len] else "";`.
+    fn localDecl(r: *Rule, node: Node.Index) Allocator.Error!void {
+        const tree = r.tree;
+        const from: u32 = @intCast(r.bindings.items.len);
+        try r.walkChildren(node);
+        const decl = tree.fullVarDecl(node).?;
+        if (decl.ast.init_node.unwrap()) |init| if (r.comptime_depth == 0 and r.copiedSince(from)) {
+            try r.sinks.append(r.arena, .{
+                .value = init,
+                .sink = .outer_local,
+                .target = null,
+                .local = @intCast(r.bindings.items.len),
+                .since = from,
+            });
+        };
+        try r.declare(.{
+            .name = tree.tokenSlice(decl.ast.mut_token + 1),
+            .kind = .local,
+            .mutable = tree.tokenTag(decl.ast.mut_token) == .keyword_var,
+            .is_comptime = decl.comptime_token != null or (if (decl.ast.type_node.unwrap()) |t| isComptimeType(tree, t) else false),
+            .storage = storageOfLocal(tree, decl.ast.type_node, decl.ast.init_node),
+            .type_expr = typeOfLocal(tree, decl.ast.type_node, decl.ast.init_node),
+            .init = decl.ast.init_node,
+        });
     }
 
     /// Records the target of every assignment in a deferred expression,
@@ -505,10 +538,11 @@ const Rule = struct {
     /// Declares `|a, *b|` starting at the token after the opening `|`.
     /// `inputs` are what the captures are taken from, in order: a `for`
     /// loop's inputs, or the condition of an `if` or `while`. A capture
-    /// held by value in a loop is a copy made for each turn, and in a `for`
-    /// loop it has the type of an element of its input, when the file
-    /// shows it.
-    fn declareCaptures(r: *Rule, first: Ast.TokenIndex, is_comptime: bool, inputs: []const Node.Index, loop: Loop) Allocator.Error!void {
+    /// held by value in a loop is a copy made for each turn, and one of an
+    /// `if` a copy made for its branch (#270). In a `for` loop it has the
+    /// type of an element of its input, and in an `if` or `while` the
+    /// payload of its condition's, when the file shows it.
+    fn declareCaptures(r: *Rule, first: Ast.TokenIndex, is_comptime: bool, inputs: []const Node.Index, by: Captor) Allocator.Error!void {
         const tree = r.tree;
         var token = first;
         var i: usize = 0;
@@ -518,7 +552,7 @@ const Rule = struct {
             if (tree.tokenTag(token) != .identifier) return;
             const name = tree.tokenSlice(token);
             const input: ?Node.Index = if (i < inputs.len) inputs[i] else null;
-            const element: ?Node.Index = if (loop != .@"for" or by_pointer) null else if (input) |n| r.elementType(n) else null;
+            const element: ?Node.Index = if (by_pointer) null else if (input) |n| r.capturedType(by, n) else null;
             if (!std.mem.eql(u8, name, "_")) try r.declare(.{
                 .name = name,
                 .kind = .capture,
@@ -527,7 +561,7 @@ const Rule = struct {
                 .storage = if (by_pointer) .pointer else if (element) |t| storageOfType(tree, t) else .unknown,
                 .type_expr = .fromOptional(element),
                 .init = .fromOptional(input),
-                .per_turn = loop != .none and !by_pointer,
+                .copy = if (by_pointer) .other else by,
             });
             token += 1;
             if (tree.tokenTag(token) != .comma) return;
@@ -535,10 +569,22 @@ const Rule = struct {
         }
     }
 
+    /// The type of a capture held by value of `input`, when the file
+    /// shows it: an element of a `for` loop's input, or the payload of an
+    /// `if` or `while` condition's.
+    fn capturedType(r: *Rule, by: Captor, input: Node.Index) ?Node.Index {
+        return switch (by) {
+            .@"for" => r.elementType(input),
+            .@"if", .@"while" => r.payloadType(input),
+            .other => null,
+        };
+    }
+
     /// Records `lhs = rhs` as a sink when `lhs` is memory outside the
-    /// function or a local that outlives a loop's capture in scope, and as
-    /// a store to a local for following aliases.
-    fn assignment(r: *Rule, node: Node.Index) Allocator.Error!void {
+    /// function or a local that outlives a capture in scope or made in
+    /// `rhs`, and as a store to a local for following aliases. `from` is
+    /// the first binding the assignment declares.
+    fn assignment(r: *Rule, node: Node.Index, from: u32) Allocator.Error!void {
         const tree = r.tree;
         const lhs, const rhs = tree.nodeData(node).node_and_node;
         var root, const through_field = rootOf(tree, lhs);
@@ -575,11 +621,12 @@ const Rule = struct {
                     try r.stores.append(r.arena, .{ .binding = index, .value = rhs, .part = true });
                 }
                 try r.fieldStore(index, root, lhs);
-                if (r.capturedSince(index)) try r.sinks.append(r.arena, .{
+                if (r.capturedSince(index, from)) try r.sinks.append(r.arena, .{
                     .value = rhs,
                     .sink = .outer_local,
                     .target = lhs,
                     .local = index,
+                    .since = index + 1,
                 });
             },
             .capture => {},
@@ -611,19 +658,62 @@ const Rule = struct {
         return p.storage == storage;
     }
 
-    /// Whether a capture held by value in a loop, declared after binding
-    /// `index`, is in scope: a store to `index` from there outlives the
-    /// capture's turn.
-    fn capturedSince(r: *const Rule, index: u32) bool {
+    /// Whether a capture held by value in a loop or an `if`, declared after
+    /// binding `index`, is in scope, or was declared at binding `from` or
+    /// after: a store to `index` from there outlives the capture's turn or
+    /// branch.
+    fn capturedSince(r: *const Rule, index: u32, from: u32) bool {
+        if (r.copiedSince(from)) return true;
         // Scope holds binding indices in the order they were declared.
         var i = r.scope.items.len;
         while (i > 0) {
             i -= 1;
             const later = r.scope.items[i];
             if (later <= index) return false;
-            if (r.bindings.items[later].per_turn) return true;
+            if (r.bindings.items[later].copy != .other) return true;
         }
         return false;
+    }
+
+    /// Whether a capture held by value in a loop or an `if` was declared
+    /// at binding `from` or after: within an expression walked since, and
+    /// out of scope again at its end.
+    fn copiedSince(r: *const Rule, from: u32) bool {
+        for (r.bindings.items[from..]) |binding| {
+            if (binding.copy != .other) return true;
+        }
+        return false;
+    }
+
+    /// What an `if` or `while` on `condition` captures, when the file
+    /// shows it: the payload of the optional or error union a binding or a
+    /// field is declared with, or that a function of the file's own
+    /// returns, called in the condition or in the initializer of a local
+    /// declared with no type (`const said = lastSaid(flag);`).
+    fn payloadType(r: *Rule, condition: Node.Index) ?Node.Index {
+        const tree = r.tree;
+        if (r.typeOf(condition, 0)) |t| return payload(tree, t);
+        var value = condition;
+        if (tree.nodeTag(value) == .identifier) {
+            const binding = r.bindings.items[r.resolved.get(value) orelse return null];
+            if (binding.kind != .local) return null;
+            value = binding.init.unwrap() orelse return null;
+        }
+        // Through a `try` or a `catch`, what the call returns has lost
+        // its error set.
+        const call_node, const unwrapped = switch (tree.nodeTag(value)) {
+            .@"try" => .{ tree.nodeData(value).node, true },
+            .@"catch" => .{ tree.nodeData(value).node_and_node[0], true },
+            else => .{ value, false },
+        };
+        var buffer: [1]Node.Index = undefined;
+        const call = tree.fullCall(&buffer, call_node) orelse return null;
+        if (tree.nodeTag(call.ast.fn_expr) == .identifier and r.resolved.contains(call.ast.fn_expr)) return null;
+        const fn_decl = (r.types.callee(call.ast.fn_expr) orelse return null)[0];
+        const returned = types.returned(tree, fn_decl) orelse return null;
+        // An `if` on an error union captures what it holds: `T` of `!T`.
+        if (!unwrapped and types.canFail(tree, fn_decl)) return returned;
+        return payload(tree, returned);
     }
 
     /// The type of an element of a `for` loop's input, when the file shows
@@ -790,8 +880,8 @@ const Rule = struct {
         /// A temporary, `&.{...}` or `&f()`, which nothing else can name.
         /// Otherwise a named local, parameter or capture.
         temporary: bool,
-        /// The capture held by value in a loop that it points into: a copy
-        /// the next turn writes over.
+        /// The capture held by value in a loop or an `if` that it points
+        /// into: a copy gone with its turn or branch.
         capture: ?u32 = null,
         /// The field of the value that holds the pointer, when a call's
         /// result holds it in one (`carriedField`): `headers` of
@@ -1565,7 +1655,7 @@ const Rule = struct {
             .what = try r.arena.print("{s} {s} '{s}'", .{ access, kind, binding.name }),
             .hint = r.storageHint(),
             .temporary = false,
-            .capture = if (binding.per_turn) index else null,
+            .capture = if (binding.copy != .other) index else null,
         };
     }
 
@@ -1573,14 +1663,29 @@ const Rule = struct {
         return if (r.comptime_params) hint_storage_comptime else hint_storage;
     }
 
-    /// The hint for what points into `capture`, held by value in a loop
-    /// and stored to `sink`: capture by pointer, when the capture's type
-    /// shows what the loop walks and that it outlives the turn. Returned
-    /// or stored outward from a loop over an array of the function's own,
-    /// a pointer capture would still point into the function's frame.
+    /// The hint for what points into `capture`, held by value in a loop or
+    /// an `if` and stored to `sink`. In a `for` loop, capture by pointer,
+    /// when the capture's type shows what the loop walks and that it
+    /// outlives the turn: returned or stored outward from a loop over an
+    /// array of the function's own, a pointer capture would still point
+    /// into the function's frame. In an `if` on a place, capture by pointer
+    /// for a local that outlives the branch, as a call's result is gone
+    /// with the statement. A `while` on an optional moves it on each turn,
+    /// so a pointer capture would point into what the next turn changes.
     fn captureHint(r: *Rule, capture: u32, sink: Sink, otherwise: []const u8) Allocator.Error![]const u8 {
         const binding = r.bindings.items[capture];
         const input = binding.init.unwrap() orelse return otherwise;
+        switch (binding.copy) {
+            .@"if" => {
+                if (sink != .branch_local) return otherwise;
+                if (!isPlace(r.tree, input)) return hint_branch;
+                return r.arena.print("capture it by pointer, `|*{s}|`, to point into `{s}` rather than the if's own copy, if `{s}` outlives the use; else copy what it points at", .{
+                    binding.name, r.tree.getNodeSource(input), r.tree.getNodeSource(input),
+                });
+            },
+            .@"while" => return if (sink == .outer_local) hint_turn else otherwise,
+            .@"for", .other => {},
+        }
         if (binding.type_expr == .none or (sink != .outer_local and r.walksOwnArray(input))) {
             return if (sink == .outer_local) hint_turn else otherwise;
         }
@@ -1937,14 +2042,18 @@ const Binding = struct {
     /// A local's initializer, or what a capture is taken from: its `for`
     /// loop's input, or the condition of its `if` or `while`.
     init: Node.OptionalIndex,
-    /// A capture held by value in a loop: a copy made for one turn.
-    per_turn: bool = false,
+    /// What declared a capture held by value in a loop or an `if`: a copy
+    /// made for one turn, or for the if's branch. `.other` for anything
+    /// else.
+    copy: Captor = .other,
 
     const Kind = enum { local, parameter, capture };
 };
 
-/// The loop a capture is declared by, if any.
-const Loop = enum { none, @"while", @"for" };
+/// What declares a capture: a loop, an `if`, or anything else (a `switch`
+/// prong, a `catch`, an `else |err|`), whose captures are not followed as
+/// copies.
+const Captor = enum { other, @"if", @"while", @"for" };
 
 /// What a binding's own memory holds, as far as the syntax shows: whether
 /// `&x.field` and `x[a..b]` point into the binding or through it.
@@ -1973,7 +2082,26 @@ const SinkSite = struct {
     target: ?Node.Index,
     /// The local stored to, for `.outer_local`.
     local: ?u32 = null,
+    /// For `.outer_local`, the first binding whose capture is gone before
+    /// the local is: one declared after the local and in scope at the
+    /// store, or one declared in the value its initializer gives it.
+    since: u32 = 0,
 };
+
+/// Whether `node` names memory that outlives the statement it is in: a
+/// binding, or a field, element or pointee reached from one, not a call's
+/// result.
+fn isPlace(tree: *const Ast, node: Node.Index) bool {
+    var at = node;
+    while (true) switch (tree.nodeTag(at)) {
+        .identifier => return true,
+        .grouped_expression => at = tree.nodeData(at).node_and_token[0],
+        .field_access => at = tree.nodeData(at).node_and_token[0],
+        .array_access => at = tree.nodeData(at).node_and_node[0],
+        .deref => at = tree.nodeData(at).node,
+        else => return false,
+    };
+}
 
 /// Builtins whose result is always known at compile time.
 pub const comptime_builtins: std.StaticStringMap(void) = .initComptime(.{
@@ -2318,7 +2446,9 @@ fn expectEscapes(source: [:0]const u8, expected: []const u8) !void {
     for (findings.items) |finding| {
         const loc = report.location(tree.source, finding.offset);
         const e = finding.detail.escape;
-        if (e.sink == .outer_local) {
+        if (e.sink == .branch_local) {
+            try out.writer.print("{d}:{d} {s} -> an if in {s} through local '{s}'\n", .{ loc.line + 1, loc.column + 1, e.what, e.function, e.local });
+        } else if (e.sink == .outer_local) {
             try out.writer.print("{d}:{d} {s} -> a loop in {s} through local '{s}'\n", .{ loc.line + 1, loc.column + 1, e.what, e.function, e.local });
         } else {
             try out.writer.print("{d}:{d} {s} -> {s} through {s}\n", .{ loc.line + 1, loc.column + 1, e.what, e.function, e.sink.text() });
@@ -2923,6 +3053,73 @@ test "a capture held by value in a loop is a copy made for one turn (#34)" {
         \\18:84 anonymous array -> temporaryThroughCapture through out param
         \\
     );
+}
+
+test "a capture held by value in an if or a while on an optional is a copy (#270)" {
+    try expectEscapes(
+        \\const Said = struct { buf: [128]u8 = undefined, len: u8 = 0 };
+        \\const Info = struct { next: ?*const Said };
+        \\fn lastSaid(flag: bool) ?Said { return if (flag) .{} else null; }
+        \\fn maybe(flag: bool) !?Said { return if (flag) .{} else null; }
+        \\fn failing(flag: bool) !Said { return if (flag) .{} else error.None; }
+        \\fn initialized(flag: bool) usize { const said = lastSaid(flag); const text = if (said) |g| g.buf[0..g.len] else ""; return text.len; }
+        \\fn drained(flag: bool) usize { var said = lastSaid(flag); var text: []const u8 = ""; while (said) |g| : (said = null) text = g.buf[0..g.len]; return text.len; }
+        \\fn storedInBranch(said: ?Said) usize { var text: []const u8 = ""; if (said) |g| text = g.buf[0..g.len]; return text.len; }
+        \\fn assigned(said: ?Said) usize { var text: []const u8 = ""; text = if (said) |g| g.buf[0..g.len] else ""; return text.len; }
+        \\fn returned(said: ?Said) []const u8 { if (said) |g| return g.buf[0..g.len]; return ""; }
+        \\fn outParam(said: ?Said, out: *[]const u8) void { if (said) |g| out.* = g.buf[0..g.len]; }
+        \\fn called(flag: bool) usize { const text = if (lastSaid(flag)) |g| g.buf[0..g.len] else ""; return text.len; }
+        \\fn errorUnion(flag: bool) usize { const text = if (failing(flag)) |g| g.buf[0..g.len] else |_| ""; return text.len; }
+        \\fn tried(flag: bool) !usize { const said = try maybe(flag); const text = if (said) |g| g.buf[0..g.len] else ""; return text.len; }
+        \\fn address(said: ?Said) usize { const info = Info{ .next = if (said) |s| &s else null }; return if (info.next) |n| n.len else 0; }
+        \\fn byPointer(flag: bool) usize { const said = lastSaid(flag); const text = if (said) |*g| g.buf[0..g.len] else ""; return text.len; }
+        \\fn inside(said: ?Said) usize { var n: usize = 0; if (said) |g| { const t = g.buf[0..g.len]; n += t.len; } return n; }
+        \\fn passed(said: ?Said) usize { var n: usize = 0; if (said) |g| n += count(g.buf[0..g.len]); return n; }
+        \\fn copied(said: ?Said) usize { const n = if (said) |g| g.len else 0; return n; }
+        \\fn pointerPayload(p: ?*const Said) usize { const text = if (p) |g| g.buf[0..g.len] else ""; return text.len; }
+        \\fn outerCapture(said: ?Said, more: ?Said) usize { var n: usize = 0; if (said) |g| { var text: []const u8 = ""; if (more) |m| text = g.buf[0..m.len]; n += text.len; } return n; }
+        \\fn count(s: []const u8) usize { return s.len; }
+    ,
+        \\6:92 slice of a field of capture 'g' -> an if in initialized through local 'text'
+        \\7:126 slice of a field of capture 'g' -> a loop in drained through local 'text'
+        \\8:88 slice of a field of capture 'g' -> an if in storedInBranch through local 'text'
+        \\9:82 slice of a field of capture 'g' -> an if in assigned through local 'text'
+        \\10:60 slice of a field of capture 'g' -> returned through return
+        \\11:73 slice of a field of capture 'g' -> outParam through out param
+        \\12:68 slice of a field of capture 'g' -> an if in called through local 'text'
+        \\13:71 slice of a field of capture 'g' -> an if in errorUnion through local 'text'
+        \\14:88 slice of a field of capture 'g' -> an if in tried through local 'text'
+        \\15:74 address of capture 's' -> an if in address through local 'info'
+        \\
+    );
+}
+
+test "an if capture's hint: by pointer when the if is on a place" {
+    const gpa = std.testing.allocator;
+    var tree = try Ast.parse(gpa,
+        \\const Said = struct { buf: [4]u8 = undefined };
+        \\fn lastSaid() ?Said { return null; }
+        \\fn place(said: ?Said) usize { const text = if (said) |g| g.buf[0..] else ""; return text.len; }
+        \\fn temporary() usize { const text = if (lastSaid()) |g| g.buf[0..] else ""; return text.len; }
+        \\fn leaving(said: ?Said) []const u8 { if (said) |g| return g.buf[0..]; return ""; }
+    , .{});
+    defer tree.deinit(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var findings: std.ArrayList(Finding) = .empty;
+    try check(arena_state.allocator(), &tree, &findings);
+    std.mem.sort(Finding, findings.items, {}, struct {
+        fn before(_: void, a: Finding, b: Finding) bool {
+            return a.offset < b.offset;
+        }
+    }.before);
+    const expected = [_][]const u8{
+        "capture it by pointer, `|*g|`, to point into `said` rather than the if's own copy, if `said` outlives the use; else copy what it points at",
+        hint_branch,
+        hint_storage,
+    };
+    try std.testing.expectEqual(expected.len, findings.items.len);
+    for (expected, findings.items) |hint, finding| try std.testing.expectEqualStrings(hint, finding.hint);
 }
 
 test "a loop capture's hint: by pointer when the loop walks memory that outlives it" {

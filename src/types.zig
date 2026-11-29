@@ -392,7 +392,7 @@ pub fn captureIndex(tree: *const Ast, first: Ast.TokenIndex, name: []const u8) ?
 }
 
 /// `T` of `?T` or `E!T`: what an `if` or `while` captures.
-fn payload(tree: *const Ast, type_expr: Node.Index) ?Node.Index {
+pub fn payload(tree: *const Ast, type_expr: Node.Index) ?Node.Index {
     return switch (tree.nodeTag(type_expr)) {
         .optional_type => tree.nodeData(type_expr).node,
         .error_union => tree.nodeData(type_expr).node_and_node[1],
