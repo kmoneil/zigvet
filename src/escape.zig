@@ -12,10 +12,12 @@
 //! return a view of an argument (`std.fmt.bufPrint`, `std.mem.sliceTo`,
 //! ...) or hold the buffer they are given (`std.Io.Writer.fixed`,
 //! `file.writer(io, &buf)`), memory handed out by an allocator made over a
-//! buffer (`std.heap.FixedBufferAllocator.init(&buf)`), and the file's own functions
-//! that return part of what a pointer parameter points at, or whose result
-//! holds a copy of an argument or of the receiver
-//! (`ctx.render(.{ .errors = &errs })`, `buffer.reader()`), and reports a
+//! buffer (`std.heap.FixedBufferAllocator.init(&buf)`), what a reader or a
+//! writer over a buffer returns of it (`w.buffered()`), and the file's own
+//! functions that return part of what a pointer parameter points at, or of a
+//! slice parameter (`return bytes[1..];`), or whose result holds a copy of an
+//! argument or of the receiver (`ctx.render(.{ .errors = &errs })`,
+//! `buffer.reader()`), and reports a
 //! value that is the address or a slice of stack memory whose contents are
 //! not comptime-known.
 //!
@@ -133,6 +135,9 @@ const Rule = struct {
     resolved: std.AutoHashMapUnmanaged(Node.Index, u32) = .empty,
     /// Later `x = value` stores to a local, for following aliases.
     stores: std.ArrayList(Store) = .empty,
+    /// Stores to a field of a local (`out.headers = v`), for a field that
+    /// held a pointer and no longer does (`overwritten`).
+    field_stores: std.ArrayList(FieldStore) = .empty,
     /// Function name to whether every function of that name in the file
     /// gives a comptime-known result for comptime-known arguments.
     comptime_result_fns: std.StringHashMapUnmanaged(bool) = .empty,
@@ -569,6 +574,7 @@ const Rule = struct {
                 } else if (r.partOfLocal(lhs)) {
                     try r.stores.append(r.arena, .{ .binding = index, .value = rhs, .part = true });
                 }
+                try r.fieldStore(index, root, lhs);
                 if (r.capturedSince(index)) try r.sinks.append(r.arena, .{
                     .value = rhs,
                     .sink = .outer_local,
@@ -578,6 +584,16 @@ const Rule = struct {
             },
             .capture => {},
         }
+    }
+
+    /// Records a store to `target` as one to a field of local `index`,
+    /// named by `root`, when it is: `out.headers = v`.
+    fn fieldStore(r: *Rule, index: u32, root: Node.Index, target: Node.Index) Allocator.Error!void {
+        const tree = r.tree;
+        if (tree.nodeTag(target) != .field_access) return;
+        const holder, const field = tree.nodeData(target).node_and_token;
+        if (holder != root) return;
+        try r.field_stores.append(r.arena, .{ .binding = index, .field = tree.tokenSlice(field), .at = field });
     }
 
     /// Whether `target`, what a store writes to, is in a local's own
@@ -777,6 +793,12 @@ const Rule = struct {
         /// The capture held by value in a loop that it points into: a copy
         /// the next turn writes over.
         capture: ?u32 = null,
+        /// The field of the value that holds the pointer, when a call's
+        /// result holds it in one (`carriedField`): `headers` of
+        /// `parse(bytes, &buf)`, whose result holds `headers_buf[0..n]`
+        /// there. A local holding the value then drops it when that field
+        /// is stored to after (`out.headers = kept[0..n];`).
+        field: ?[]const u8 = null,
     };
 
     /// Whether `node` evaluates to the address of, or a slice of, stack
@@ -809,21 +831,7 @@ const Rule = struct {
             // `const s = try std.fmt.bufPrint(&buf, ...); return s;`, or,
             // in a field or element stored to after its declaration,
             // `s.w = .fixed(&s.buf); return s;`.
-            .identifier => {
-                const index = r.resolved.get(node) orelse return null;
-                const binding = r.bindings.items[index];
-                if (binding.kind != .local or binding.is_comptime) return null;
-                if (binding.init.unwrap()) |init| {
-                    if (try r.leafSource(init, depth + 1)) |source| return source;
-                }
-                for (r.stores.items) |store| {
-                    if (store.binding != index) continue;
-                    if (try r.leafSource(store.value, depth + 1)) |source| return source;
-                }
-                // An allocator made over the function's own memory, itself
-                // leaving: `var fba: FixedBufferAllocator = .init(&buf);`.
-                return r.allocatorHeld(index, depth + 1);
-            },
+            .identifier => r.localSource(node, depth),
             .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
                 const operand = pointerPreservingOperand(tree, node) orelse return null;
                 return r.stackSource(operand, depth);
@@ -831,6 +839,53 @@ const Rule = struct {
             .call_one, .call_one_comma, .call, .call_comma => r.callSource(node, depth),
             else => null,
         };
+    }
+
+    /// What the local `name` names holds that points into stack memory:
+    /// what its initializer or a store gives it, or an allocator over the
+    /// function's own memory.
+    fn localSource(r: *Rule, name: Node.Index, depth: u8) Allocator.Error!?Source {
+        const index = r.resolved.get(name) orelse return null;
+        const binding = r.bindings.items[index];
+        if (binding.kind != .local or binding.is_comptime) return null;
+        if (binding.init.unwrap()) |init| {
+            if (try r.leafSource(init, depth + 1)) |source| {
+                if (!try r.overwritten(index, source, init)) return source;
+            }
+        }
+        for (r.stores.items) |store| {
+            if (store.binding != index) continue;
+            const source = try r.leafSource(store.value, depth + 1) orelse continue;
+            // Stored into a field, the value is then a part of the
+            // local's, not the whole.
+            if (store.part) {
+                var part = source;
+                part.field = null;
+                return part;
+            }
+            if (!try r.overwritten(index, source, store.value)) return source;
+        }
+        // An allocator made over the function's own memory, itself
+        // leaving: `var fba: FixedBufferAllocator = .init(&buf);`.
+        return r.allocatorHeld(index, depth + 1);
+    }
+
+    /// Whether `source`, found in `value`, the initializer of local `index`
+    /// or a store of the whole of it, is in a field of it stored to after:
+    /// `out.headers = kept[0..n];` after `var out = h;`, with `h` holding
+    /// the pointer in `headers` (#257). Not when `value` wraps what holds
+    /// it in an initializer, which puts it in a field of its own.
+    fn overwritten(r: *Rule, index: u32, source: Source, value: Node.Index) Allocator.Error!bool {
+        const field = source.field orelse return false;
+        const tree = r.tree;
+        var wholes: std.ArrayList(Node.Index) = .empty;
+        try r.leavesOf(value, .kept, &wholes);
+        for (wholes.items) |whole| if (isInit(tree.nodeTag(whole))) return false;
+        for (r.field_stores.items) |store| {
+            if (store.binding != index or store.at <= tree.lastToken(value)) continue;
+            if (std.mem.eql(u8, store.field, field)) return true;
+        }
+        return false;
     }
 
     /// A call's result, when it points into stack memory: a `std` call
@@ -841,7 +896,56 @@ const Rule = struct {
         if (r.viewedArgument(node)) |argument| return r.stackSource(argument, depth);
         if (r.bufferArgument(node)) |argument| return r.stackSource(argument, depth);
         if (try r.allocatedSource(node, depth)) |source| return source;
+        if (try r.bufferedSource(node, depth)) |source| return source;
         return r.ownViewSource(node, depth);
+    }
+
+    /// `w.buffered()` of a `std.Io.Writer` or `std.Io.Reader` made over a
+    /// buffer, which returns a slice of that buffer (#257): where the
+    /// buffer comes from. A reader or a writer the file makes itself is
+    /// none of these (`bufferArgument`), so its own `buffered` is not
+    /// taken.
+    fn bufferedSource(r: *Rule, node: Node.Index, depth: u8) Allocator.Error!?Source {
+        const tree = r.tree;
+        var buffer: [1]Node.Index = undefined;
+        const call = tree.fullCall(&buffer, node).?;
+        const callee = call.ast.fn_expr;
+        if (tree.nodeTag(callee) != .field_access or call.ast.params.len != 0) return null;
+        const receiver, const field = tree.nodeData(callee).node_and_token;
+        if (!std.mem.eql(u8, tree.tokenSlice(field), "buffered")) return null;
+        return r.bufferHeld(receiver, depth);
+    }
+
+    /// The buffer `holder`, a reader or a writer, was made over: a local
+    /// made with one of `std_buffer_fns` (`var w: std.Io.Writer =
+    /// .fixed(&buf);`), the `interface` of one (`fw.interface` of
+    /// `var fw = file.writer(io, &buf);`), or a local that points at either
+    /// (`const w = &fw.interface;`).
+    fn bufferHeld(r: *Rule, holder: Node.Index, depth: u8) Allocator.Error!?Source {
+        const tree = r.tree;
+        if (depth > 4) return null;
+        var h = holder;
+        while (tree.nodeTag(h) == .grouped_expression) h = tree.nodeData(h).node_and_token[0];
+        if (tree.nodeTag(h) == .field_access) {
+            const lhs, const field = tree.nodeData(h).node_and_token;
+            if (!std.mem.eql(u8, tree.tokenSlice(field), "interface")) return null;
+            h = lhs;
+        }
+        if (tree.nodeTag(h) != .identifier) return null;
+        const index = r.resolved.get(h) orelse return null;
+        const binding = r.bindings.items[index];
+        if (binding.kind != .local or binding.is_comptime) return null;
+        var made: std.ArrayList(Node.Index) = .empty;
+        try r.madeValues(index, &made);
+        for (made.items) |value| switch (tree.nodeTag(value)) {
+            .call_one, .call_one_comma, .call, .call_comma => {
+                const argument = r.bufferArgument(value) orelse continue;
+                if (try r.stackSource(argument, depth + 1)) |source| return source;
+            },
+            .address_of => if (try r.bufferHeld(tree.nodeData(value).node, depth + 1)) |source| return source,
+            else => {},
+        };
+        return null;
     }
 
     /// What is read out of a local made with an initializer, an element
@@ -902,7 +1006,7 @@ const Rule = struct {
                 if (r.resolved.contains(callee)) return null;
                 const fn_decl = r.types.declaredFn(callee, tree.tokenSlice(tree.nodeMainToken(callee))) orelse return null;
                 if (try r.viewOf(fn_decl)) |view| if (view < arguments.len) {
-                    if (try r.stackSource(arguments[view], depth)) |source| return source;
+                    if (try r.viewedSource(fn_decl, view, arguments[view], depth)) |source| return source;
                 };
                 return r.carriedSource(fn_decl, arguments, 0, depth);
             },
@@ -916,7 +1020,7 @@ const Rule = struct {
                     const container = r.types.containerOf(receiver, 0) orelse return null;
                     const fn_decl = memberFn(tree, container, name) orelse return null;
                     if (try r.viewOf(fn_decl)) |view| if (view < arguments.len) {
-                        if (try r.stackSource(arguments[view], depth)) |source| return source;
+                        if (try r.viewedSource(fn_decl, view, arguments[view], depth)) |source| return source;
                     };
                     return r.carriedSource(fn_decl, arguments, 0, depth);
                 };
@@ -929,7 +1033,7 @@ const Rule = struct {
                 const container = r.types.containerOf(value_type, 0) orelse return null;
                 const fn_decl = memberFn(tree, container, name) orelse return null;
                 const viewed: ?Source = if (try r.viewOf(fn_decl)) |view| viewed: {
-                    if (view > 0) break :viewed if (view - 1 < arguments.len) try r.stackSource(arguments[view - 1], depth) else null;
+                    if (view > 0) break :viewed if (view - 1 < arguments.len) try r.viewedSource(fn_decl, view, arguments[view - 1], depth) else null;
                     // A pointer field points where nothing here shows.
                     if (p.storage == .pointer) break :viewed if (p.field) null else try r.stackSource(receiver, depth);
                     if (r.isComptimeBinding(p.binding)) break :viewed null;
@@ -941,6 +1045,15 @@ const Rule = struct {
             },
             else => return null,
         }
+    }
+
+    /// What points into `argument`, which a call to `fn_decl` passes for
+    /// parameter `param`, the one its result points into (`viewOf`), with
+    /// the field of the result that holds it (`carriedField`).
+    fn viewedSource(r: *Rule, fn_decl: Node.Index, param: u32, argument: Node.Index, depth: u8) Allocator.Error!?Source {
+        var source = try r.stackSource(argument, depth) orelse return null;
+        source.field = try r.carriedField(fn_decl, param);
+        return source;
     }
 
     /// A method of the file's own called on `receiver`, the place `p`, when
@@ -972,9 +1085,57 @@ const Rule = struct {
         const carried = try r.carriedOf(fn_decl);
         for (arguments, skip..) |argument, param| {
             if (param >= Carried.bit_length or !carried.isSet(param)) continue;
-            if (try r.leafSource(argument, depth + 1)) |source| return source;
+            var source = try r.leafSource(argument, depth + 1) orelse continue;
+            source.field = try r.carriedField(fn_decl, param);
+            return source;
         }
         return null;
+    }
+
+    /// The field of `fn_decl`'s result that holds parameter `param`, a
+    /// field of an initializer it returns (`.headers = headers_buf[0..n]`)
+    /// or a store to a field of a local it returns
+    /// (`head.headers = headers_buf[0..n]; return head;`), with the value
+    /// the parameter or a slice of it. Null when no field, or more than
+    /// one, shows.
+    fn carriedField(r: *Rule, fn_decl: Node.Index, param: usize) Allocator.Error!?[]const u8 {
+        const tree = r.tree;
+        const proto_node, const body = tree.nodeData(fn_decl).node_and_node;
+        var buffer: [1]Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, proto_node).?;
+        var returned: std.ArrayList(Node.Index) = .empty;
+        try returnValues(r.arena, tree, body, &returned);
+        var wholes: std.ArrayList(Node.Index) = .empty;
+        for (returned.items) |value| try r.leavesOf(value, .kept, &wholes);
+        var fields: std.ArrayList(FieldValue) = .empty;
+        var locals: std.ArrayList([]const u8) = .empty;
+        for (wholes.items) |whole| {
+            if (isInit(tree.nodeTag(whole))) {
+                try initFields(r.arena, tree, whole, &fields);
+            } else if (tree.nodeTag(whole) == .identifier) try locals.append(r.arena, tree.tokenSlice(tree.nodeMainToken(whole)));
+        }
+        if (locals.items.len > 0) try fieldsStored(r.arena, tree, body, locals.items, &fields);
+        var found: ?[]const u8 = null;
+        for (fields.items) |f| {
+            if (!try r.holdsParam(proto, f.value, param)) continue;
+            if (found) |name| if (!std.mem.eql(u8, name, f.name)) return null;
+            found = f.name;
+        }
+        return found;
+    }
+
+    /// Whether `value` is parameter `param` of `proto`, or a slice of it,
+    /// as `leaves` finds what it can be.
+    fn holdsParam(r: *Rule, proto: Ast.full.FnProto, value: Node.Index, param: usize) Allocator.Error!bool {
+        const tree = r.tree;
+        var values: std.ArrayList(Node.Index) = .empty;
+        try r.leaves(value, &values);
+        for (values.items) |v| {
+            if (slicedParam(tree, proto, v)) |p| if (p == param) return true;
+            if (tree.nodeTag(v) != .identifier) continue;
+            if (paramIndex(tree, proto, tree.tokenSlice(tree.nodeMainToken(v)))) |p| if (p == param) return true;
+        }
+        return false;
     }
 
     /// Which parameters of `fn_decl`, one of the file's own, its result
@@ -984,8 +1145,9 @@ const Rule = struct {
     /// so, at the local's declaration or stored later, or stored into a
     /// field of the local or through it (`const p = try
     /// arena.create(Params); p.* = params; return .{ .state = p };`). Only
-    /// the parameter as a name is followed, not a field read out of it, nor
-    /// the function's own calls. One returned whole, maybe through a cast,
+    /// the parameter as a name, or a slice of one that points where the
+    /// argument does (`.{ .bytes = bytes[1..] }`, #257), is followed, not a
+    /// field read out of it, nor the function's own calls. One returned whole, maybe through a cast,
     /// is not taken: the result is then the argument, which may be a
     /// function's address (`castPtr(T, &target)` for a `target` that is a
     /// function, in std's C translation helpers).
@@ -1008,6 +1170,10 @@ const Rule = struct {
             var values: std.ArrayList(Node.Index) = .empty;
             for (into.items) |value| try r.leaves(value, &values);
             for (values.items) |value| {
+                if (slicedParam(tree, proto, value)) |param| {
+                    if (param < Carried.bit_length) carried.set(param);
+                    continue;
+                }
                 if (tree.nodeTag(value) != .identifier) continue;
                 if (paramIndex(tree, proto, tree.tokenSlice(tree.nodeMainToken(value)))) |param| carried.set(param);
             }
@@ -1028,13 +1194,7 @@ const Rule = struct {
             if (isInit(tree.nodeTag(whole))) {
                 var parts: std.ArrayList(Node.Index) = .empty;
                 try r.leaves(whole, &parts);
-                for (parts.items) |part| {
-                    if (tree.nodeTag(part) != .identifier) continue;
-                    const name = tree.tokenSlice(tree.nodeMainToken(part));
-                    if (paramIndex(tree, proto, name)) |param| {
-                        carried.set(param);
-                    } else if (locals) |list| try list.append(r.arena, name);
-                }
+                for (parts.items) |part| try r.heldPart(proto, part, carried, locals);
             } else if (tree.nodeTag(whole) == .identifier) {
                 const name = tree.tokenSlice(tree.nodeMainToken(whole));
                 if (paramIndex(tree, proto, name) != null) continue;
@@ -1043,12 +1203,31 @@ const Rule = struct {
         }
     }
 
+    /// For `heldIn`, what `part`, a field or element of an initializer,
+    /// holds: a parameter of `proto` by name, or a slice of one that points
+    /// where the argument does (`.{ .bytes = bytes[1..] }`, #257), into
+    /// `carried`; or a local, into `locals`, when it is given.
+    fn heldPart(r: *Rule, proto: Ast.full.FnProto, part: Node.Index, carried: *Carried, locals: ?*std.ArrayList([]const u8)) Allocator.Error!void {
+        const tree = r.tree;
+        if (slicedParam(tree, proto, part)) |param| {
+            if (param < Carried.bit_length) carried.set(param);
+            return;
+        }
+        if (tree.nodeTag(part) != .identifier) return;
+        const name = tree.tokenSlice(tree.nodeMainToken(part));
+        if (paramIndex(tree, proto, name)) |param| {
+            carried.set(param);
+        } else if (locals) |list| try list.append(r.arena, name);
+    }
+
     /// Which parameter of `fn_decl`, one of the file's own, its result
     /// points into, if any: one that points at one value (`p: *const T`)
     /// and is returned sliced or with a field's address taken, as
     /// `return p.bytes[0..p.len];` with `bytes` an array of the file's `T`,
-    /// `return &p.field;`, or `return p[0..n];` with `p: *const [N]u8`.
-    /// Only what it returns directly is looked at, through `if`, `switch`
+    /// `return &p.field;`, or `return p[0..n];` with `p: *const [N]u8`; or
+    /// a slice or a many-item pointer, returned sliced or whole
+    /// (`return bytes[1..];` with `bytes: []const u8`, #257). Only what it
+    /// returns directly is looked at, through `if`, `switch`
     /// and the like, not through its locals or its own calls.
     fn viewOf(r: *Rule, fn_decl: Node.Index) Allocator.Error!?u32 {
         if (r.views.get(fn_decl)) |known| return known;
@@ -1075,25 +1254,7 @@ const Rule = struct {
             .slice_open, .slice, .slice_sentinel => {
                 var sliced = tree.fullSlice(value).?.ast.sliced;
                 while (tree.nodeTag(sliced) == .grouped_expression) sliced = tree.nodeData(sliced).node_and_token[0];
-                switch (tree.nodeTag(sliced)) {
-                    // `p[a..b]` and `p.*[a..b]`, with `p: *const [N]T`.
-                    .identifier, .deref => {
-                        const name = if (tree.nodeTag(sliced) == .deref) tree.nodeData(sliced).node else sliced;
-                        const param, const pointed = pointerParam(tree, proto, name) orelse return null;
-                        return switch (tree.nodeTag(pointed)) {
-                            .array_type, .array_type_sentinel => param,
-                            else => null,
-                        };
-                    },
-                    // `p.field[a..b]`, with `field` an array.
-                    .field_access => {
-                        const lhs, const field = tree.nodeData(sliced).node_and_token;
-                        const param, const pointed = pointerParam(tree, proto, lhs) orelse return null;
-                        const container = r.types.containerOf(pointed, 0) orelse return null;
-                        return if (fieldIsArray(tree, container, tree.tokenSlice(field))) param else null;
-                    },
-                    else => return null,
-                }
+                return r.slicedView(proto, sliced);
             },
             // `&p.field`, whatever the field.
             .address_of => {
@@ -1101,6 +1262,37 @@ const Rule = struct {
                 if (tree.nodeTag(operand) != .field_access) return null;
                 const param, _ = pointerParam(tree, proto, tree.nodeData(operand).node_and_token[0]) orelse return null;
                 return param;
+            },
+            // `bytes` itself, a slice or a many-item pointer: unlike a
+            // pointer to one value, it cannot be a function's address
+            // (`castPtr(T, &target)`).
+            .identifier => return sliceParam(tree, proto, value),
+            else => return null,
+        }
+    }
+
+    /// For `viewedParam`, the parameter of `proto` that `sliced`, sliced,
+    /// points into.
+    fn slicedView(r: *Rule, proto: Ast.full.FnProto, sliced: Node.Index) ?u32 {
+        const tree = r.tree;
+        // `bytes[a..b]`, with `bytes: []const u8` or `[*]const u8` (#257).
+        if (sliceParam(tree, proto, sliced)) |param| return param;
+        switch (tree.nodeTag(sliced)) {
+            // `p[a..b]` and `p.*[a..b]`, with `p: *const [N]T`.
+            .identifier, .deref => {
+                const name = if (tree.nodeTag(sliced) == .deref) tree.nodeData(sliced).node else sliced;
+                const param, const pointed = pointerParam(tree, proto, name) orelse return null;
+                return switch (tree.nodeTag(pointed)) {
+                    .array_type, .array_type_sentinel => param,
+                    else => null,
+                };
+            },
+            // `p.field[a..b]`, with `field` an array.
+            .field_access => {
+                const lhs, const field = tree.nodeData(sliced).node_and_token;
+                const param, const pointed = pointerParam(tree, proto, lhs) orelse return null;
+                const container = r.types.containerOf(pointed, 0) orelse return null;
+                return if (fieldIsArray(tree, container, tree.tokenSlice(field))) param else null;
             },
             else => return null,
         }
@@ -1766,6 +1958,14 @@ const Store = struct {
     part: bool = false,
 };
 
+/// A store to a field of a local, whatever the local's type: `headers` of
+/// `out.headers = v`, and the field's token.
+const FieldStore = struct {
+    binding: u32,
+    field: []const u8,
+    at: Ast.TokenIndex,
+};
+
 const SinkSite = struct {
     value: Node.Index,
     sink: Sink,
@@ -1910,6 +2110,42 @@ fn pointerParam(tree: *const Ast, proto: Ast.full.FnProto, node: Node.Index) ?st
     return null;
 }
 
+/// The index of the parameter of `proto` that `node` names, when it is a
+/// slice or a many-item pointer (`bytes: []const u8`, `p: [*]u8`), whose
+/// slices point where the caller's argument does.
+fn sliceParam(tree: *const Ast, proto: Ast.full.FnProto, node: Node.Index) ?u32 {
+    if (tree.nodeTag(node) != .identifier) return null;
+    const name = tree.tokenSlice(tree.nodeMainToken(node));
+    var params = proto.iterate(tree);
+    var index: u32 = 0;
+    while (params.next()) |param| : (index += 1) {
+        const name_token = param.name_token orelse continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(name_token), name)) continue;
+        const ptr = tree.fullPtrType(param.type_expr orelse return null) orelse return null;
+        return switch (ptr.size) {
+            .slice, .many => index,
+            .one, .c => null,
+        };
+    }
+    return null;
+}
+
+/// The parameter of `proto` that `value` is a slice of, when its slices
+/// point where the caller's argument does: a slice or a many-item pointer
+/// (`bytes[1..]`), or a pointer to one value (`p[0..n]` of
+/// `p: *const [N]u8`). Not an array held by value, whose slices point into
+/// the callee's own copy.
+fn slicedParam(tree: *const Ast, proto: Ast.full.FnProto, value: Node.Index) ?u32 {
+    var v = value;
+    while (tree.nodeTag(v) == .grouped_expression) v = tree.nodeData(v).node_and_token[0];
+    const full = tree.fullSlice(v) orelse return null;
+    var sliced = full.ast.sliced;
+    while (tree.nodeTag(sliced) == .grouped_expression) sliced = tree.nodeData(sliced).node_and_token[0];
+    if (sliceParam(tree, proto, sliced)) |param| return param;
+    const param, _ = pointerParam(tree, proto, sliced) orelse return null;
+    return param;
+}
+
 /// The index of the parameter of `proto` named `name`, of the first
 /// `Carried.bit_length`.
 fn paramIndex(tree: *const Ast, proto: Ast.full.FnProto, name: []const u8) ?usize {
@@ -1947,6 +2183,47 @@ fn storedIn(gpa: Allocator, tree: *const Ast, body: Node.Index, locals: []const 
         }
         try children.append(gpa, tree, node, &stack);
     }
+}
+
+/// A field of a struct initializer, or a store to one: its name and value.
+const FieldValue = struct { name: []const u8, value: Node.Index };
+
+/// Appends the fields `node`, a struct initializer, gives values.
+fn initFields(gpa: Allocator, tree: *const Ast, node: Node.Index, out: *std.ArrayList(FieldValue)) Allocator.Error!void {
+    var buffer: [2]Node.Index = undefined;
+    const init = tree.fullStructInit(&buffer, node) orelse return;
+    // A field's value follows its `.name =`.
+    for (init.ast.fields) |value| try out.append(gpa, .{ .name = tree.tokenSlice(tree.firstToken(value) - 2), .value = value });
+}
+
+/// Appends the fields `body`, a function's, gives one of `locals`: in a
+/// struct initializer it declares it with, or stores to
+/// (`head.headers = v`). Not in the functions and types declared in it.
+fn fieldsStored(gpa: Allocator, tree: *const Ast, body: Node.Index, locals: []const []const u8, out: *std.ArrayList(FieldValue)) Allocator.Error!void {
+    var stack: std.ArrayList(Node.Index) = .empty;
+    try children.append(gpa, tree, body, &stack);
+    while (stack.pop()) |node| {
+        var buffer: [2]Node.Index = undefined;
+        if (tree.nodeTag(node) == .fn_decl or tree.fullContainerDecl(&buffer, node) != null) continue;
+        if (tree.fullVarDecl(node)) |decl| {
+            if (isOneOf(tree.tokenSlice(decl.ast.mut_token + 1), locals)) {
+                if (decl.ast.init_node.unwrap()) |init| if (isInit(tree.nodeTag(init))) try initFields(gpa, tree, init, out);
+            }
+        } else if (tree.nodeTag(node) == .assign) {
+            if (fieldAssigned(tree, node, locals)) |f| try out.append(gpa, f);
+        }
+        try children.append(gpa, tree, node, &stack);
+    }
+}
+
+/// The field `node`, an assignment, stores to, when it is one of a local
+/// among `locals` (`head.headers = v`).
+fn fieldAssigned(tree: *const Ast, node: Node.Index, locals: []const []const u8) ?FieldValue {
+    const target, const value = tree.nodeData(node).node_and_node;
+    if (tree.nodeTag(target) != .field_access) return null;
+    const holder, const field = tree.nodeData(target).node_and_token;
+    if (tree.nodeTag(holder) != .identifier or !isOneOf(tree.tokenSlice(tree.nodeMainToken(holder)), locals)) return null;
+    return .{ .name = tree.tokenSlice(field), .value = value };
 }
 
 fn isOneOf(name: []const u8, names: []const []const u8) bool {
@@ -2451,6 +2728,108 @@ test "not reported: an argument returned whole, a field read out of it, a receiv
         \\fn constant() Holder { return wrap(.{ .errors = &.{} }); }
         \\fn named(out: *Holder) void { var errs: Errors = .{}; out.* = wrap(.{ .errors = &errs }); }
         \\fn unused() u32 { var errs: Errors = .{}; return wrap(.{ .errors = &errs }).n; }
+    , "");
+}
+
+test "through a file's own function that returns a slice argument, part of one, or holds one (#257)" {
+    try expectEscapes(
+        \\const View = struct { bytes: []const u8 };
+        \\const Frame = union(enum) { view: []const u8, none };
+        \\fn part(bytes: []const u8) []const u8 { return bytes[1..]; }
+        \\fn viewOf(bytes: []const u8) View { return .{ .bytes = bytes[1..] }; }
+        \\fn frameOf(bytes: []const u8) Frame { return .{ .view = bytes[1..] }; }
+        \\fn many(p: [*]const u8, n: usize) []const u8 { return p[0..n]; }
+        \\fn later(bytes: []const u8) View { var v: View = undefined; v.bytes = bytes[1..]; return v; }
+        \\fn orNone(bytes: []const u8) []const u8 { return if (bytes.len > 0) bytes else "none"; }
+        \\fn a(first: u8) []const u8 { var buf: [8]u8 = @splat(first); return part(&buf); }
+        \\fn b(first: u8) View { var buf: [8]u8 = @splat(first); return viewOf(&buf); }
+        \\fn c(first: u8) Frame { var buf: [8]u8 = @splat(first); return frameOf(&buf); }
+        \\fn d(first: u8) []const u8 { var buf: [8]u8 = @splat(first); return many(&buf, 4); }
+        \\fn e(first: u8) View { var buf: [8]u8 = @splat(first); return later(buf[0..]); }
+        \\fn f(first: u8) []const u8 { var buf: [8]u8 = @splat(first); return orNone(&buf); }
+    ,
+        \\9:74 address of local 'buf' -> a through return
+        \\10:70 address of local 'buf' -> b through return
+        \\11:72 address of local 'buf' -> c through return
+        \\12:74 address of local 'buf' -> d through return
+        \\13:69 slice of local 'buf' -> e through return
+        \\14:76 address of local 'buf' -> f through return
+        \\
+    );
+}
+
+test "not reported: a slice argument's length, another parameter, an array by value, memory the caller gave (#257)" {
+    try expectEscapes(
+        \\const View = struct { bytes: []const u8, n: usize = 0 };
+        \\fn part(bytes: []const u8) []const u8 { return bytes[1..]; }
+        \\fn other(bytes: []const u8, keep: []const u8) []const u8 { _ = bytes; return keep[1..]; }
+        \\fn counted(bytes: []const u8) View { return .{ .bytes = "", .n = bytes[1..].len }; }
+        \\fn copy(a: *const [8]u8) [8]u8 { return a.*; }
+        \\fn g(first: u8, keep: []const u8) []const u8 { var buf: [8]u8 = @splat(first); return other(&buf, keep); }
+        \\fn h(heap: []u8) []const u8 { return part(heap); }
+        \\fn i(first: u8) usize { var buf: [8]u8 = @splat(first); return part(&buf).len; }
+        \\fn j(first: u8) View { var buf: [8]u8 = @splat(first); return counted(&buf); }
+        \\fn k(first: u8) [8]u8 { var buf: [8]u8 = @splat(first); return copy(&buf); }
+        \\fn l() []const u8 { return part("static"); }
+    , "");
+}
+
+test "a result's field that holds the pointer, stored to before it leaves (#257)" {
+    try expectEscapes(
+        \\const Head = struct { headers: []const u8, n: usize = 0 };
+        \\fn parse(bytes: []const u8, buf: []u8) !Head { var head: Head = .{ .headers = &.{} }; head.headers = buf[0..bytes.len]; return head; }
+        \\fn direct(bytes: []const u8, buf: []u8) Head { return .{ .headers = buf[0..bytes.len], .n = bytes.len }; }
+        \\fn kept(bytes: []const u8) !Head { var buf: [32]u8 = undefined; return parse(bytes, &buf); }
+        \\fn other(bytes: []const u8) !Head { var buf: [32]u8 = undefined; const h = try parse(bytes, &buf); var out = h; out.n = 1; return out; }
+        \\fn before(bytes: []const u8, keep: []const u8) Head { var buf: [32]u8 = undefined; var out: Head = .{ .headers = keep }; out.headers = keep; out = direct(bytes, &buf); return out; }
+        \\fn wrapped(bytes: []const u8) struct { head: Head, headers: []const u8 } { var buf: [32]u8 = undefined; var out = .{ .head = direct(bytes, &buf), .headers = "" }; out.headers = "x"; return out; }
+        \\fn replaced(bytes: []const u8) !Head { var buf: [32]u8 = undefined; const h = try parse(bytes, &buf); var out = h; out.headers = "kept"; return out; }
+        \\fn replacedDirect(bytes: []const u8) Head { var buf: [32]u8 = undefined; var out = direct(bytes, &buf); out.headers = "kept"; return out; }
+        \\const Two = struct { a: []const u8, b: []const u8 };
+        \\fn split(buf: []u8) Two { return .{ .a = buf[0..1], .b = buf[1..] }; }
+        \\fn half() Two { var buf: [32]u8 = undefined; var out = split(&buf); out.a = "kept"; return out; }
+        \\fn other_half() Two { var buf: [32]u8 = undefined; var out = split(&buf); out.b = "kept"; return out; }
+    ,
+        \\4:85 address of local 'buf' -> kept through return
+        \\5:93 address of local 'buf' -> other through return
+        \\6:162 address of local 'buf' -> before through return
+        \\7:140 address of local 'buf' -> wrapped through return
+        \\12:62 address of local 'buf' -> half through return
+        \\13:68 address of local 'buf' -> other_half through return
+        \\
+    );
+}
+
+test "the buffer of a std reader or writer made over a local, through `buffered()` (#257)" {
+    try expectEscapes(
+        \\const std = @import("std");
+        \\const View = struct { bytes: []const u8 };
+        \\fn viewOf(bytes: []const u8) View { return .{ .bytes = bytes[1..] }; }
+        \\fn written(first: u8) []const u8 { var buf: [8]u8 = undefined; var w: std.Io.Writer = .fixed(&buf); w.writeByte(first) catch {}; return w.buffered(); }
+        \\fn read(first: u8) []const u8 { var copy: [8]u8 = @splat(first); var r: std.Io.Reader = .fixed(&copy); return r.buffered(); }
+        \\fn file(f: std.Io.File, io: std.Io) []const u8 { var buf: [64]u8 = undefined; var fw = f.writer(io, &buf); return fw.interface.buffered(); }
+        \\fn pointed(f: std.Io.File, io: std.Io) []const u8 { var buf: [64]u8 = undefined; var fw = f.writer(io, &buf); const w = &fw.interface; return w.buffered(); }
+        \\fn both(first: u8) View { var buf: [8]u8 = undefined; var w: std.Io.Writer = .fixed(&buf); w.writeByte(first) catch {}; return viewOf(w.buffered()); }
+    ,
+        \\4:94 address of local 'buf' -> written through return
+        \\5:96 address of local 'copy' -> read through return
+        \\6:101 address of local 'buf' -> file through return
+        \\7:104 address of local 'buf' -> pointed through return
+        \\8:85 address of local 'buf' -> both through return
+        \\
+    );
+}
+
+test "not reported: `buffered()` over the caller's memory, a parameter, its length, the file's own method" {
+    try expectEscapes(
+        \\const std = @import("std");
+        \\const Own = struct { fn buffered(o: *Own) []const u8 { _ = o; return "x"; } };
+        \\fn callers(out: []u8) []const u8 { var w: std.Io.Writer = .fixed(out); return w.buffered(); }
+        \\fn param(w: *std.Io.Writer) []const u8 { return w.buffered(); }
+        \\fn length(first: u8) usize { var buf: [8]u8 = undefined; var w: std.Io.Writer = .fixed(&buf); w.writeByte(first) catch {}; return w.buffered().len; }
+        \\fn own() []const u8 { var o: Own = .{}; return o.buffered(); }
+        \\fn allocating(gpa: std.mem.Allocator) []const u8 { var aw: std.Io.Writer.Allocating = .init(gpa); return aw.writer.buffered(); }
+        \\fn field(first: u8) []const u8 { var buf: [8]u8 = undefined; var w: std.Io.Writer = .fixed(&buf); w.writeByte(first) catch {}; return w.buffer; }
     , "");
 }
 
