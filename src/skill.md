@@ -49,7 +49,8 @@ first trips its rule, and the fix reports nothing.
 
 - escape: a pointer or slice into stack memory leaves the function that
   made it.
-- freed: a function returns what its own `defer` frees.
+- freed: a function returns what its own `defer` frees, or a method's
+  result that what it frees holds.
 - grow: a pointer into a list's items or a map's values, kept across a
   call that can move them.
 - copy: a `std.Io.Writer` or `Reader` interface copied out of the struct

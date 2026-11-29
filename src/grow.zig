@@ -665,7 +665,7 @@ fn interfaceOf(tree: *const Ast, node: Node.Index) ?Node.Index {
 
 /// The doc comment above `fn_decl`, its `///` lines joined and lowercased,
 /// or null for none.
-fn docComment(arena: Allocator, tree: *const Ast, fn_decl: Node.Index) Allocator.Error!?[]const u8 {
+pub fn docComment(arena: Allocator, tree: *const Ast, fn_decl: Node.Index) Allocator.Error!?[]const u8 {
     var buffer: [1]Node.Index = undefined;
     const first = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?.firstToken();
     var top = first;
@@ -682,7 +682,7 @@ fn docComment(arena: Allocator, tree: *const Ast, fn_decl: Node.Index) Allocator
 /// Whether a doc comment, lowercased, says what the function returns
 /// stays valid: until `deinit` (or the value is freed), for the value's
 /// life, or that it never moves.
-fn promisesToKeep(doc: []const u8) bool {
+pub fn promisesToKeep(doc: []const u8) bool {
     if (std.mem.find(u8, doc, "until")) |at| {
         for ([_][]const u8{ "deinit", "freed", "destroy" }) |end| if (std.mem.find(u8, doc[at..], end) != null) return true;
     }
