@@ -25,12 +25,15 @@ pub const Sink = enum {
     outer_local,
     /// A local that outlives the `if` whose capture it points into (#270).
     branch_local,
+    /// A local that outlives the block of the local it points into (#278).
+    block_local,
 
     pub fn text(sink: Sink) []const u8 {
         return switch (sink) {
             .out_param => "out param",
             .outer_local => "outer local",
             .branch_local => "branch local",
+            .block_local => "block local",
             else => @tagName(sink),
         };
     }
@@ -549,6 +552,9 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
                 e.what, e.local,
             }),
             .branch_local => try w.print("{s} made here leaves its branch of the if through local '{s}'", .{
+                e.what, e.local,
+            }),
+            .block_local => try w.print("{s} made here leaves its block through local '{s}'", .{
                 e.what, e.local,
             }),
             else => try w.print("{s} made here leaves {s} through {s}", .{
