@@ -90,6 +90,8 @@ first trips its rule, and the fix reports nothing.
 - hollow: an optional given `@as(T, undefined)` of a pointer, slice or
   error set, or any optional given a bare `undefined`, then unwrapped,
   which tests bits left undefined.
+- nameless: `@tagName`, or a `{t}` that prints with it, on a value of an
+  enum left open with `_`, which panics for a value it has no name for.
 - race: a container-level optional holding atomics or a lock, asked
   whether it is null by value.
 - wrap: a test for unsigned wraparound after a plain `+`, which panics
@@ -857,6 +859,40 @@ fn copyName(gpa: std.mem.Allocator, src: []const u8, dst: *?[]const u8) !void {
 
 fn dupeInto(gpa: std.mem.Allocator, src: []const u8, out: *[]const u8) !void {
     out.* = try gpa.dupe(u8, src);
+}
+```
+
+### nameless
+
+`@tagName`, or the `{t}` format specifier, which is `@tagName`, on a value
+of an enum the file declares with a `_` field. The `_` is there so the
+enum can hold a value it has no name for, a code from a peer or a field
+from a file, and `@tagName` of that value panics with `invalid enum value`
+in Debug and ReleaseSafe and is undefined behavior in ReleaseFast. Tests
+that use only named values pass.
+
+```zig
+const std = @import("std");
+
+const Code = enum(u8) { ok = 0, cancel = 8, _ };
+
+pub fn describe(buf: []u8, code: Code) []const u8 {
+    return std.fmt.bufPrint(buf, "code {t}", .{code}) catch "";
+}
+```
+
+Name it with `std.enums.tagName`, null for a value with no name; print it
+with `{any}`, which writes one as `@fromBackingInt(n)`; or switch on `_`
+first, and name it only in the other prongs.
+
+```zig
+const std = @import("std");
+
+const Code = enum(u8) { ok = 0, cancel = 8, _ };
+
+pub fn describe(buf: []u8, code: Code) []const u8 {
+    const name = std.enums.tagName(Code, code) orelse "unknown";
+    return std.fmt.bufPrint(buf, "code {s}", .{name}) catch "";
 }
 ```
 

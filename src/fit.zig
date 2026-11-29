@@ -557,7 +557,7 @@ const Precision = union(enum) { digits: u64, unknown };
 
 /// The replacement fields of a format string, in order, with the argument
 /// each prints: `{d}`, `{0d:>8.2}`, `{[name]d}` and so on.
-const Placeholders = struct {
+pub const Placeholders = struct {
     format: []const u8,
     at: usize = 0,
     next_argument: usize = 0,
@@ -565,11 +565,15 @@ const Placeholders = struct {
     /// returns null.
     literal: u64 = 0,
 
-    const Placeholder = struct {
+    pub const Placeholder = struct {
         /// As written, braces included.
         text: []const u8,
         /// Which argument it prints; null when it is named.
         argument: ?usize,
+        /// The argument's name, `name` of `{[name]d}`.
+        name: ?[]const u8 = null,
+        /// What it prints the argument as, without a `?`: `d` of `{?d:>8}`.
+        specifier: []const u8 = "",
         /// Printed in decimal if a float: `{}`, `{d}` or `{any}`.
         decimal: bool,
         /// `{?d}`: the argument is optional.
@@ -578,7 +582,7 @@ const Placeholders = struct {
         precision: ?Precision,
     };
 
-    fn next(it: *Placeholders) ?Placeholder {
+    pub fn next(it: *Placeholders) ?Placeholder {
         const format = it.format;
         while (it.at < format.len) {
             const c = format[it.at];
@@ -602,7 +606,9 @@ const Placeholders = struct {
         var placeholder: Placeholder = .{ .text = text, .argument = null, .decimal = false, .optional = false, .width = 0, .precision = null };
         // The argument: `[name]`, a position, or the next one.
         if (inner.len > 0 and inner[0] == '[') {
-            inner = inner[(std.mem.findScalar(u8, inner, ']') orelse inner.len - 1) + 1 ..];
+            const close = std.mem.findScalar(u8, inner, ']') orelse inner.len - 1;
+            placeholder.name = inner[@min(1, close)..close];
+            inner = inner[close + 1 ..];
         } else {
             var digits: usize = 0;
             while (digits < inner.len and std.ascii.isDigit(inner[digits])) digits += 1;
@@ -620,6 +626,7 @@ const Placeholders = struct {
             placeholder.optional = true;
             specifier = specifier[1..];
         }
+        placeholder.specifier = specifier;
         placeholder.decimal = specifier.len == 0 or std.mem.eql(u8, specifier, "d") or std.mem.eql(u8, specifier, "any");
         if (colon == inner.len) return placeholder;
 
@@ -914,13 +921,16 @@ test "Int.longest is the most std.fmt prints" {
 }
 
 test "placeholders: arguments, specifiers and options" {
-    var it: Placeholders = .{ .format = "a {{b}} {d} {s:>8} {1d:.3} {[n]d} {?d:0<12.[p]}" };
+    var it: Placeholders = .{ .format = "a {{b}} {d} {s:>8} {1d:.3} {[n]d} {?d:0<12.[p]} {t} {[} {[" };
     const want = [_]Placeholders.Placeholder{
-        .{ .text = "{d}", .argument = 0, .decimal = true, .optional = false, .width = 0, .precision = null },
-        .{ .text = "{s:>8}", .argument = 1, .decimal = false, .optional = false, .width = 8, .precision = null },
-        .{ .text = "{1d:.3}", .argument = 1, .decimal = true, .optional = false, .width = 0, .precision = .{ .digits = 3 } },
-        .{ .text = "{[n]d}", .argument = null, .decimal = true, .optional = false, .width = 0, .precision = null },
-        .{ .text = "{?d:0<12.[p]}", .argument = 2, .decimal = true, .optional = true, .width = 12, .precision = .unknown },
+        .{ .text = "{d}", .argument = 0, .specifier = "d", .decimal = true, .optional = false, .width = 0, .precision = null },
+        .{ .text = "{s:>8}", .argument = 1, .specifier = "s", .decimal = false, .optional = false, .width = 8, .precision = null },
+        .{ .text = "{1d:.3}", .argument = 1, .specifier = "d", .decimal = true, .optional = false, .width = 0, .precision = .{ .digits = 3 } },
+        .{ .text = "{[n]d}", .argument = null, .name = "n", .specifier = "d", .decimal = true, .optional = false, .width = 0, .precision = null },
+        .{ .text = "{?d:0<12.[p]}", .argument = 2, .specifier = "d", .decimal = true, .optional = true, .width = 12, .precision = .unknown },
+        .{ .text = "{t}", .argument = 3, .specifier = "t", .decimal = false, .optional = false, .width = 0, .precision = null },
+        // Not a format std takes, but any string can be read as one.
+        .{ .text = "{[}", .argument = null, .name = "", .specifier = "", .decimal = true, .optional = false, .width = 0, .precision = null },
     };
     for (want) |w| try std.testing.expectEqualDeep(w, it.next().?);
     try std.testing.expectEqual(null, it.next());

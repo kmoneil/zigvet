@@ -1,0 +1,36 @@
+# nameless's guards: each what keeps a report out, and the edit that takes
+# it away. Run with scripts/guardcheck.sh; with any one of them gone, a test
+# must fail.
+file src/nameless.zig
+
+== an enum with a `_` field, not an exhaustive one
+-        if (std.mem.eql(u8, tree.tokenSlice(field.ast.main_token), "_")) return true;
++        if (true or std.mem.eql(u8, tree.tokenSlice(field.ast.main_token), "_")) return true;
+
+== comptimePrint's arguments are comptime-known
+-        if (calleeNamed(tree, call.ast.fn_expr, "comptimePrint")) return;
++        if (false and calleeNamed(tree, call.ast.fn_expr, "comptimePrint")) return;
+
+== a tuple, not a typed initializer
+-    if (init.ast.type_expr != .none or index >= init.ast.elements.len) return null;
++    if (index >= init.ast.elements.len) return null;
+
+== a switch on the same value
+-            if (!sameTokens(tree, condition, value)) continue;
++            if (false and !sameTokens(tree, condition, value)) continue;
+
+== a prong of tags, not `_`
+-        .enum_literal, .field_access => {},
++        .enum_literal, .field_access, .identifier => {},
+
+== an else prong is named only beside a `_` prong
+-            for (tree.fullSwitchCase(other).?.ast.values) |v| if (isName(tree, v, "_")) return true;
++            for (tree.fullSwitchCase(other).?.ast.values) |v| if (true or isName(tree, v, "_")) return true;
+
+== a use under comptime
+-                .@"comptime" => return true,
++                .@"comptime" => {},
+
+== a comptime parameter
+-                        return tree.tokenTag(keyword) == .keyword_comptime;
++                        return tree.tokenTag(keyword) == .keyword_comptime and false;
