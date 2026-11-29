@@ -3,9 +3,25 @@
 # scripts/guardcheck.sh; with any one of them gone, a test must fail.
 file src/cancel.zig
 
-== a wait, not any Io call
--            if (!isWait(calleeName(tree, callee).?)) continue;
-+            if (false and !isWait(calleeName(tree, callee).?)) continue;
+== a wait, or another Io call only in a set written out without Canceled (#271)
+-                promise = promisedSet(file_types.?, node) orelse continue;
++                promise = promisedSet(file_types.?, node) orelse "";
+
+== concurrent, which fails only for want of a thread (#271)
+-            if (!wait and std.mem.eql(u8, name, "concurrent")) continue;
++            if (false and !wait and std.mem.eql(u8, name, "concurrent")) continue;
+
+== a written-out set that names Canceled (#271)
+-        if (std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "Canceled")) return null;
++        if (false and std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "Canceled")) return null;
+
+== a declared name only when it is an error{...} (#271)
+-        return if (tree.nodeTag(value) == .error_set_decl) value else null;
++        return value;
+
+== a bare error value only where the catch is returned (#271)
+-            const instead = returnedInstead(tree, handler, capture, returned.contains(node)) orelse continue;
++            const instead = returnedInstead(tree, handler, capture, returned.contains(node) or true) orelse continue;
 
 == a handler that names error.Canceled or calls recancel
 -            if (namesCanceled(tree, handler)) continue;
@@ -20,5 +36,5 @@ file src/cancel.zig
 +    if (capture == null) return null;
 
 == the else prong, where an error no prong names goes
--        if (prong.ast.values.len == 0) return returnedInstead(tree, prong.ast.target_expr, capture);
-+        if (true) return returnedInstead(tree, prong.ast.target_expr, capture);
+-        if (prong.ast.values.len == 0) return returnedInstead(tree, prong.ast.target_expr, capture, returned);
++        if (true) return returnedInstead(tree, prong.ast.target_expr, capture, returned);

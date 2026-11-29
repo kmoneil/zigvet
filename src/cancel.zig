@@ -47,11 +47,23 @@
 //! `lockShared`, `checkCancel`, `futexWait` or `futexWaitTimeout`: std.Io's
 //! are declared to return error.Canceled alone, or it and a timeout. The
 //! handler is `return error.X`, by itself, as the last statement of a
-//! block, or as the `else` of a `switch` on the error caught. Not reported:
-//! `X` of `Canceled`; a handler that names error.Canceled or calls
-//! `recancel`; and any other Io call (a read, an open, a connect), whose
-//! errors are many and whose `catch return error.X` is everywhere, std's
-//! own code included, in code nothing cancels.
+//! block, or as the `else` of a `switch` on the error caught; or, when the
+//! catch is itself returned, `error.X` alone (`return f(io) catch |err|
+//! switch (err) { ..., else => error.X };`). Not reported: `X` of
+//! `Canceled`, and a handler that names error.Canceled or calls `recancel`.
+//!
+//! Any other Io call (a read, an open, a rescan) has many errors, and its
+//! `catch return error.X` is everywhere, std's own code included, in code
+//! nothing cancels: 196 more reports over the corpus. It is reported only
+//! in a function whose error set is written out without error.Canceled
+//! (#271), `error{ OutOfMemory, Bad }![]u8` or a name the file declares as
+//! one (`const Error = error{...};`): the signature promises the caller
+//! no cancel, so a cancel the function meets comes back as something else.
+//! Not reported: an inferred set (`!T`), a merge (`||`) or a set from
+//! elsewhere, any of which may hold error.Canceled; a test; and
+//! `concurrent`, which fails only for want of a thread. The set comes from
+//! the syntax, the call's from its name: a function of the project's own
+//! that is passed `io` and cannot return error.Canceled is reported too.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -62,6 +74,8 @@ const children = @import("children.zig");
 const expect = @import("expect.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const types = @import("types.zig");
+const Types = types.Types;
 
 /// Appends a finding for every Io call whose error is dropped in a task's
 /// loop. Everything is allocated with `arena`.
@@ -168,25 +182,41 @@ const Rule = struct {
     tree: *const Ast,
     findings: *std.ArrayList(Finding),
 
-    /// Reports every wait, in any function, whose handler returns another
-    /// error in place of whatever the wait returned. A `defer` cannot
-    /// return, so none of these is in one.
+    /// Reports every Io call whose handler returns another error in place
+    /// of whatever the call returned: a wait in any function, and any other
+    /// Io call in a function whose error set is written out without
+    /// error.Canceled (#271). A `defer` cannot return, so none of these is
+    /// in one.
     fn mapped(r: *Rule) Allocator.Error!void {
         const tree = r.tree;
+        const returned = try returnedCatches(r.arena, tree);
+        // The file's types, made for the first call that is not a wait.
+        var file_types: ?Types = null;
         for (0..tree.nodes.len) |i| {
             const node: Node.Index = @fromBackingInt(@intCast(i));
             if (tree.nodeTag(node) != .@"catch") continue;
             const lhs, const handler = tree.nodeData(node).node_and_node;
             const callee = ioCallee(tree, lhs) orelse continue;
-            if (!isWait(calleeName(tree, callee).?)) continue;
+            const name = calleeName(tree, callee).?;
+            const wait = isWait(name);
+            // `concurrent` fails only for want of a thread.
+            if (!wait and std.mem.eql(u8, name, "concurrent")) continue;
             const catch_token = tree.nodeMainToken(node);
             const capture = if (tree.tokenTag(catch_token + 1) == .pipe) tree.tokenSlice(catch_token + 2) else null;
-            const instead = returnedInstead(tree, handler, capture) orelse continue;
+            const instead = returnedInstead(tree, handler, capture, returned.contains(node)) orelse continue;
             if (namesCanceled(tree, handler)) continue;
             const text = tree.getNodeSource(instead);
+            var promise: ?[]const u8 = null;
+            if (!wait) {
+                if (file_types == null) file_types = try .init(r.arena, tree);
+                promise = promisedSet(file_types.?, node) orelse continue;
+            }
             try r.findings.append(r.arena, .{
                 .offset = tree.tokenStart(catch_token),
-                .hint = try r.arena.print("let error.Canceled through as it is: `try` the call when that is its only error, or `catch |err| switch (err) {{ error.Canceled => |e| return e, else => return {s} }}`; the function's error set gains error.Canceled", .{text}),
+                .hint = if (promise) |set|
+                    try r.arena.print("let error.Canceled through as it is: `catch |err| switch (err) {{ error.Canceled => |e| return e, else => return {s} }}`, and add Canceled to `{s}`", .{ text, set })
+                else
+                    try r.arena.print("let error.Canceled through as it is: `try` the call when that is its only error, or `catch |err| switch (err) {{ error.Canceled => |e| return e, else => return {s} }}`; the function's error set gains error.Canceled", .{text}),
                 .detail = .{ .cancel = .{
                     .callee = tree.getNodeSource(callee),
                     .handler = try r.arena.print("return {s}", .{text}),
@@ -321,21 +351,84 @@ fn isWait(name: []const u8) bool {
 
 /// The error `handler` returns for whatever was caught: the `error.X` of
 /// `return error.X`, by itself, as the last statement of a block, or as
-/// the `else` of a `switch` on `capture`, the error caught.
-fn returnedInstead(tree: *const Ast, handler: Node.Index, capture: ?[]const u8) ?Node.Index {
+/// the `else` of a `switch` on `capture`, the error caught. When the catch
+/// is itself returned (`returned`), `error.X` alone is returned too:
+/// `return f(io) catch |err| switch (err) { ..., else => error.X };`.
+fn returnedInstead(tree: *const Ast, handler: Node.Index, capture: ?[]const u8, returned: bool) ?Node.Index {
+    if (returned and tree.nodeTag(handler) == .error_value) return handler;
     if (tree.nodeTag(handler) == .@"return") {
         const value = tree.nodeData(handler).opt_node.unwrap() orelse return null;
         return if (tree.nodeTag(value) == .error_value) value else null;
     }
     var buffer: [2]Node.Index = undefined;
     if (tree.blockStatements(&buffer, handler)) |statements| {
-        return if (statements.len > 0) returnedInstead(tree, statements[statements.len - 1], capture) else null;
+        return if (statements.len > 0) returnedInstead(tree, statements[statements.len - 1], capture, false) else null;
     }
     const full = tree.fullSwitch(handler) orelse return null;
     if (!isName(tree, full.ast.condition, capture orelse return null)) return null;
     for (full.ast.cases) |case| {
         const prong = tree.fullSwitchCase(case).?;
-        if (prong.ast.values.len == 0) return returnedInstead(tree, prong.ast.target_expr, capture);
+        if (prong.ast.values.len == 0) return returnedInstead(tree, prong.ast.target_expr, capture, returned);
+    }
+    return null;
+}
+
+/// Every catch that is the value of a `return`: `return f(io) catch ...`.
+fn returnedCatches(arena: Allocator, tree: *const Ast) Allocator.Error!std.AutoHashMapUnmanaged(Node.Index, void) {
+    var catches: std.AutoHashMapUnmanaged(Node.Index, void) = .empty;
+    for (0..tree.nodes.len) |i| {
+        const node: Node.Index = @fromBackingInt(@intCast(i));
+        if (tree.nodeTag(node) != .@"return") continue;
+        var value = tree.nodeData(node).opt_node.unwrap() orelse continue;
+        while (tree.nodeTag(value) == .grouped_expression) value = tree.nodeData(value).node_and_token[0];
+        if (tree.nodeTag(value) == .@"catch") try catches.put(arena, value, {});
+    }
+    return catches;
+}
+
+/// The error set of the function around `node`, as written, when it is
+/// written out without error.Canceled: `error{ OutOfMemory, Bad }` of
+/// `error{ OutOfMemory, Bad }![]u8`, or a name the file declares as one
+/// (`const LoadError = error{...};`). Its signature promises the caller no
+/// cancel, so a cancel the function meets becomes another error. Null for
+/// an inferred set (`!T`), a merge (`||`) and a set from elsewhere, which
+/// may hold error.Canceled.
+fn promisedSet(t: Types, node: Node.Index) ?[]const u8 {
+    const tree = t.tree;
+    var up = t.parents[@backingInt(node)].unwrap();
+    const fn_decl = while (up) |parent| : (up = t.parents[@backingInt(parent)].unwrap()) {
+        switch (tree.nodeTag(parent)) {
+            .fn_decl => break parent,
+            .test_decl => return null,
+            else => {},
+        }
+    } else return null;
+    var buffer: [1]Node.Index = undefined;
+    const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
+    const return_type = proto.ast.return_type.unwrap() orelse return null;
+    if (tree.nodeTag(return_type) != .error_union) return null;
+    const written = tree.nodeData(return_type).node_and_node[0];
+    const set = switch (tree.nodeTag(written)) {
+        .error_set_decl => written,
+        .identifier => declaredSet(t, written) orelse return null,
+        else => return null,
+    };
+    for (tree.firstToken(set)..tree.lastToken(set) + 1) |token| {
+        if (std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "Canceled")) return null;
+    }
+    return tree.getNodeSource(written);
+}
+
+/// The `error{...}` the name `use` is declared as, in a container around
+/// it.
+fn declaredSet(t: Types, use: Node.Index) ?Node.Index {
+    const tree = t.tree;
+    const name = tree.tokenSlice(tree.nodeMainToken(use));
+    var around = t.enclosingContainer(use);
+    while (around) |container| : (around = t.enclosingContainer(container)) {
+        const decl = types.memberDecl(tree, container, name) orelse continue;
+        const value = tree.fullVarDecl(decl).?.ast.init_node.unwrap() orelse return null;
+        return if (tree.nodeTag(value) == .error_set_decl) value else null;
     }
     return null;
 }
@@ -562,6 +655,38 @@ test "not reported: error.Canceled kept, named or re-armed, a value, no wait, no
         \\fn thread(c: *std.Thread.Condition, m: *std.Thread.Mutex) !void { c.timedWait(m, 5) catch return error.Timeout; }
         \\fn noIo(e: *Event) !void { e.wait() catch return error.Timeout; }
         \\fn awaited(io: Io, g: *Io.Group) !void { g.await(io) catch return error.Failed; }
+    , "");
+}
+
+test "any Io call returned as another error in a set written out without Canceled (#271)" {
+    try expectDropped(
+        \\fn load(io: Io, gpa: Allocator) error{ OutOfMemory, Bad }![]u8 { return Io.Dir.cwd().readFileAlloc(io, "a", gpa, .unlimited) catch |err| switch (err) { error.OutOfMemory => error.OutOfMemory, else => error.Bad }; }
+        \\fn reload(b: *Bundle, gpa: Allocator, io: Io, now: Io.Timestamp) error{ OutOfMemory, Unavailable }!void { b.rescan(gpa, io, now) catch |err| switch (err) { error.OutOfMemory => return error.OutOfMemory, else => return error.Unavailable }; }
+        \\const LoadError = error{Unreadable};
+        \\fn named(io: Io, dir: Io.Dir) LoadError!Io.File { return dir.openFile(io, "a", .{}) catch return error.Unreadable; }
+        \\const Store = struct { io: Io, dir: Io.Dir, const Error = error{Missing}; fn open(s: *Store) Error!void { s.dir.access(s.io, "a", .{}) catch return error.Missing; } };
+        \\fn paused(io: Io) error{Timeout}!void { return io.sleep(.fromSeconds(1), .awake) catch error.Timeout; }
+    ,
+        \\1:126 Io.Dir.cwd().readFileAlloc mapped: return error.Bad
+        \\2:130 b.rescan mapped: return error.Unavailable
+        \\4:85 dir.openFile mapped: return error.Unreadable
+        \\5:136 s.dir.access mapped: return error.Missing
+        \\6:82 io.sleep mapped: return error.Timeout
+        \\
+    );
+}
+
+test "not reported: an Io call that is no wait, in a set that may hold Canceled, in a test, or concurrent (#271)" {
+    try expectDropped(
+        \\fn inferred(io: Io, dir: Io.Dir) !Io.File { return dir.openFile(io, "a", .{}) catch return error.Missing; }
+        \\fn listed(io: Io, dir: Io.Dir) error{ Canceled, Missing }!Io.File { return dir.openFile(io, "a", .{}) catch return error.Missing; }
+        \\fn merged(io: Io, dir: Io.Dir) (Io.Cancelable || error{Missing})!Io.File { return dir.openFile(io, "a", .{}) catch return error.Missing; }
+        \\fn elsewhere(io: Io, dir: Io.Dir) Io.File.OpenError!Io.File { return dir.openFile(io, "a", .{}) catch return error.FileNotFound; }
+        \\const Alias = Io.File.OpenError;
+        \\fn aliased(io: Io, dir: Io.Dir) Alias!Io.File { return dir.openFile(io, "a", .{}) catch return error.FileNotFound; }
+        \\fn spawned(io: Io) error{Busy}!void { _ = io.concurrent(task, .{}) catch return error.Busy; }
+        \\fn notReturned(io: Io, dir: Io.Dir) error{Missing}!void { const f = dir.openFile(io, "a", .{}) catch |err| switch (err) { else => error.Missing }; if (f) |file| file.close(io) else |_| {} }
+        \\test "in a test" { _ = std.testing.io; _ = Io.Dir.cwd().openFile(std.testing.io, "a", .{}) catch return error.Missing; }
     , "");
 }
 

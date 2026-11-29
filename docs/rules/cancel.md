@@ -6,7 +6,9 @@ parent: Rules
 # cancel
 
 In a task's loop, an `Io` call whose error is dropped with `catch {}` or
-`catch continue`. And anywhere, a wait whose error is returned as another.
+`catch continue`. And anywhere, a wait whose error is returned as another,
+or any `Io` call's, in a function whose error set is written out without
+`error.Canceled`.
 
 ```zig
 fn worker(io: Io) void {
@@ -73,7 +75,30 @@ the error caught. A wait is a call passed `io`, or made on one, named
 `sleep`, `wait`, `waitTimeout`, `lock`, `lockShared`, `checkCancel`,
 `futexWait` or `futexWaitTimeout`: `std.Io` declares each to return
 `error.Canceled` alone, or it and a timeout, so the cancel is what the
-handler renames.
+handler renames. When the catch is itself returned, `error.X` alone is the
+handler returning it:
+`return f(io) catch |err| switch (err) { ..., else => error.X };`.
+
+Any other `Io` call is reported the same way in a function whose error
+set is written out without `error.Canceled`
+([#271](https://github.com/kmoneil/zigvet/issues/271)): the signature
+promises the caller no cancel, so one the function meets comes back as
+something else.
+
+```zig
+fn load(io: Io, gpa: Allocator) error{ OutOfMemory, Bad }![]u8 {
+    return Io.Dir.cwd().readFileAlloc(io, "roots.pem", gpa, .unlimited) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.Bad,
+    };
+}
+```
+
+A canceled task that loads the roots is told the file was bad. The set is
+`error{...}` as written, or a name the file declares as one
+(`const Error = error{ NoRootCertificates };`, then `Error!void`). Let the
+cancel through with `error.Canceled => |e| return e` and add `Canceled` to
+the set.
 
 Not reported: `cancel` and `await`, which drop the task's own result, not a
 cancelation sent to it; anything in a `defer` or `errdefer`; handlers that
@@ -86,10 +111,15 @@ hands the error on (`error.Canceled => |e| return e`), and the same
 handler in the task's own function, where returning ends the task. Of the
 waits: `catch return error.Canceled`; a handler that names
 `error.Canceled` or calls `recancel`; one that returns a value, or
-nothing; and any other `Io` call under `catch return error.X` (a read, an
-open, a connect). Those have many errors of their own, and the handler is
-written for them in code nothing cancels, the standard library's
-included.
+nothing. Of other `Io` calls (a read, an open, a connect), one in a
+function whose error set is inferred (`!T`), merged (`||`) or declared in
+another file, any of which may hold `error.Canceled`; one in a test; and
+`concurrent`, which fails only for want of a thread. Those calls have many
+errors of their own, and the handler is written for them in code nothing
+cancels, the standard library's included. Which errors a call can return
+is beyond the syntax: an `Io` call is known by being passed `io`, so a
+function of the project's own that takes `io` and has no
+`error.Canceled` to return is reported too.
 
 ## Found in real code
 
@@ -102,8 +132,20 @@ an application framework: a lookup's wait for its answer, which turns a
 cancel into a timeout, and a retry's backoff sleep, which turns it into an
 error of its own. Nothing in the standard library or in fourteen
 well-known public Zig projects. Read as any `Io` call under
-`catch return error.X`, the same code gives 189 more, 45 of them in the
+`catch return error.X`, the same code gives 196 more, 45 of them in the
 standard library (an `openFile`, a `length`, a `std.process.run`), which
-is why the rule stops at waits.
+is why the rule stops at waits, unless the function's error set is
+written out without `error.Canceled`.
+
+Read that way (#271), it adds 24 over the Zig 0.17.1 lib directory, eleven
+application repos and the fourteen public projects. Three are the issue's
+kind, in an application framework: a private CA file read and the system
+roots' rescan, which say the certificates were unreadable or missing, and
+a resolver's configuration read, which says the nameservers were
+unreachable. One is a false report there, a connect of the framework's own
+that is passed `io` and cannot return `error.Canceled`. Seventeen are in
+the standard library's toolchain discovery (`LibCInstallation`,
+`WindowsSdk`) and the build runner's web server, and three in command-line
+tools: code nothing cancels, where the set is meant as written.
 
 [All rules](index.md)
