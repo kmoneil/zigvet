@@ -18,24 +18,35 @@
 //! parameter or the `child` of an optional's type info, it holds for every
 //! type but these.
 //!
+//! The same slip one step shorter gives the whole optional `undefined`
+//! (`slot.* = undefined;`, then `&slot.*.?`), which leaves its null
+//! undefined whatever the payload: Debug's 0xaa fill reads as null in an
+//! optional with a flag of its own, so `.?` panics, and an `if` that
+//! captures the payload is skipped in every mode (#258).
+//!
 //! What is reported is an assignment, or a local's declaration, of
 //! `@as(T, undefined)`, where `T` is a pointer or slice type written out
 //! (not `[*c]` or `allowzero`, which keep a flag), `anyerror` or an error
 //! set, or a name declared as one, or generic: a parameter of a function
 //! around it (`comptime T: type`), or a `child` (`o.child` of
-//! `.optional => |o|`). Then the same place, as written, is unwrapped
-//! later in the function: `.?`, an `if` or `while` that captures its
-//! payload, `orelse`, or a comparison with `null`. The report is on the
-//! place.
+//! `.optional => |o|`). Or an assignment of a bare `undefined`, or of an
+//! `if` with an arm that is one (`if (is_message) .{} else undefined`), or
+//! a `var` declared `?T` and given one. Then the same place, as written, is
+//! unwrapped later in the function, in a statement after the store's:
+//! `.?`, an `if` or `while` that captures its payload, `orelse`, or a
+//! comparison with `null`. The report is on the place.
 //!
 //! Not reported: a payload type that keeps a flag (an integer, a struct,
 //! an array), or one the file does not show (`Session`, from another
 //! file); a place assigned whole, or whose address is taken (`&dst.*`),
-//! before the unwrap, which may store a defined value; a store or an
-//! unwrap in a `defer` or `errdefer`, which runs when the block is left;
-//! and a generic payload whose type the function asks `@typeInfo` about,
-//! as code that reads a pointer aside does
-//! (`if (comptime @typeInfo(o.child) == .pointer)`).
+//! before the unwrap, which may store a defined value; an unwrap in
+//! another branch of an `if` or a `switch` than the store; a store or an
+//! unwrap in a `defer` or `errdefer`, which runs when the block is left; a
+//! generic payload whose type the function asks `@typeInfo` about, as code
+//! that reads a pointer aside does
+//! (`if (comptime @typeInfo(o.child) == .pointer)`); and a `const` given
+//! `undefined`, which nothing can fill through `.?`: a placeholder, as a
+//! type checker's fixtures write.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -53,24 +64,29 @@ const types = @import("types.zig");
 /// type whose null is one of its values, then unwrapped. Everything is
 /// allocated with `arena`.
 pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    // Few files write `@as(T, undefined)`: look before reading a node.
-    if (std.mem.find(u8, tree.source, "undefined)") == null) return;
+    if (std.mem.find(u8, tree.source, "undefined") == null) return;
     var t: ?types.Types = null;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         const store = stored(tree, node) orelse continue;
-        const payload = undefinedAs(tree, store.value) orelse continue;
+        const given = undefinedGiven(tree, node, store.value) orelse continue;
         if (t == null) t = try .init(arena, tree);
-        const kind = holdsNull(t.?, payload, 0) orelse continue;
+        const kind: Kind = switch (given) {
+            .whole => .whole,
+            .payload => |payload| holdsNull(t.?, payload, 0) orelse continue,
+        };
         const body = bodyAround(tree, t.?.parents, node) orelse continue;
-        if (kind == .generic and asksTypeInfo(tree, body, payload)) continue;
-        const unwrap = try unwrapped(arena, tree, body, store, tree.lastToken(node)) orelse continue;
+        if (kind == .generic and asksTypeInfo(tree, body, given.payload)) continue;
+        const unwrap = try unwrapped(arena, tree, t.?.parents, body, store, node) orelse continue;
         try findings.append(arena, .{
             .offset = tree.tokenStart(store.first),
             .hint = hint,
             .detail = .{ .hollow = .{
                 .place = tree.source[tree.tokenStart(store.first)..tokenEnd(tree, store.last)],
-                .payload = tree.getNodeSource(payload),
+                .payload = switch (given) {
+                    .whole => null,
+                    .payload => |payload| tree.getNodeSource(payload),
+                },
                 .unwrap = unwrap,
                 .generic = kind == .generic,
             } },
@@ -103,10 +119,47 @@ fn stored(tree: *const Ast, node: Node.Index) ?Store {
     }
 }
 
-/// `T` of `@as(T, undefined)`, through parentheses.
-fn undefinedAs(tree: *const Ast, value: Node.Index) ?Node.Index {
-    var n = value;
-    while (tree.nodeTag(n) == .grouped_expression) n = tree.nodeData(n).node_and_token[0];
+/// What a store of `undefined` leaves undefined: the payload of an
+/// `@as(T, undefined)`, `T` as written, or the whole optional.
+const Given = union(enum) { payload: Node.Index, whole };
+
+/// What `store`, the store `node` makes, gives its place that is
+/// undefined: `@as(T, undefined)`, through parentheses, or a bare
+/// `undefined`, or an `if` with one arm `undefined`
+/// (`if (is_message) .{} else undefined`), when the place may be an
+/// optional: any place an assignment names, which an unwrap after it shows
+/// to be one, or a `var` declared `?T`. Not a `const`, which nothing can
+/// fill through `.?`: a placeholder, as a type checker's fixtures write.
+fn undefinedGiven(tree: *const Ast, node: Node.Index, value: Node.Index) ?Given {
+    const n = ungrouped(tree, value);
+    if (isUndefined(tree, n)) {
+        if (tree.nodeTag(node) == .assign) return .whole;
+        const decl = tree.fullVarDecl(node).?;
+        if (tree.tokenTag(decl.ast.mut_token) != .keyword_var) return null;
+        const type_node = decl.ast.type_node.unwrap() orelse return null;
+        return if (tree.nodeTag(type_node) == .optional_type) .whole else null;
+    }
+    return .{ .payload = undefinedAs(tree, n) orelse return null };
+}
+
+/// Whether `n` is `undefined`, or an `if` with an arm that is.
+fn isUndefined(tree: *const Ast, n: Node.Index) bool {
+    if (isName(tree, n, "undefined")) return true;
+    const full = tree.fullIf(n) orelse return false;
+    if (isName(tree, ungrouped(tree, full.ast.then_expr), "undefined")) return true;
+    const otherwise = full.ast.else_expr.unwrap() orelse return false;
+    return isName(tree, ungrouped(tree, otherwise), "undefined");
+}
+
+/// `n` through parentheses.
+fn ungrouped(tree: *const Ast, n: Node.Index) Node.Index {
+    var inner = n;
+    while (tree.nodeTag(inner) == .grouped_expression) inner = tree.nodeData(inner).node_and_token[0];
+    return inner;
+}
+
+/// `T` of `@as(T, undefined)`.
+fn undefinedAs(tree: *const Ast, n: Node.Index) ?Node.Index {
     switch (tree.nodeTag(n)) {
         .builtin_call_two, .builtin_call_two_comma => {},
         else => return null,
@@ -118,10 +171,11 @@ fn undefinedAs(tree: *const Ast, value: Node.Index) ?Node.Index {
     return params[0];
 }
 
-/// How a payload type's optional comes to keep its null in the payload:
-/// always, for a type written as a pointer, a slice or an error set; or
-/// for some types, when the type is a parameter.
-const Kind = enum { written, generic };
+/// How a store leaves an optional's null undefined: through a payload
+/// that keeps it, always, for a type written as a pointer, a slice or an
+/// error set, or for some types, when the type is a parameter; or with the
+/// whole optional, for every type.
+const Kind = enum { written, generic, whole };
 
 /// Whether an optional of `type_expr` keeps its null in the payload's own
 /// bits, and how the file shows it: a pointer or slice type written out
@@ -214,11 +268,13 @@ fn bodyAround(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.
     return null;
 }
 
-/// What `body` does first with `store`'s place after token `after`, when
-/// that is to unwrap it: the unwrap as a message names it (`dst.*.?`,
-/// `if (dst.*)`). Null when the first is a store of the whole place or a
-/// taking of its address, or when nothing after unwraps it.
-fn unwrapped(arena: Allocator, tree: *const Ast, body: Node.Index, store: Store, after: Ast.TokenIndex) Allocator.Error!?[]const u8 {
+/// What `body` does first with `store`'s place after `stored_by`, the
+/// store, when that is to unwrap it: the unwrap as a message names it
+/// (`dst.*.?`, `if (dst.*)`). Null when the first is a store of the whole
+/// place or a taking of its address, or when nothing after unwraps it.
+fn unwrapped(arena: Allocator, tree: *const Ast, parents: []const Node.OptionalIndex, body: Node.Index, store: Store, stored_by: Node.Index) Allocator.Error!?[]const u8 {
+    // Runs when the block is left, not where it is written.
+    if (deferred(tree, parents, stored_by)) return null;
     var first: ?struct { at: Ast.TokenIndex, node: Node.Index, by: By } = null;
     var pending: std.ArrayList(Node.Index) = .empty;
     try pending.append(arena, body);
@@ -230,12 +286,43 @@ fn unwrapped(arena: Allocator, tree: *const Ast, body: Node.Index, store: Store,
         const use = useOf(tree, node) orelse continue;
         if (!isPlace(tree, use.operand, store)) continue;
         const at = tree.firstToken(use.operand);
-        if (at <= after) continue;
+        if (at <= tree.lastToken(stored_by)) continue;
         if (first) |f| if (f.at <= at) continue;
+        if (!reachedAfter(tree, parents, stored_by, use.operand)) continue;
         first = .{ .at = at, .node = node, .by = use.by };
     }
     const f = first orelse return null;
     return named(arena, tree, f.node, f.by, tree.source[tree.tokenStart(store.first)..tokenEnd(tree, store.last)]);
+}
+
+/// Whether `node` is in a `defer` or an `errdefer` of the function it is
+/// in.
+fn deferred(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.Index) bool {
+    var up = parents[@backingInt(node)].unwrap();
+    while (up) |parent| : (up = parents[@backingInt(parent)].unwrap()) {
+        switch (tree.nodeTag(parent)) {
+            .@"defer", .@"errdefer" => return true,
+            .fn_decl, .test_decl => return false,
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Whether `use`, written after `from`, runs after it: the innermost node
+/// around both is a block, so `use` is in a statement after the one `from`
+/// is in, and not in another branch of an `if` or a `switch` `from` is in
+/// one of.
+fn reachedAfter(tree: *const Ast, parents: []const Node.OptionalIndex, from: Node.Index, use: Node.Index) bool {
+    var up = parents[@backingInt(from)].unwrap();
+    while (up) |around| : (up = parents[@backingInt(around)].unwrap()) {
+        if (tree.lastToken(around) < tree.lastToken(use)) continue;
+        return switch (tree.nodeTag(around)) {
+            .block, .block_semicolon, .block_two, .block_two_semicolon => true,
+            else => false,
+        };
+    }
+    return false;
 }
 
 /// The unwrap `node` makes of `place`, as a message names it, or null for
@@ -334,7 +421,7 @@ fn expectHollow(source: [:0]const u8, expected: []const u8) !void {
     for (findings.items) |finding| {
         const loc = report.location(source, finding.offset);
         const h = finding.detail.hollow;
-        try out.writer.print("{d}:{d} {s} = {s}, {s}{s}\n", .{ loc.line + 1, loc.column + 1, h.place, h.payload, h.unwrap, if (h.generic) " (generic)" else "" });
+        try out.writer.print("{d}:{d} {s} = {s}, {s}{s}\n", .{ loc.line + 1, loc.column + 1, h.place, h.payload orelse "undefined", h.unwrap, if (h.generic) " (generic)" else "" });
     }
     try expect.findings(@src(), expected, out.written());
 }
@@ -402,7 +489,7 @@ test "not reported: a payload with a flag of its own, or not shown, a store or a
         \\fn other_place(r: *Rec, q: *Rec) void { r.p = @as(*u8, undefined); _ = q.p.?; }
         \\fn before(r: *Rec) void { _ = r.p.?; r.p = @as(*u8, undefined); }
         \\fn never(r: *Rec) void { r.p = @as(*u8, undefined); }
-        \\fn plain(r: *Rec) void { r.p = undefined; _ = r.p.?; }
+        \\fn branch(r: *Rec, b: bool) void { if (b) { r.p = @as(*u8, undefined); } else _ = r.p.?; }
         \\fn parseInto(comptime T: type, c: *Ctx, out: *T) !void {
         \\    switch (@typeInfo(T)) {
         \\        .optional => |o| {
@@ -419,6 +506,45 @@ test "not reported: a payload with a flag of its own, or not shown, a store or a
         \\    }
         \\}
         \\fn result(r: *Rec, e: *anyerror!*u8) void { e.* = @as(*u8, undefined); if (e.*) |*v| v.* = r.p.? else |_| {} }
+    , "");
+}
+
+test "a whole optional given undefined, then unwrapped, whatever its payload (#258)" {
+    try expectHollow(
+        \\fn set(slot: *?u32) void {
+        \\    if (slot.* == null) slot.* = undefined;
+        \\    fill(&slot.*.?);
+        \\}
+        \\fn bare(slot: *?[]const u8) void { slot.* = undefined; fill(&slot.*.?); }
+        \\fn generic(comptime T: type, slot: *?T, is_message: bool) !void {
+        \\    if (slot.* == null) slot.* = if (is_message) .{} else undefined;
+        \\    try readInto(&slot.*.?);
+        \\}
+        \\fn local() u32 { var n: ?u32 = undefined; return n orelse unreachable; }
+        \\fn taken(r: *Rec) void { r.n = (undefined); if (r.n) |*n| n.* = 1; }
+        \\fn after(r: *Rec, b: bool) void { if (b) r.n = undefined; switch (r.n.?) { else => {} } }
+    ,
+        \\2:25 slot.* = undefined, slot.*.?
+        \\5:36 slot.* = undefined, slot.*.?
+        \\7:25 slot.* = undefined, slot.*.?
+        \\10:22 n = undefined, n orelse
+        \\11:26 r.n = undefined, if (r.n)
+        \\12:42 r.n = undefined, r.n.?
+        \\
+    );
+}
+
+test "not reported: a whole optional given undefined, then stored, in another branch, deferred, or a local not shown optional" {
+    try expectHollow(
+        \\fn whole(r: *Rec) void { r.n = undefined; r.n = 7; _ = r.n.?; }
+        \\fn address(r: *Rec) void { r.n = undefined; fill(&r.n); _ = r.n.?; }
+        \\fn branch(r: *Rec, b: bool) void { if (b) { r.n = undefined; } else _ = r.n.?; }
+        \\fn prong(r: *Rec, k: Kind) void { switch (k) { .a => r.n = undefined, .b => _ = r.n.? } }
+        \\fn later(r: *Rec) void { r.n = 1; defer r.n = undefined; _ = r.n.?; }
+        \\fn cptr() void { var p: [*c]u8 = undefined; if (p == null) return; }
+        \\fn alias() void { var n: Opt = undefined; _ = n.?; }
+        \\fn placeholder() void { const foo: ?i32 = undefined; if (foo) |bar| _ = bar; }
+        \\fn before(r: *Rec) void { _ = r.n.?; r.n = undefined; }
     , "");
 }
 
