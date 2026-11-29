@@ -67,10 +67,15 @@ it is valid until the next `intern`.
 
 ## What grow reports
 
-A pointer local made with `&x.items[...]`, `x.items` or a slice of it,
+A pointer local made with `&x.items[...]` or `&x.items[...].field`,
+`x.items` or a slice of it,
 `x.addOne(...)` and its kind when the file shows `x` is an `ArrayList`, or
 `x.getPtr(...)`, `x.getOrPut(...)`, `x.getEntry(...)` and their kind when
-it shows `x` is a hash map; what an `if` captures from such a `getPtr`; a
+it shows `x` is a hash map; a method of the file's own called on `s`
+whose every return points into one list field of its receiver, as
+`fn itemAt(s: *Store, at: usize) *Item { return &s.items.items[at]; }`
+makes `s.itemAt(at)` point into `s.items`; what an `if` captures from such
+a `getPtr`; a
 `for` over `x.items` or a slice of it; or a local made with
 `x.buffered()`, `x.peek(...)`, `x.take(...)` and their kind
 (`peekGreedy`, `takeArray`, `takeDelimiterExclusive`, ...), or a slice of
@@ -82,7 +87,10 @@ reallocate (`append`, `appendSlice`, `insert`, `addOne`, `resize`,
 `fetchPut`, `ensureTotalCapacity` and the rest for a map; for a reader,
 any call that can read more: `fill`, `fillMore`, `rebase`, and those
 named `peek`, `take`, `discard`, `read`, `stream`, `append` or `alloc`
-and more), and on a path
+and more), or a method of the file's own called on what holds the list,
+when the list is a field (`s.add(...)` for `s.items`), that calls one of
+those on its receiver's field, or calls another method of the type that
+does ([#273](https://github.com/kmoneil/zigvet/issues/273)); and on a path
 after it a use of the pointer, or the `for`'s next turn: later in the same
 block, after the loop or block a `break` leaves, or on the next turn of a
 loop around the call that the pointer was declared outside of.
@@ -102,7 +110,11 @@ length, `found_existing` or `index` read out of it, which are copies; a
 a `getOrPut` made the pointer and so left a free slot; a reader made with
 `fixed`, which reads the bytes it was given in place; `toss`, which reads
 nothing; a list, map or reader handed to a call, which only the callee
-can judge; and a type the file does not show, such as
+can judge; of a method called on what holds a list, one that grows
+another of its lists, one two methods away from the growing call, and one
+the file does not declare; a method that returns other memory on some
+path, which may be what the caller gets; and a type the file does not
+show, such as
 `std.SegmentedList`, whose elements never move.
 
 Across methods, a method of a struct whose doc comment says what it
