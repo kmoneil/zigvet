@@ -389,8 +389,9 @@ pub const Finding = struct {
     pub const Hollow = struct {
         /// The optional given an undefined payload, as written: `dst.*`.
         place: []const u8,
-        /// The payload's type, as written: `[]const u8`.
-        payload: []const u8,
+        /// The payload's type, as written: `[]const u8`; null when the
+        /// whole optional is given `undefined`.
+        payload: ?[]const u8,
         /// What unwraps it after: `dst.*.?`, `if (dst.*)`.
         unwrap: []const u8,
         /// Whether the payload's type is a generic function's, which keeps
@@ -681,9 +682,14 @@ fn writeCounter(w: *Writer, c: Finding.Counter) Writer.Error!void {
 /// hollow's message: the store, the unwrap, and which payloads keep their
 /// optional's null.
 fn writeHollow(w: *Writer, h: Finding.Hollow) Writer.Error!void {
-    try w.print("`{s}` is given `@as({s}, undefined)`, then unwrapped by `{s}`: ", .{ h.place, h.payload, h.unwrap });
+    const payload = h.payload orelse {
+        try w.print("`{s}` is given `undefined`, then unwrapped by `{s}`: ", .{ h.place, h.unwrap });
+        try w.writeAll("that leaves undefined whether the optional is null, whatever its payload: Debug's 0xaa fill reads as null in an optional with a flag of its own (`?u32`) and as set in one without, and a release build may drop the store and read what the bytes held before");
+        return;
+    };
+    try w.print("`{s}` is given `@as({s}, undefined)`, then unwrapped by `{s}`: ", .{ h.place, payload, h.unwrap });
     if (h.generic) {
-        try w.print("when `{s}` is a pointer, a slice or an error set, its optional keeps its null in the payload's own bits", .{h.payload});
+        try w.print("when `{s}` is a pointer, a slice or an error set, its optional keeps its null in the payload's own bits", .{payload});
     } else try w.writeAll("an optional of a pointer, a slice or an error set keeps its null in the payload's own bits");
     try w.writeAll(", which this leaves undefined: Debug's 0xaa fill reads as set, and a release build may drop the store and read as null what the bytes held before");
 }

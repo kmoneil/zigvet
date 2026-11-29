@@ -88,7 +88,8 @@ first trips its rule, and the fix reports nothing.
 - buckets: a std `HashMap`'s `capacity()`, its buckets, tested as room
   for items before an insert that assumes capacity.
 - hollow: an optional given `@as(T, undefined)` of a pointer, slice or
-  error set, then unwrapped, which tests bits left undefined.
+  error set, or any optional given a bare `undefined`, then unwrapped,
+  which tests bits left undefined.
 - race: a container-level optional holding atomics or a lock, asked
   whether it is null by value.
 - wrap: a test for unsigned wraparound after a plain `+`, which panics
@@ -827,7 +828,9 @@ optional of a pointer, a slice or an error set keeps its null in the
 payload's own bits, so `@as(T, undefined)` leaves it neither null nor set,
 and the `.?` after it branches on undefined: Debug's 0xaa fill reads as
 set, while ReleaseSafe can read it as null and lose what was written
-through it.
+through it. A bare `undefined` (`slot.* = undefined;`) does the same to
+any optional, whatever its payload: Debug reads a `?u32` as null, and the
+`.?` panics.
 
 ```zig
 fn copyName(gpa: std.mem.Allocator, src: []const u8, dst: *?[]const u8) !void {
