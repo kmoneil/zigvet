@@ -19,6 +19,7 @@ found in real code.
 | [freed](freed.md) | A function that returns what its own `defer` frees, or a `std.json` value parsed out of it | The caller reads freed memory |
 | [grow](grow.md) | A pointer into a list's items or a reader's buffer, kept across a call that can move them | The pointer reads freed memory once the list grows, or other bytes once the reader refills |
 | [copy](copy.md) | A `std.Io.Writer` or `Reader` interface copied out of the struct it belongs to | The first flush reads whatever sits next to the copy as its parent, and crashes |
+| [gone](gone.md) | A value read through after a statement earlier in its block released it (`s.destroy();`, then `s.id`; `list.deinit(gpa);`, then `list.append`) | It reads freed memory: Debug faults or reads what the allocator wrote over it, and a release build often reads the right value by luck |
 
 ## Error paths: double frees, leaks, held locks
 

@@ -21,7 +21,7 @@ but silent wrongness.
 [The rules](rules/index.md){: .btn .mr-2 }
 [GitHub](https://github.com/kmoneil/zigvet){: .btn }
 
-- **Thirty-four rules.** Twenty-five have found real bugs: in Zig's own standard
+- **Thirty-five rules.** Twenty-six have found real bugs: in Zig's own standard
   library and compiler, in well-known open-source Zig projects, and in
   application code.
 - **Syntax only.** No build, no configuration. It reads Zig's standard
@@ -83,7 +83,7 @@ Each rule is one word for what it catches. [The rules](rules/index.md)
 page shows them all with what goes wrong.
 
 - **Dangling pointers:** [escape](rules/escape.md), [freed](rules/freed.md),
-  [grow](rules/grow.md), [copy](rules/copy.md)
+  [grow](rules/grow.md), [copy](rules/copy.md), [gone](rules/gone.md)
 - **Error paths, double frees, leaks, held locks:**
   [refill](rules/refill.md), [owner](rules/owner.md), [kept](rules/kept.md),
   [handed](rules/handed.md), [torn](rules/torn.md), [twice](rules/twice.md),
