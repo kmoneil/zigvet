@@ -36,6 +36,15 @@
 //! out (a parameter, a call; an initializer in a `const` it declares is
 //! read), and a value of a number or `bool` type, which holds no string.
 //!
+//! So is a method's result that `x` holds, `x.m()` with `m` one of the
+//! file's own (#266): its doc comment says the result is `x`'s (a promise
+//! as `grow` reads one, `valid until deinit`, or `gone at`, `owned by`,
+//! `freed by`), or it returns memory from an arena that is a field of its
+//! receiver (`c.arena.allocator().dupe(...)`) and the type's `deinit`
+//! frees that field. A local returned whole counts with what is stored into
+//! a field of it before the `return` (`out.status = try call.finish();
+//! return out;`), as it does with a `const` declared with a view.
+//!
 //! Not reported: a call that takes `x` and returns something else
 //! (`return parse(x.items)`, `return gpa.dupe(u8, x.items)`), or hands it
 //! over (`toOwnedSlice`); a length or an element read out of it; an
@@ -50,14 +59,19 @@ const Allocator = std.mem.Allocator;
 const children = @import("children.zig");
 const escape = @import("escape.zig");
 const expect = @import("expect.zig");
+const grow = @import("grow.zig");
 const kept = @import("kept.zig");
 const refill = @import("refill.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const types = @import("types.zig");
 
 /// Appends a finding for every `return` of what a `defer` before it in its
 /// block frees. Everything is allocated with `arena`.
 pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    // What the file shows of its types, made the first time a method's
+    // result is asked about.
+    var file_types: ?types.Types = null;
     for (0..tree.nodes.len) |i| {
         const block: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [2]Node.Index = undefined;
@@ -89,7 +103,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
                 if (tree.nodeMainToken(node) > until) continue;
                 const value = tree.nodeData(node).opt_node.unwrap() orelse continue;
                 var views: std.ArrayList(View) = .empty;
-                const scope: Scope = .{ .nodes = nodes.items, .at = tree.nodeMainToken(node) };
+                const scope: Scope = .{ .nodes = nodes.items, .at = tree.nodeMainToken(node), .types = &file_types };
                 try viewsOf(arena, tree, value, name, scope, "", &views);
                 for (views.items) |view| try findings.append(arena, try findingOf(arena, tree, view, name, call, operand));
             }
@@ -100,14 +114,17 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
 const hint_deinit = "hand the memory over instead: return what `toOwnedSlice` gives, which empties it so the defer frees nothing, or make the defer an errdefer";
 const hint_free = "make the defer an errdefer, so it frees only when the function fails and the caller owns what it returns";
 const hint_borrow = "pass `.allocate = .alloc_always`, so every string is copied into the parsed value's own memory, or keep the input alive as long as the value";
+const hint_owned = "copy it with the caller's allocator before the defer runs (`gpa.dupe`), or make the defer an errdefer and hand the value over";
 
-/// A view `viewsOf` finds, and the `const` that holds it until the
-/// `return` when one does (`const parsed = ...; return parsed;`).
-const View = struct { node: Node.Index, through: []const u8 };
+/// A view `viewsOf` finds, the `const` or local that holds it until the
+/// `return` when one does (`const parsed = ...; return parsed;`), and,
+/// for a method's result, what ties it to the value freed.
+const View = struct { node: Node.Index, through: []const u8, owner: []const u8 = "" };
 
 /// Where a name a `return` gives is looked up: the nodes after the
-/// `defer`, and the `return`'s token, which its `const` comes before.
-const Scope = struct { nodes: []const Node.Index, at: Ast.TokenIndex };
+/// `defer`, and the `return`'s token, which its `const` comes before; and
+/// the file's types, made when first needed.
+const Scope = struct { nodes: []const Node.Index, at: Ast.TokenIndex, types: *?types.Types };
 
 /// The finding for `view`, returned while `call` frees `operand`, which is
 /// `name` as written.
@@ -124,10 +141,12 @@ fn findingOf(arena: Allocator, tree: *const Ast, view: View, name: []const u8, c
             .borrowed = tree.getNodeSource(input),
         } } };
     }
-    return .{ .offset = offset, .hint = if (deinits(tree, call, operand)) hint_deinit else hint_free, .detail = .{ .freed = .{
+    const hint = if (view.owner.len != 0) hint_owned else if (deinits(tree, call, operand)) hint_deinit else hint_free;
+    return .{ .offset = offset, .hint = hint, .detail = .{ .freed = .{
         .returned = tree.getNodeSource(view.node),
         .release = release,
         .through = view.through,
+        .owner = view.owner,
     } } };
 }
 
@@ -145,6 +164,7 @@ fn deinits(tree: *const Ast, call: Node.Index, operand: Node.Index) bool {
 /// `value`, or empty.
 fn viewsOf(arena: Allocator, tree: *const Ast, value: Node.Index, name: []const u8, scope: Scope, through: []const u8, out: *std.ArrayList(View)) Allocator.Error!void {
     if (isView(tree, value, name) or borrows(tree, value, name) != null) return out.append(arena, .{ .node = value, .through = through });
+    if (try ownedResult(arena, tree, scope, value, name)) |owner| return out.append(arena, .{ .node = value, .through = through, .owner = owner });
     switch (tree.nodeTag(value)) {
         .grouped_expression => return viewsOf(arena, tree, tree.nodeData(value).node_and_token[0], name, scope, through, out),
         .@"try" => return viewsOf(arena, tree, tree.nodeData(value).node, name, scope, through, out),
@@ -153,13 +173,10 @@ fn viewsOf(arena: Allocator, tree: *const Ast, value: Node.Index, name: []const 
             try viewsOf(arena, tree, lhs, name, scope, through, out);
             return viewsOf(arena, tree, rhs, name, scope, through, out);
         },
-        // One `const` deep, declared after the defer: `return parsed;`.
-        .identifier => {
-            if (through.len != 0) return;
-            const local = tree.tokenSlice(tree.nodeMainToken(value));
-            const init = lastConst(tree, scope.nodes, local, 0, scope.at) orelse return;
-            return viewsOf(arena, tree, init, name, scope, local, out);
-        },
+        // One local deep, after the defer: a `const` declared with it
+        // (`return parsed;`), or a store into a field of it
+        // (`out.status = try call.finish(); return out;`, #266).
+        .identifier => if (through.len == 0) try localViews(arena, tree, tree.tokenSlice(tree.nodeMainToken(value)), name, scope, out),
         .if_simple, .@"if" => {
             const full = tree.fullIf(value).?;
             try viewsOf(arena, tree, full.ast.then_expr, name, scope, through, out);
@@ -173,6 +190,115 @@ fn viewsOf(arena: Allocator, tree: *const Ast, value: Node.Index, name: []const 
         },
         else => return partsOf(arena, tree, value, name, scope, through, out),
     }
+}
+
+/// For `viewsOf`, the views a `return` of the local `local` gives: what
+/// the `const` declaring it after the defer holds, and what is stored into
+/// a field of it before the `return`.
+fn localViews(arena: Allocator, tree: *const Ast, local: []const u8, name: []const u8, scope: Scope, out: *std.ArrayList(View)) Allocator.Error!void {
+    if (lastConst(tree, scope.nodes, local, 0, scope.at)) |init| try viewsOf(arena, tree, init, name, scope, local, out);
+    for (scope.nodes) |node| {
+        if (tree.nodeTag(node) != .assign or tree.nodeMainToken(node) > scope.at) continue;
+        const target, const stored = tree.nodeData(node).node_and_node;
+        if (tree.nodeTag(target) != .field_access) continue;
+        if (!isPlaceNamed(tree, tree.nodeData(target).node_and_token[0], local)) continue;
+        try viewsOf(arena, tree, stored, name, scope, local, out);
+    }
+}
+
+/// Whether `node` is the identifier `name`.
+fn isPlaceNamed(tree: *const Ast, node: Node.Index, name: []const u8) bool {
+    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
+}
+
+/// What ties `node`'s value to the memory `name` holds, when `node` is a
+/// call of a method of the file's own on `name` whose result is the
+/// receiver's (#266): its doc comment says so (`ownedDoc`), or it returns
+/// memory from an arena that is a field of the receiver, which the
+/// receiver's `deinit` frees. For the message.
+fn ownedResult(arena: Allocator, tree: *const Ast, scope: Scope, node: Node.Index, name: []const u8) Allocator.Error!?[]const u8 {
+    var buffer: [1]Node.Index = undefined;
+    const call = tree.fullCall(&buffer, node) orelse return null;
+    if (tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
+    const receiver, const method_token = tree.nodeData(call.ast.fn_expr).node_and_token;
+    if (!isName(tree, receiver, name)) return null;
+    if (scope.types.* == null) scope.types.* = try .init(arena, tree);
+    const t = scope.types.*.?;
+    const fn_decl, const by_method = t.callee(call.ast.fn_expr) orelse return null;
+    if (by_method != 1) return null;
+    const method = tree.tokenSlice(method_token);
+    if (try grow.docComment(arena, tree, fn_decl)) |doc| {
+        if (ownedDoc(doc)) return try arena.print("`{s}`'s doc comment ties to `{s}`", .{ method, name });
+    }
+    const field = try arenaField(arena, tree, t, fn_decl) orelse return null;
+    return try arena.print("`{s}` allocates from `{s}.{s}`", .{ method, name, field });
+}
+
+/// Whether a doc comment, lowercased, says what the function returns is
+/// the value's own, gone when it is: as `grow` reads a promise
+/// (`valid until deinit`, `for the life of`), or `gone at`, `owned by`,
+/// `freed by`, `freed at` or `freed when`.
+fn ownedDoc(doc: []const u8) bool {
+    if (grow.promisesToKeep(doc)) return true;
+    for ([_][]const u8{ "gone at", "owned by", "freed by", "freed at", "freed when" }) |phrase| {
+        if (std.mem.find(u8, doc, phrase) != null) return true;
+    }
+    return false;
+}
+
+/// The field of its receiver that `fn_decl`, a method, returns memory
+/// from: an allocator it makes of the field (`c.arena.allocator().dupe(u8,
+/// s)`), when the type's own `deinit` releases that field
+/// (`c.arena.deinit()`).
+fn arenaField(arena: Allocator, tree: *const Ast, t: types.Types, fn_decl: Node.Index) Allocator.Error!?[]const u8 {
+    var buffer: [1]Node.Index = undefined;
+    const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
+    var params = proto.iterate(tree);
+    const self = tree.tokenSlice((params.next() orelse return null).name_token orelse return null);
+    const container = t.enclosingContainer(fn_decl) orelse return null;
+    const deinit = types.memberFn(tree, container, "deinit") orelse return null;
+    var nodes: std.ArrayList(Node.Index) = .empty;
+    try within(arena, tree, tree.nodeData(fn_decl).node_and_node[1], &nodes);
+    for (nodes.items) |node| {
+        if (tree.nodeTag(node) != .@"return") continue;
+        var value = tree.nodeData(node).opt_node.unwrap() orelse continue;
+        if (tree.nodeTag(value) == .@"try") value = tree.nodeData(value).node;
+        const field = allocatedFrom(tree, value, self) orelse continue;
+        if (releasesField(tree, deinit, field)) return field;
+    }
+    return null;
+}
+
+/// The field of `self` that `value` allocates from:
+/// `self.field.allocator().method(...)`.
+fn allocatedFrom(tree: *const Ast, value: Node.Index, self: []const u8) ?[]const u8 {
+    var buffer: [1]Node.Index = undefined;
+    const call = tree.fullCall(&buffer, value) orelse return null;
+    if (tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
+    const made = tree.nodeData(call.ast.fn_expr).node_and_token[0];
+    var inner: [1]Node.Index = undefined;
+    const get = tree.fullCall(&inner, made) orelse return null;
+    if (get.ast.params.len != 0 or tree.nodeTag(get.ast.fn_expr) != .field_access) return null;
+    const holder, const getter = tree.nodeData(get.ast.fn_expr).node_and_token;
+    if (!std.mem.eql(u8, tree.tokenSlice(getter), "allocator") or tree.nodeTag(holder) != .field_access) return null;
+    const root, const field = tree.nodeData(holder).node_and_token;
+    if (!isPlaceNamed(tree, root, self)) return null;
+    return tree.tokenSlice(field);
+}
+
+/// Whether `deinit`'s body releases `field` of its receiver: a statement,
+/// or the one statement of a `defer`, `x.field.deinit()`.
+fn releasesField(tree: *const Ast, deinit: Node.Index, field: []const u8) bool {
+    var block: [2]Node.Index = undefined;
+    const statements = tree.blockStatements(&block, tree.nodeData(deinit).node_and_node[1]) orelse return false;
+    for (statements) |statement| {
+        var s = statement;
+        if (tree.nodeTag(s) == .@"defer") s = tree.nodeData(s).node;
+        _, const operand = refill.releaseCall(tree, s) orelse continue;
+        if (tree.nodeTag(operand) != .field_access) continue;
+        if (std.mem.eql(u8, tree.tokenSlice(tree.nodeData(operand).node_and_token[1]), field)) return true;
+    }
+    return false;
 }
 
 /// Appends the views among the fields or elements of `value`, an
@@ -467,5 +593,62 @@ test "not reported: a json value that copies its strings, or can hold none" {
         \\fn other(gpa: Allocator, text: []const u8, kept_text: []const u8) !std.json.Parsed(Config) { const json = try gpa.dupe(u8, text); defer gpa.free(json); return std.json.parseFromSlice(Config, gpa, kept_text, .{}); }
         \\fn used(gpa: Allocator, text: []const u8) !u32 { const json = try gpa.dupe(u8, text); defer gpa.free(json); const parsed = try std.json.parseFromSlice(Config, gpa, json, .{}); defer parsed.deinit(); return parsed.value.port; }
         \\fn reader(gpa: Allocator, r: *std.json.Reader) !std.json.Parsed(Config) { var list: List = .empty; defer list.deinit(gpa); return std.json.parseFromTokenSource(Config, gpa, r, .{}); }
+    , "");
+}
+
+test "a method's result its receiver holds, returned past the defer that frees the receiver (#266)" {
+    try expectFreed(
+        \\const Call = struct {
+        \\    arena: std.heap.ArenaAllocator,
+        \\    status: []const u8 = "",
+        \\    /// How the call ended. The text is in the call's arena: gone at
+        \\    /// `deinit`.
+        \\    fn finish(c: *Call) ![]const u8 { return c.status; }
+        \\    fn message(c: *Call) ![]const u8 { return c.arena.allocator().dupe(u8, "gone"); }
+        \\    /// The headers, valid until `deinit`.
+        \\    fn headers(c: *Call) []const u8 { return c.status; }
+        \\    fn deinit(c: *Call) void { c.arena.deinit(); }
+        \\};
+        \\const Result = struct { status: []const u8, code: u32 = 0 };
+        \\fn ending(gpa: Allocator) ![]const u8 { var call: Call = .{ .arena = .init(gpa) }; defer call.deinit(); return call.finish(); }
+        \\fn arena(gpa: Allocator) ![]const u8 { var call: Call = .{ .arena = .init(gpa) }; defer call.deinit(); return try call.message(); }
+        \\fn valid(gpa: Allocator) []const u8 { var call: Call = .{ .arena = .init(gpa) }; defer call.deinit(); return call.headers(); }
+        \\fn stored(gpa: Allocator) !Result { var call: Call = .{ .arena = .init(gpa) }; defer call.deinit(); var out: Result = .{ .status = "" }; out.status = try call.finish(); return out; }
+        \\fn wrapped(gpa: Allocator) !Result { var call: Call = .{ .arena = .init(gpa) }; defer call.deinit(); return .{ .status = try call.message() }; }
+        \\fn items(gpa: Allocator) !Result { var list: std.ArrayList(u8) = .empty; defer list.deinit(gpa); var out: Result = .{ .status = "" }; out.status = list.items; return out; }
+        \\fn early(gpa: Allocator, c: bool) !Result { var call: Call = .{ .arena = .init(gpa) }; defer call.deinit(); var out: Result = .{ .status = "" }; if (c) return out; out.status = try call.finish(); return out; }
+    ,
+        \\13:112 call.finish() <- call.deinit()
+        \\14:115 call.message() <- call.deinit()
+        \\15:110 call.headers() <- call.deinit()
+        \\16:155 call.finish() as out <- call.deinit()
+        \\17:126 call.message() <- call.deinit()
+        \\18:148 list.items as out <- list.deinit(gpa)
+        \\19:182 call.finish() as out <- call.deinit()
+        \\
+    );
+}
+
+test "not reported: a method's result copied, said nothing of, an errdefer, a receiver not freed, a field the deinit leaves" {
+    try expectFreed(
+        \\const Call = struct {
+        \\    arena: std.heap.ArenaAllocator,
+        \\    pool: std.heap.ArenaAllocator,
+        \\    status: []const u8 = "",
+        \\    /// The text is in the call's arena: gone at `deinit`.
+        \\    fn finish(c: *Call) []const u8 { return c.status; }
+        \\    /// The call's numeric code.
+        \\    fn code(c: *Call) u32 { _ = c; return 3; }
+        \\    fn message(c: *Call) ![]const u8 { return c.pool.allocator().dupe(u8, "kept"); }
+        \\    fn deinit(c: *Call) void { c.arena.deinit(); }
+        \\};
+        \\fn copied(gpa: Allocator) ![]const u8 { var call: Call = .{ .arena = .init(gpa), .pool = .init(gpa) }; defer call.deinit(); return gpa.dupe(u8, call.finish()); }
+        \\fn plain(gpa: Allocator) u32 { var call: Call = .{ .arena = .init(gpa), .pool = .init(gpa) }; defer call.deinit(); return call.code(); }
+        \\fn onError(gpa: Allocator) []const u8 { var call: Call = .{ .arena = .init(gpa), .pool = .init(gpa) }; errdefer call.deinit(); return call.finish(); }
+        \\fn other(gpa: Allocator, kept: *Call) []const u8 { var call: Call = .{ .arena = .init(gpa), .pool = .init(gpa) }; defer call.deinit(); return kept.finish(); }
+        \\fn leftField(gpa: Allocator) ![]const u8 { var call: Call = .{ .arena = .init(gpa), .pool = .init(gpa) }; defer call.deinit(); return call.message(); }
+        \\fn unknown(gpa: Allocator, s: *Session) []const u8 { defer s.deinit(); return s.name(); }
+        \\const Result = struct { status: []const u8, code: u32 = 0 };
+        \\fn another(gpa: Allocator) !Result { var call: Call = .{ .arena = .init(gpa), .pool = .init(gpa) }; defer call.deinit(); var out: Result = .{ .status = "" }; var scratch: Result = .{ .status = "" }; scratch.status = call.finish(); _ = scratch; return out; }
     , "");
 }

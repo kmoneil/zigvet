@@ -208,6 +208,9 @@ pub const Finding = struct {
         /// For a parse, the input its strings can point into, as written:
         /// `json`.
         borrowed: []const u8 = "",
+        /// For a method's result, what ties it to what is freed, as the
+        /// message reads: "`finish`'s doc comment ties to `call`".
+        owner: []const u8 = "",
     };
 
     pub const Grow = struct {
@@ -648,6 +651,8 @@ fn writeFreed(w: *Writer, f: Finding.Freed) Writer.Error!void {
     if (f.through.len != 0) try w.print(" as `{s}`", .{f.through});
     if (f.borrowed.len != 0) {
         try w.print(", whose strings can point into `{s}`, which `defer {s}` above frees before the caller reads them", .{ f.borrowed, f.release });
+    } else if (f.owner.len != 0) {
+        try w.print(", which {s}, and `defer {s}` above frees it before the caller gets it", .{ f.owner, f.release });
     } else {
         try w.print(", which `defer {s}` above frees before the caller gets it", .{f.release});
     }

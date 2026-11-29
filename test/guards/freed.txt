@@ -1,0 +1,24 @@
+# freed's guards: each what keeps a report out, and the edit that takes it
+# away. Run with scripts/guardcheck.sh; with any one of them gone, a test
+# must fail. These are the guards of a method's result (#266).
+file src/freed.zig
+
+== a method called on what the defer frees
+-    if (!isName(tree, receiver, name)) return null;
++    if (false and !isName(tree, receiver, name)) return null;
+
+== a doc comment that ties the result to its receiver
+-        if (ownedDoc(doc)) return try arena.print("`{s}`'s doc comment ties to `{s}`", .{ method, name });
++        if (ownedDoc(doc) or true) return try arena.print("`{s}`'s doc comment ties to `{s}`", .{ method, name });
+
+== an arena the receiver's deinit frees
+-        if (releasesField(tree, deinit, field)) return field;
++        if (releasesField(tree, deinit, field) or true) return field;
+
+== a store into a field of the local returned, not of another
+-        if (!isPlaceNamed(tree, tree.nodeData(target).node_and_token[0], local)) continue;
++        if (false and !isPlaceNamed(tree, tree.nodeData(target).node_and_token[0], local)) continue;
+
+== a store before the return
+-        if (tree.nodeTag(node) != .assign or tree.nodeMainToken(node) > scope.at) continue;
++        if (tree.nodeTag(node) != .assign) continue;

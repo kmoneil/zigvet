@@ -45,6 +45,41 @@ and not others.
 The fix is `.{ .allocate = .alloc_always }`, which copies every string into
 the value's own memory, or keeping the input alive as long as the value.
 
+## A method's result
+
+```zig
+const Call = struct {
+    arena: std.heap.ArenaAllocator,
+
+    /// How the call ended. The text is in the call's arena: gone at
+    /// `deinit`.
+    fn finish(c: *Call) ![]const u8 {
+        return c.arena.allocator().dupe(u8, "the server went away");
+    }
+
+    fn deinit(c: *Call) void {
+        c.arena.deinit();
+    }
+};
+
+fn ending(gpa: std.mem.Allocator) ![]const u8 {
+    var call: Call = .{ .arena = .init(gpa) };
+    defer call.deinit();
+    return call.finish(); // in the arena the defer frees
+}
+```
+
+The same fault one call further away: what `finish` returns lives in the
+call's arena, and the `defer` frees the arena before the caller reads it.
+The program prints from freed memory, and dies there in Debug
+([#266](https://github.com/kmoneil/zigvet/issues/266)). It was met with
+the result put in a struct first, `out.status = try call.finish();
+return out;`, which counts too.
+
+Copy it with the caller's allocator before the `defer` runs
+(`return gpa.dupe(u8, try call.finish());`), or make the `defer` an
+`errdefer` and hand the call over.
+
 ## What freed reports
 
 `defer x.deinit(...)`, `defer a.free(x)`, `defer a.destroy(x)` or
@@ -66,11 +101,20 @@ or from a `const` the function declares with an initializer; options from
 anywhere else (a parameter, a call) are not known, and not reported. Nor is
 a value of a number or `bool` type, which holds no string.
 
+So is the result of a method of the file's own called on `x` (`x.m()`)
+that `x` holds: one whose doc comment says so, as a promise `grow` reads
+(`valid until deinit`, `for the life of`), or `gone at`, `owned by`,
+`freed by`; or one that returns memory from an arena that is a field of its
+receiver (`c.arena.allocator().dupe(...)`), when the type's `deinit` frees
+that field. A local returned whole counts with what is stored into a field
+of it before the `return` (`out.status = ...; return out;`).
+
 Not reported: a call that takes `x` and returns something else
 (`return parse(x.items)`, `return gpa.dupe(u8, x.items)`) or hands it over
 (`toOwnedSlice`); a length or an element read out of it; an `errdefer`, or
-a `defer` behind an `if`, which may not free on this path; and a `return`
-after an assignment to `x`.
+a `defer` behind an `if`, which may not free on this path; a `return`
+after an assignment to `x`; and a method whose doc comment says nothing of
+where its result lives and that allocates from nothing `deinit` frees.
 
 ## Found in real code
 
@@ -85,5 +129,9 @@ delimiter it held no longer matched, so the parser under test split no
 field. In the public projects, the two functions that return a value
 parsed out of what their `defer` frees, in ZLS and Roc, both pass
 `.allocate = .alloc_always`.
+
+A method's result is reported nowhere in the corpus either: Zig 0.17.1's
+standard library and compiler, the eleven application repos and the
+fourteen public projects give nothing new.
 
 [All rules](index.md)
