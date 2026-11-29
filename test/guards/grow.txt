@@ -1,0 +1,12 @@
+# grow's guards: each what keeps a report out, and the edit that takes it
+# away. Run with scripts/guardcheck.sh; with any one of them gone, a test
+# must fail.
+file src/grow.zig
+
+== a break goes on after the loop it leaves, not into that loop's next turn (#279)
+-            child = jumped orelse parent;
++            child = parent;
+
+== a call a return holds leaves the function (#279)
+-                .fn_decl, .test_decl, .@"return" => return false,
++                .fn_decl, .test_decl => return false,

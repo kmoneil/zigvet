@@ -90,6 +90,10 @@ loop around the call that the pointer was declared outside of.
 Not reported: the `AssumeCapacity` calls; a use in another branch of the
 `if` or another prong of the `switch` the call is in, or after a
 `continue` to a loop the pointer is declared in, which takes it again; a
+call a `return` holds (`return try list.append(gpa, x);`), after which
+nothing runs; a use in the condition of a loop a `break` after the call
+leaves, which does not run again
+([#279](https://github.com/kmoneil/zigvet/issues/279)); a
 call that comes, on every path from the pointer, after the list or map, or
 what holds it, is stored again (`s.list = saved;`, `list.* = .empty;`),
 which grows what was stored; a pointer taken again before the use; a
