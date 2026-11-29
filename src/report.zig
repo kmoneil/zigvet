@@ -11,7 +11,7 @@ const Writer = std.Io.Writer;
 
 /// Every rule, by the one lowercase word that names it in reports and in
 /// allow comments.
-pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan };
+pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless };
 
 /// Where a value made on the stack leaves the function that made it, or,
 /// for `outer_local`, the turn of the loop that made it.
@@ -73,6 +73,7 @@ pub const Finding = struct {
         remainder: Remainder,
         parsed: Parsed,
         orphan: Orphan,
+        nameless: Nameless,
         allow: Allow,
     };
 
@@ -428,6 +429,15 @@ pub const Finding = struct {
         initializer: bool = false,
     };
 
+    pub const Nameless = struct {
+        /// The value named, as written: `code`.
+        value: []const u8,
+        /// Its type, an enum left open with `_`, as written: `Code`.
+        type: []const u8,
+        /// Named by a `{t}` in a format string, not by `@tagName` itself.
+        placeholder: bool,
+    };
+
     /// An allow comment that suppresses nothing, and why.
     pub const Allow = union(enum) {
         /// Well formed, but nothing on the line below breaks the rule.
@@ -476,6 +486,7 @@ pub const Finding = struct {
             .remainder => .remainder,
             .parsed => .parsed,
             .orphan => .orphan,
+            .nameless => .nameless,
             .allow => null,
         };
     }
@@ -604,6 +615,7 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .hollow => |h| try writeHollow(w, h),
         .parsed => |p| try w.print("`{s}` overflows for `{s}` at either end of {s}, and `{s}` is `parseInt`'s, any value the text holds, with nothing bounding it first: a panic in Debug and ReleaseSafe, a wrapped result in ReleaseFast, for whoever writes the text", .{ p.expression, p.operand, p.type, p.operand }),
         .orphan => |o| try writeOrphan(w, o),
+        .nameless => |n| try writeNameless(w, n),
         .remainder => |r| try w.print("`{s}` is `@mod({s}, {s})` by hand, and its product overflows for `{s}` near its type's minimum, where `@mod` gives the answer: a panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast", .{ r.expression, r.dividend, r.divisor, r.dividend }),
         .allow => |a| switch (a) {
             .stale => |r| try w.print("suppresses nothing: no {t} finding on the line below it", .{r}),
@@ -677,6 +689,15 @@ fn writeOpath(w: *Writer, o: Finding.Opath) Writer.Error!void {
 fn writeCounter(w: *Writer, c: Finding.Counter) Writer.Error!void {
     try w.print("`{s}` is a {s}, and `{s}` can be more than {d}: ", .{ c.counter, c.type, c.len, c.max });
     try w.print("`{s}` still holds at {d}, so `{s}` overflows", .{ c.check, c.max, c.step });
+}
+
+/// nameless's message: what names the value, and what a value with no name
+/// does there.
+fn writeNameless(w: *Writer, n: Finding.Nameless) Writer.Error!void {
+    if (n.placeholder) {
+        try w.print("`{{t}}` prints `{s}` with `@tagName`, and `{s}` is an enum left open with `_`: ", .{ n.value, n.type });
+    } else try w.print("`@tagName({s})` on `{s}`, an enum left open with `_`: ", .{ n.value, n.type });
+    try w.writeAll("a value it has no name for, which the `_` is there to hold, panics with `invalid enum value` in Debug and ReleaseSafe, and is undefined behavior in ReleaseFast");
 }
 
 /// hollow's message: the store, the unwrap, and which payloads keep their

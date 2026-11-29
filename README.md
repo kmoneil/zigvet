@@ -16,7 +16,7 @@ a buffered writer never flushed, tests that never run. `go vet` is the
 closest analog: not style, which `zig fmt` and the existing linters cover,
 but silent wrongness.
 
-- **Thirty-three rules.** Twenty-five have found real bugs: in Zig's own standard
+- **Thirty-four rules.** Twenty-five have found real bugs: in Zig's own standard
   library and compiler, in well-known open-source Zig projects, and in
   application code.
 - **Syntax only.** No build, no configuration. It reads Zig's standard
@@ -218,6 +218,7 @@ One needs no failure: twice, for a release written out under a plain
 | [wipe](docs/rules/wipe.md) | A local wiped with `@memset` as the last thing done with it | Release builds drop the store, and the secret stays in memory |
 | [buckets](docs/rules/buckets.md) | A std `HashMap`'s `capacity()` compared with a count of items, to decide whether an insert that assumes capacity has room | `capacity()` counts buckets, of which the map fills 80%: the test passes with no room, and `putAssumeCapacity` panics in Debug, undefined behavior in ReleaseFast |
 | [hollow](docs/rules/hollow.md) | An optional given `@as(T, undefined)` of a pointer, a slice or an error set, then unwrapped in place (`dst.* = @as([]const u8, undefined);`, then `&dst.*.?`); or any optional given a bare `undefined`, then unwrapped | Its null is in the payload's bits, which this leaves undefined: Debug passes, and ReleaseSafe reads it as null and loses what was written through it. A bare `undefined` leaves any optional's null undefined: Debug reads a `?u32` as null, and `.?` panics |
+| [nameless](docs/rules/nameless.md) | `@tagName`, or a `{t}` that prints with it, on a value of an enum left open with `_` (`@tagName(code)` with `Code = enum(u8) { ok = 0, cancel = 8, _ }`) | A value the enum has no name for, which the `_` is there to hold, panics with `invalid enum value`; in ReleaseFast `{t}` prints another tag's name |
 
 ### Data races
 
