@@ -230,6 +230,9 @@ pub const Finding = struct {
         /// The method that grows the list, when `pointer` names a method
         /// whose doc says the slice it returns stays valid (#189).
         grower: []const u8 = "",
+        /// When `call` is a method of the file's own, the call in it that
+        /// grows the list, as written there: `s.items.append` (#273).
+        through: []const u8 = "",
     };
 
     pub const Copy = struct {
@@ -578,22 +581,7 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         }),
         .wipe => |p| try w.print("nothing reads '{s}' after this `@memset`, so release builds drop it and what it held stays in memory", .{p.local}),
         .freed => |f| try writeFreed(w, f),
-        .grow => |g| if (g.pointer.len == 0)
-            try w.print("`{s}` can move {s}, and the `for` around it walks on through the old memory on its next turn", .{
-                g.call, g.moved,
-            })
-        else if (g.grower.len > 0)
-            try w.print("'{s}' returns a slice of {s} and its doc says it stays valid, but `{s}` in '{s}' can move them, and what it returned then points at freed memory", .{
-                g.pointer, g.moved, g.call, g.grower,
-            })
-        else if (g.rebased)
-            try w.print("`{s}` can move the bytes in {s} and read others into their place, and '{s}', taken before it, still points there where it is used after", .{
-                g.call, g.moved, g.pointer,
-            })
-        else
-            try w.print("`{s}` can move {s}, and '{s}', taken before it, still points at the old memory where it is used after", .{
-                g.call, g.moved, g.pointer,
-            }),
+        .grow => |g| try writeGrow(w, g),
         .copy => |c| try w.print("copies `{s}`, whose methods find `{s}` from its address: the copy's first flush or refill reads what sits next to it as `{s}`", .{
             c.interface, c.parent, c.parent,
         }),
@@ -680,6 +668,21 @@ fn writeCancel(w: *Writer, c: Finding.Cancel) Writer.Error!void {
     try w.print("whatever {s} returns comes back as {s}, error.Canceled included, so whoever canceled the task is told something else happened, and a caller that stops on error.Canceled carries on", .{
         c.callee, c.mapped,
     });
+}
+
+/// grow's message: what can move what, and what still points at it.
+fn writeGrow(w: *Writer, g: Finding.Grow) Writer.Error!void {
+    if (g.grower.len > 0) return w.print("'{s}' returns a slice of {s} and its doc says it stays valid, but `{s}` in '{s}' can move them, and what it returned then points at freed memory", .{
+        g.pointer, g.moved, g.call, g.grower,
+    });
+    if (g.rebased) return w.print("`{s}` can move the bytes in {s} and read others into their place, and '{s}', taken before it, still points there where it is used after", .{
+        g.call, g.moved, g.pointer,
+    });
+    try w.print("`{s}` ", .{g.call});
+    if (g.through.len > 0) try w.print("calls `{s}`, which ", .{g.through});
+    try w.print("can move {s}, and ", .{g.moved});
+    if (g.pointer.len == 0) return w.writeAll("the `for` around it walks on through the old memory on its next turn");
+    try w.print("'{s}', taken before it, still points at the old memory where it is used after", .{g.pointer});
 }
 
 /// twice's message: which deferred call runs as well, and when.

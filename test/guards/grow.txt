@@ -10,3 +10,23 @@ file src/grow.zig
 == a call a return holds leaves the function (#279)
 -                .fn_decl, .test_decl, .@"return" => return false,
 +                .fn_decl, .test_decl => return false,
+
+== a method called on what holds the list, not on another value (#273)
+-        if (into.kind == .list and into.holder.len > 0 and std.mem.eql(u8, on, into.holder)) {
++        if (into.kind == .list and into.holder.len > 0 and (true or std.mem.eql(u8, on, into.holder))) {
+
+== a growing call on the same field, not on another list of the receiver (#273)
+-            if (std.mem.eql(u8, moving.field, field)) return moving.call;
++            if (true or std.mem.eql(u8, moving.field, field)) return moving.call;
+
+== one more method away, not two (#273)
+-            const grows = try r.growsField(callee, into.field, 1) orelse return null;
++            const grows = try r.growsField(callee, into.field, 2) orelse return null;
+
+== a helper whose every return points into one list field (#273)
+-            const of = listFieldOf(tree, value, self) orelse return null;
++            const of = listFieldOf(tree, value, self) orelse continue;
+
+== a helper's field the type declares as an ArrayList (#273)
+-        return if (r.isListField(container, name)) name else null;
++        return if (true or r.isListField(container, name)) name else null;

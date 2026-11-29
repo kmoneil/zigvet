@@ -41,6 +41,17 @@
 //! that can read more: `fill`, `fillMore`, `rebase`, and those named
 //! `peek`, `take`, `discard`, `read`, `stream`, `append` or `alloc` and
 //! more, but not `toss`, which only moves the reader on.
+//!
+//! One call away (#273): a list that is a field, `s.items`, is moved by a
+//! method of the file's own called on what holds it, `s.add(...)`, when
+//! that method calls one of the list's moving calls on its receiver's
+//! field (`s.items.append(...)`), or calls another method of the type
+//! that does. A local made by such a method that returns, on every path, a
+//! pointer to an element of a list field of its receiver, into one, or a
+//! slice of its items (`s.itemAt(at)` with `return &s.items.items[at];`)
+//! points into that field, as `&s.items.items[at]` does, and so does
+//! `&x.items[i].field`, a pointer into an element.
+//!
 //! It is reported when, on a path after the call, the local is used, or
 //! the `for` goes on to its next turn: later in the same block, after the
 //! loop or block a `break` leaves, or on the next turn of a loop around
@@ -109,7 +120,13 @@ const hint_reader = "take the slice again after it, or copy the bytes out before
 
 /// What a pointer points into: the list or map, as written.
 const Into = struct {
-    owner: Node.Index,
+    /// The list, map or reader, as written: `s.items`.
+    owner: []const u8,
+    /// What holds it and the field it is, when it is a field: `s` and
+    /// `items` of `s.items`. A method of the file's own called on the
+    /// holder can grow it (#273).
+    holder: []const u8 = "",
+    field: []const u8 = "",
     kind: Kind,
     /// Made by a `getOrPut` that found its key, which grows the map first
     /// if it has no free slot and takes none, so one is left after it.
@@ -128,6 +145,16 @@ const Watch = struct {
     loop: bool,
 };
 
+/// What a method calls on its receiver: each moving call of a list on one
+/// of its fields (`self.items.append(...)`), and each method of the file's
+/// own (`self.add(...)`).
+const ReceiverCalls = struct {
+    moving: []const Moving = &.{},
+    methods: []const Node.Index = &.{},
+
+    const Moving = struct { field: []const u8, call: Node.Index };
+};
+
 /// What the statements after a moving call say of a pointer watched:
 /// found or ruled out, a jump to a loop or block the path goes on after, or
 /// nothing, the path going on after their block.
@@ -136,11 +163,57 @@ const Following = union(enum) { decided: bool, jump: Node.Index, on };
 /// A method that grows a list field, and the call in it that does.
 const Grower = struct { method: Node.Index, call: Node.Index };
 
+/// A call that can move what a pointer points into, and, for a method of
+/// the file's own, the call in it that does (`s.items.append` for
+/// `s.add(...)`), or empty.
+const Move = struct { through: []const u8 = "" };
+
+/// `owner`, a list, map or reader as written, as what a pointer points
+/// into.
+fn intoOf(tree: *const Ast, owner: Node.Index, kind: Kind) Into {
+    var into: Into = .{ .owner = tree.getNodeSource(owner), .kind = kind };
+    if (tree.nodeTag(owner) == .field_access) {
+        const holder, const field = tree.nodeData(owner).node_and_token;
+        into.holder = tree.getNodeSource(holder);
+        into.field = tree.tokenSlice(field);
+    }
+    return into;
+}
+
+/// `F` of what `value`, returned from a method whose receiver is `self`,
+/// points into: `&self.F.items[i]`, `&self.F.items[i].field`, or
+/// `self.F.items` or a slice of it.
+fn listFieldOf(tree: *const Ast, value: Node.Index, self: []const u8) ?[]const u8 {
+    var n = value;
+    while (tree.fullSlice(n)) |slice| n = slice.ast.sliced;
+    const items = elementOf(tree, n) orelse n;
+    return tree.tokenSlice(fieldOf(tree, itemsOf(tree, items) orelse return null, self) orelse return null);
+}
+
+/// `x.items` of `&x.items[i]` or of `&x.items[i].field`, a pointer to an
+/// element or into one.
+fn elementOf(tree: *const Ast, node: Node.Index) ?Node.Index {
+    if (tree.nodeTag(node) != .address_of) return null;
+    var operand = tree.nodeData(node).node;
+    while (tree.nodeTag(operand) == .field_access) operand = tree.nodeData(operand).node_and_token[0];
+    if (tree.nodeTag(operand) != .array_access) return null;
+    return tree.nodeData(operand).node_and_node[0];
+}
+
 const Rule = struct {
     arena: Allocator,
     tree: *const Ast,
     findings: *std.ArrayList(Finding),
     t: ?types.Types = null,
+    /// By method of the file's own: the list field of its receiver every
+    /// return points into, or null for none (`helperInto`).
+    returns_into: std.AutoHashMapUnmanaged(Node.Index, ?[]const u8) = .empty,
+    /// The names of the file's functions that return into a list field of
+    /// their receiver, so a call to any other name is not resolved.
+    helper_names: ?std.StringHashMapUnmanaged(void) = null,
+    /// By method of the file's own: what it calls on its receiver
+    /// (`growsField`).
+    receiver_calls: std.AutoHashMapUnmanaged(Node.Index, ReceiverCalls) = .empty,
 
     fn lazyTypes(r: *Rule) Allocator.Error!types.Types {
         if (r.t == null) r.t = try .init(r.arena, r.tree);
@@ -155,15 +228,13 @@ const Rule = struct {
         const n = unwrapped(tree, init);
         switch (tree.nodeTag(n)) {
             .address_of => {
-                const operand = tree.nodeData(n).node;
-                if (tree.nodeTag(operand) != .array_access) return null;
-                const owner = itemsOf(tree, tree.nodeData(operand).node_and_node[0]) orelse return null;
-                return .{ .owner = owner, .kind = .list };
+                const owner = itemsOf(tree, elementOf(tree, n) orelse return null) orelse return null;
+                return intoOf(tree, owner, .list);
             },
-            .field_access => return .{ .owner = itemsOf(tree, n) orelse return null, .kind = .list },
+            .field_access => return intoOf(tree, itemsOf(tree, n) orelse return null, .list),
             .slice_open, .slice, .slice_sentinel => {
                 const sliced = tree.fullSlice(n).?.ast.sliced;
-                if (itemsOf(tree, sliced)) |owner| return .{ .owner = owner, .kind = .list };
+                if (itemsOf(tree, sliced)) |owner| return intoOf(tree, owner, .list);
                 // `(try in.peek(8))[0..4]`: a slice of a reader's view.
                 const into = try r.pointsInto(sliced) orelse return null;
                 return if (into.kind == .reader) into else null;
@@ -184,18 +255,45 @@ const Rule = struct {
         const name = tree.tokenSlice(method);
         if (in(name, &adds)) {
             if (!try r.declaredAs(owner, &.{ "ArrayList", "array_list" })) return null;
-            return .{ .owner = owner, .kind = .list };
+            return intoOf(tree, owner, .list);
         }
         if (in(name, &lookups)) {
             if (!try r.declaredAs(owner, &.{"HashMap"})) return null;
-            const grows_first = std.mem.startsWith(u8, name, "getOrPut") and !std.mem.endsWith(u8, name, "AssumeCapacity");
-            return .{ .owner = owner, .kind = .map, .slot_left = grows_first };
+            var into = intoOf(tree, owner, .map);
+            into.slot_left = std.mem.startsWith(u8, name, "getOrPut") and !std.mem.endsWith(u8, name, "AssumeCapacity");
+            return into;
         }
         if (in(name, &reader_views)) {
             if (!try r.isReader(owner, 0)) return null;
-            return .{ .owner = owner, .kind = .reader };
+            return intoOf(tree, owner, .reader);
         }
-        return null;
+        return r.helperInto(call.ast.fn_expr, owner);
+    }
+
+    /// What `on.method(...)` points into, when `method` is one of the
+    /// file's own whose every return points into one list field of its
+    /// receiver: a pointer to an element, or into one, or a slice of its
+    /// items. `fn itemAt(s: *Store, at: usize) *Item { return
+    /// &s.items.items[at]; }` makes `s.itemAt(at)` point into `s.items`
+    /// (#273). A method that returns other memory on another path may
+    /// return that to the caller, which the syntax cannot tell.
+    fn helperInto(r: *Rule, fn_expr: Node.Index, on: Node.Index) Allocator.Error!?Into {
+        const tree = r.tree;
+        const t = try r.lazyTypes();
+        if (r.helper_names == null) r.helper_names = try r.helperNames();
+        if (!r.helper_names.?.contains(tree.tokenSlice(tree.nodeData(fn_expr).node_and_token[1]))) return null;
+        const method, const is_method = t.callee(fn_expr) orelse return null;
+        if (is_method != 1) return null;
+        const gop = try r.returns_into.getOrPut(r.arena, method);
+        if (!gop.found_existing) gop.value_ptr.* = try r.returnedField(method);
+        const name = gop.value_ptr.* orelse return null;
+        const holder = tree.getNodeSource(on);
+        return .{
+            .owner = try r.arena.print("{s}.{s}", .{ holder, name }),
+            .holder = holder,
+            .field = name,
+            .kind = .list,
+        };
     }
 
     /// Whether `place` is a reader whose buffer can move: the file shows
@@ -249,11 +347,11 @@ const Rule = struct {
         var nodes: std.ArrayList(Node.Index) = .empty;
         for (after) |statement| try within(r.arena, r.tree, statement, &nodes);
         for (nodes.items) |node| {
-            if (!r.moves(node, into)) continue;
+            const move = try r.moves(node, into) orelse continue;
             if (try r.replaced(node, block, after, into)) continue;
             if (into.slot_left and try r.insertsOnlyToLeave(node)) continue;
             if (!try r.reached(node, .{ .name = name, .scope = block, .loop = false })) continue;
-            return r.add(node, into, name);
+            return r.add(node, into, name, move);
         }
     }
 
@@ -324,35 +422,122 @@ const Rule = struct {
                 .slice_open, .slice, .slice_sentinel => tree.fullSlice(input).?.ast.sliced,
                 else => input,
             };
-            const owner = itemsOf(tree, sliced) orelse continue;
-            const into: Into = .{ .owner = owner, .kind = .list };
+            const into = intoOf(tree, itemsOf(tree, sliced) orelse continue, .list);
             var nodes: std.ArrayList(Node.Index) = .empty;
             try within(r.arena, tree, full.ast.then_expr, &nodes);
             for (nodes.items) |inner| {
-                if (!r.moves(inner, into)) continue;
+                const move = try r.moves(inner, into) orelse continue;
                 if (try r.replaced(inner, node, &.{}, into)) continue;
                 // A pointer capture, `|*item|`, is a pointer kept as well.
                 const watch: Watch = .{ .name = if (by_pointer) capture_name else "", .scope = node, .loop = true };
                 if (!try r.reached(inner, watch)) continue;
-                return r.add(inner, into, "");
+                return r.add(inner, into, "", move);
             }
         }
     }
 
-    /// Whether `node` is a call on `into`'s owner, as written, that can
-    /// move what it holds.
-    fn moves(r: *Rule, node: Node.Index, into: Into) bool {
+    /// Whether `node` is a call that can move what `into` holds: one on
+    /// its owner, as written, or, for a list field, a method of the file's
+    /// own called on what holds it that grows that field (#273).
+    fn moves(r: *Rule, node: Node.Index, into: Into) Allocator.Error!?Move {
         const tree = r.tree;
         var buffer: [1]Node.Index = undefined;
-        const call = tree.fullCall(&buffer, node) orelse return false;
-        if (tree.nodeTag(call.ast.fn_expr) != .field_access) return false;
+        const call = tree.fullCall(&buffer, node) orelse return null;
+        if (tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
         const owner, const method = tree.nodeData(call.ast.fn_expr).node_and_token;
-        if (!std.mem.eql(u8, tree.getNodeSource(owner), tree.getNodeSource(into.owner))) return false;
-        return switch (into.kind) {
+        const on = tree.getNodeSource(owner);
+        if (into.kind == .list and into.holder.len > 0 and std.mem.eql(u8, on, into.holder)) {
+            const callee, const is_method = (try r.lazyTypes()).callee(call.ast.fn_expr) orelse return null;
+            if (is_method != 1) return null;
+            const grows = try r.growsField(callee, into.field, 1) orelse return null;
+            return .{ .through = tree.getNodeSource(tree.fullCall(&buffer, grows).?.ast.fn_expr) };
+        }
+        if (!std.mem.eql(u8, on, into.owner)) return null;
+        const moving = switch (into.kind) {
             .list => in(tree.tokenSlice(method), &list_moves),
             .map => in(tree.tokenSlice(method), &map_moves),
             .reader => readerReads(tree.tokenSlice(method)),
         };
+        return if (moving) .{} else null;
+    }
+
+    /// The names of the file's functions whose every return points into
+    /// one list field of their receiver (`returnedField`), each noted for
+    /// its node as well.
+    fn helperNames(r: *Rule) Allocator.Error!std.StringHashMapUnmanaged(void) {
+        const tree = r.tree;
+        var names: std.StringHashMapUnmanaged(void) = .empty;
+        for (0..tree.nodes.len) |i| {
+            const node: Node.Index = @fromBackingInt(@intCast(i));
+            if (tree.nodeTag(node) != .fn_decl) continue;
+            const field = try r.returnedField(node);
+            try r.returns_into.put(r.arena, node, field);
+            if (field != null) try names.put(r.arena, fnName(tree, node), {});
+        }
+        return names;
+    }
+
+    /// The list field of its receiver that every return of `method`, a
+    /// method of the file's own, points into, when the type declares it an
+    /// `ArrayList`.
+    fn returnedField(r: *Rule, method: Node.Index) Allocator.Error!?[]const u8 {
+        const tree = r.tree;
+        const self = receiver(tree, method) orelse return null;
+        var values: std.ArrayList(Node.Index) = .empty;
+        try returned(r.arena, tree, method, &values);
+        var field: ?[]const u8 = null;
+        for (values.items) |value| {
+            const of = listFieldOf(tree, value, self) orelse return null;
+            if (field) |seen| if (!std.mem.eql(u8, seen, of)) return null;
+            field = of;
+        }
+        const name = field orelse return null;
+        const container = (try r.lazyTypes()).enclosingContainer(method) orelse return null;
+        return if (r.isListField(container, name)) name else null;
+    }
+
+    /// The call in `method`, a method of the file's own, that grows its
+    /// receiver's list `field` (`self.items.append(...)`), or, `depth`
+    /// times, one in another method of the type it calls on its receiver.
+    fn growsField(r: *Rule, method: Node.Index, field: []const u8, depth: u8) Allocator.Error!?Node.Index {
+        const gop = try r.receiver_calls.getOrPut(r.arena, method);
+        if (!gop.found_existing) gop.value_ptr.* = try r.receiverCalls(method);
+        const calls = gop.value_ptr.*;
+        for (calls.moving) |moving| {
+            if (std.mem.eql(u8, moving.field, field)) return moving.call;
+        }
+        if (depth == 0) return null;
+        for (calls.methods) |helper| {
+            if (helper == method) continue;
+            if (try r.growsField(helper, field, depth - 1)) |call| return call;
+        }
+        return null;
+    }
+
+    /// What `method` calls on its receiver: the moving calls of a list on
+    /// one of its fields, and the methods of the file's own.
+    fn receiverCalls(r: *Rule, method: Node.Index) Allocator.Error!ReceiverCalls {
+        const tree = r.tree;
+        const self = receiver(tree, method) orelse return .{};
+        const t = try r.lazyTypes();
+        var nodes: std.ArrayList(Node.Index) = .empty;
+        try within(r.arena, tree, tree.nodeData(method).node_and_node[1], &nodes);
+        var moving: std.ArrayList(ReceiverCalls.Moving) = .empty;
+        var methods: std.ArrayList(Node.Index) = .empty;
+        for (nodes.items) |node| {
+            var buffer: [1]Node.Index = undefined;
+            const call = tree.fullCall(&buffer, node) orelse continue;
+            if (tree.nodeTag(call.ast.fn_expr) != .field_access) continue;
+            const owner, const name = tree.nodeData(call.ast.fn_expr).node_and_token;
+            if (isNamed(tree, owner, self)) {
+                const helper, const is_method = t.callee(call.ast.fn_expr) orelse continue;
+                if (is_method == 1) try methods.append(r.arena, helper);
+                continue;
+            }
+            const of = fieldOf(tree, owner, self) orelse continue;
+            if (in(tree.tokenSlice(name), &list_moves)) try moving.append(r.arena, .{ .field = tree.tokenSlice(of), .call = node });
+        }
+        return .{ .moving = moving.items, .methods = methods.items };
     }
 
     /// Whether `call`, a call that moves, comes after a statement that
@@ -366,7 +551,7 @@ const Rule = struct {
     fn replaced(r: *Rule, call: Node.Index, scope: Node.Index, after: []const Node.Index, into: Into) Allocator.Error!bool {
         const tree = r.tree;
         const parents = (try r.lazyTypes()).parents;
-        const owner = tree.getNodeSource(into.owner);
+        const owner = into.owner;
         var child = call;
         while (parents[@backingInt(child)].unwrap()) |parent| : (child = parent) {
             var buffer: [2]Node.Index = undefined;
@@ -471,7 +656,7 @@ const Rule = struct {
             try returned(r.arena, tree, member, &values);
             for (values.items) |value| {
                 const field = r.handsOut(members, member, value, 1) orelse continue;
-                if (!try r.isListField(container, field)) continue;
+                if (!r.isListField(container, tree.tokenSlice(field))) continue;
                 const grows = try r.grower(members, field) orelse continue;
                 if (honest(doc, fnName(tree, grows.method))) continue;
                 if (!try r.isOpen(container, member, grows.method)) continue;
@@ -508,9 +693,9 @@ const Rule = struct {
     }
 
     /// Whether the type declares `field` as an `ArrayList`.
-    fn isListField(r: *Rule, container: Node.Index, field: Ast.TokenIndex) Allocator.Error!bool {
+    fn isListField(r: *Rule, container: Node.Index, field: []const u8) bool {
         const tree = r.tree;
-        const of = types.fieldType(tree, container, tree.tokenSlice(field)) orelse return false;
+        const of = types.fieldType(tree, container, field) orelse return false;
         const text = tree.getNodeSource(of);
         const head = text[0 .. std.mem.findScalar(u8, text, '(') orelse text.len];
         return std.mem.find(u8, head, "ArrayList") != null or std.mem.find(u8, head, "array_list") != null;
@@ -597,11 +782,11 @@ const Rule = struct {
         });
     }
 
-    fn add(r: *Rule, call: Node.Index, into: Into, pointer: []const u8) Allocator.Error!void {
+    fn add(r: *Rule, call: Node.Index, into: Into, pointer: []const u8, move: Move) Allocator.Error!void {
         const tree = r.tree;
         var buffer: [1]Node.Index = undefined;
         const full = tree.fullCall(&buffer, call).?;
-        const owner = tree.getNodeSource(into.owner);
+        const owner = into.owner;
         try r.findings.append(r.arena, .{
             .offset = tree.tokenStart(tree.firstToken(call)),
             .hint = if (pointer.len == 0) hint_loop else switch (into.kind) {
@@ -618,6 +803,7 @@ const Rule = struct {
                 },
                 .pointer = pointer,
                 .rebased = into.kind == .reader,
+                .through = move.through,
             } },
         });
     }
@@ -1160,6 +1346,50 @@ test "reported: a use after the loop a break leaves, a use in the return after t
     ,
         \\1:106 list.append `list.items` p
         \\2:93 list.append `list.items` p
+        \\
+    );
+}
+
+test "a list field grown by a method of the file's own, one call away, and a pointer from one (#273)" {
+    try expectGrow(
+        \\const Store = struct {
+        \\    gpa: Allocator,
+        \\    items: std.ArrayList(Item) = .empty,
+        \\    other: std.ArrayList(u8) = .empty,
+        \\    pool: Pool = .{},
+        \\    const Item = struct { tree: u32, next: ?usize };
+        \\    const Pool = struct { items: [8]u8 = @splat(0), fn append(p: *Pool, b: u8) !void { p.items[0] = b; } };
+        \\    fn add(s: *Store) !usize { try s.items.append(s.gpa, .{ .tree = 0, .next = null }); return s.items.items.len - 1; }
+        \\    fn addTwice(self: *Store) !usize { _ = try self.add(); return self.add(); }
+        \\    fn addThrice(self: *Store) !usize { return self.addTwice(); }
+        \\    fn note(s: *Store) !void { try s.other.append(s.gpa, 1); }
+        \\    fn put(s: *Store) !void { try s.pool.append(1); }
+        \\    fn itemAt(s: *Store, at: usize) *Item { return &s.items.items[at]; }
+        \\    fn treeAt(s: *Store, at: usize) *u32 { return &s.items.items[at].tree; }
+        \\    fn slotAt(s: *Store, at: usize) *u8 { return &s.pool.items[at]; }
+        \\    fn link(s: *Store, at: usize) !void { const item = &s.items.items[at]; const next = try s.add(); item.next = next; }
+        \\    fn helper(s: *Store, at: usize) !void { const item = s.itemAt(at); const next = try s.add(); item.next = next; }
+        \\    fn intoElement(s: *Store, at: usize) !void { const t = s.treeAt(at); _ = try s.add(); t.* = 1; }
+        \\    fn direct(s: *Store, at: usize) !void { const t = &s.items.items[at].tree; try s.items.append(s.gpa, .{ .tree = 0, .next = null }); t.* = 1; }
+        \\    fn twoAway(s: *Store, at: usize) !void { const item = &s.items.items[at]; _ = try s.addTwice(); item.next = 0; }
+        \\    fn walked(s: *Store) !void { for (s.items.items) |it| { if (it.next == null) _ = try s.add(); } }
+        \\    fn threeAway(s: *Store, at: usize) !void { const item = &s.items.items[at]; _ = try s.addThrice(); item.next = 0; }
+        \\    fn otherList(s: *Store, at: usize) !void { const item = &s.items.items[at]; try s.note(); item.next = 0; }
+        \\    fn notAList(s: *Store, at: usize) !void { const slot = s.slotAt(at); try s.put(); slot.* = 1; }
+        \\    fn indexed(s: *Store, at: usize) !void { const next = try s.add(); s.items.items[at].next = next; }
+        \\    fn notUsedAfter(s: *Store, at: usize) !void { const item = &s.items.items[at]; item.next = 0; _ = try s.add(); }
+        \\    fn otherStore(s: *Store, o: *Store, at: usize) !void { const item = &s.items.items[at]; _ = try o.add(); item.next = 0; }
+        \\    fn undeclared(s: *Store, at: usize) !void { const item = &s.items.items[at]; try s.flush(); item.next = 0; }
+        \\    fn either(s: *Store, at: usize, fallback: *Item) *Item { if (at < s.items.items.len) return &s.items.items[at]; return fallback; }
+        \\    fn mixed(s: *Store, at: usize, fallback: *Item) !void { const item = s.either(at, fallback); _ = try s.add(); item.next = 0; }
+        \\};
+    ,
+        \\16:93 s.add `s.items.items` item
+        \\17:89 s.add `s.items.items` item
+        \\18:82 s.add `s.items.items` t
+        \\19:84 s.items.append `s.items.items` t
+        \\20:87 s.addTwice `s.items.items` item
+        \\21:90 s.add `s.items.items` (for)
         \\
     );
 }
