@@ -41,7 +41,11 @@ dir="${RUNNER_TEMP}/zigdep"
 mkdir -p "$dir"
 bin="$dir/zigdep"
 
-curl -fsSL -o "$bin" "https://github.com/kmoneil/zigdep/releases/download/${version}/${asset}"
+# Retried: a release download can fail and then work seconds later (the
+# zigvet 0.47.0 release gate's first run got an HTTP 618), and --retry
+# alone retries only the errors curl knows as passing. The checksum below
+# still decides what is kept.
+curl -fsSL --retry 4 --retry-all-errors --retry-delay 3 -o "$bin" "https://github.com/kmoneil/zigdep/releases/download/${version}/${asset}"
 if command -v sha256sum >/dev/null; then
 	got=$(sha256sum <"$bin")
 else
