@@ -133,6 +133,29 @@ a `switch` on the error caught. The value is one written out: `true`,
 `false`, `null`, a number, a character, a string or an enum tag
 (`catch return .stale`).
 
+A `null` is left alone when every call of the function ends a task on it
+([#287](https://github.com/kmoneil/zigvet/issues/287)), as with a queue's
+`next` whose null means the task was canceled:
+
+```zig
+fn worker(q: *Queue) void {
+    while (q.next()) |item| {
+        handle(item);
+    }
+}
+```
+
+The null is how the cancel reaches the task, and the task returns on it,
+so nothing waits with the cancel spent. A call counts in a function passed
+by name to a call (a task), as the condition of a `while` loop with no
+`else` that is the task's last statement or is followed by a `return`
+alone, or as `q.next() orelse return`, or `orelse break` out of such a
+loop. The function is neither `pub` nor `export`, so its calls are all in
+the file, and the file uses its name for nothing but them. Reported still
+when a caller goes on after the null: the loop inside another,
+`orelse continue`, or a wait after the loop, in its `return` or in a
+`defer`.
+
 Not reported: `cancel` and `await`, which drop the task's own result, not a
 cancelation sent to it; anything in a `defer` or `errdefer`; handlers that
 use the error or leave (`catch return`, `catch null`); and a task started
@@ -195,5 +218,9 @@ the same code gives 17 more: an error built by a call
 (`catch return s.fail(...)`) in the build runner and a C compiler's
 driver, a struct a framework's task returns as its answer to a cancel, and
 probes whose task returns `.canceled`, which is the point of them.
+
+Leaving alone a `null` every caller ends its task on (#287) changes no
+report over the same code, since none of it has such a helper; the
+issue's came from a connection's writer task, which is not reported now.
 
 [All rules](index.md)

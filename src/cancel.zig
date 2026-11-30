@@ -80,6 +80,18 @@
 //! function passed by name to a call (`io.concurrent(poll, ...)`,
 //! `fx.spawn(poll, ...)`), whose result is how a task answers its cancel,
 //! or a callback's caller's to read.
+//!
+//! Nor a `null` that every call of the function ends a task on (#287): a
+//! queue's `next` whose null means "canceled", called only by tasks, as
+//!
+//!     while (q.next()) |item| { ... }
+//!
+//! with nothing after the loop but a `return`, or as `q.next() orelse
+//! return`, or `orelse break` out of such a loop. The null is how the
+//! cancel reaches the task, and the task returns on it. Its calls are known
+//! only for a function neither `pub` nor `export`, whose name the file uses
+//! for nothing else; and a task that waits in a `defer`, or in the value it
+//! returns, would wait with the cancel spent, so it does not count.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -275,6 +287,7 @@ const Rule = struct {
         var buffer: [1]Node.Index = undefined;
         const proto = tree.fullFnProto(&buffer, tree.nodeData(function).node_and_node[0]).?;
         if (proto.name_token) |token| if (handed.contains(tree.tokenSlice(token))) return;
+        if (std.mem.eql(u8, answer, "null") and try r.endsTasks(proto, handed)) return;
         // `E!T` or `!T`: the result has room for error.Canceled.
         const fails = if (proto.ast.return_type.unwrap()) |result|
             tree.nodeTag(result) == .error_union or tree.tokenTag(tree.firstToken(result) - 1) == .bang
@@ -292,6 +305,83 @@ const Rule = struct {
                 .answer = answer,
             } },
         });
+    }
+
+    /// Whether every call of the function `proto` declares, which answers a
+    /// cancel with `null`, ends a task on that null (#287): the null is how
+    /// the cancel reaches the task, and the task's return is its answer.
+    /// The calls are known only for a function neither `pub` nor `export`,
+    /// whose name is used for nothing but calls, and there must be one.
+    fn endsTasks(r: *Rule, proto: Ast.full.FnProto, handed: *const std.StringHashMapUnmanaged(void)) Allocator.Error!bool {
+        const tree = r.tree;
+        if (proto.visib_token != null or proto.extern_export_inline_token != null) return false;
+        const name = tree.tokenSlice(proto.name_token orelse return false);
+        var called = false;
+        for (0..tree.nodes.len) |i| {
+            const node: Node.Index = @fromBackingInt(@intCast(i));
+            if (!std.mem.eql(u8, calleeName(tree, node) orelse continue, name)) continue;
+            if (!try r.endsTask(node, handed)) return false;
+            called = true;
+        }
+        return called;
+    }
+
+    /// Whether `ref`, a function's name, is called in a function `handed`
+    /// names (a task's own), where a null result ends it: as the condition
+    /// of a `while (ref()) |x|` that ends the task, or as
+    /// `ref() orelse return`, or `orelse break` out of such a loop. Not in
+    /// a task that waits in a `defer`, which would wait with the cancel
+    /// spent.
+    fn endsTask(r: *Rule, ref: Node.Index, handed: *const std.StringHashMapUnmanaged(void)) Allocator.Error!bool {
+        const tree = r.tree;
+        const t = try r.fileTypes();
+        const call = t.parents[@backingInt(ref)].unwrap() orelse return false;
+        var call_buffer: [1]Node.Index = undefined;
+        if ((tree.fullCall(&call_buffer, call) orelse return false).ast.fn_expr != ref) return false;
+        const task = enclosingFn(t, call) orelse return false;
+        var proto_buffer: [1]Node.Index = undefined;
+        const proto = tree.fullFnProto(&proto_buffer, tree.nodeData(task).node_and_node[0]).?;
+        if (!handed.contains(tree.tokenSlice(proto.name_token orelse return false))) return false;
+        const body = tree.nodeData(task).node_and_node[1];
+        if (try r.holdsWait(body, true)) return false;
+        const use = t.parents[@backingInt(call)].unwrap() orelse return false;
+        if (tree.fullWhile(use)) |loop| {
+            return loop.ast.cond_expr == call and loop.ast.else_expr == .none and try r.endsBody(body, use);
+        }
+        if (tree.nodeTag(use) != .@"orelse" or tree.nodeData(use).node_and_node[0] != call) return false;
+        const handler = tree.nodeData(use).node_and_node[1];
+        return switch (tree.nodeTag(handler)) {
+            .@"return" => !try r.holdsWait(handler, false),
+            .@"break" => if (brokenLoop(t, handler)) |loop| try r.endsBody(body, loop) else false,
+            else => false,
+        };
+    }
+
+    /// Whether `loop` is a statement of `body`, a task's, with nothing after
+    /// it but a `return` that does not wait: leaving the loop ends the task.
+    fn endsBody(r: *Rule, body: Node.Index, loop: Node.Index) Allocator.Error!bool {
+        var buffer: [2]Node.Index = undefined;
+        const statements = r.tree.blockStatements(&buffer, body) orelse return false;
+        const at = std.mem.indexOfScalar(Node.Index, statements, loop) orelse return false;
+        for (statements[at + 1 ..]) |statement| {
+            if (r.tree.nodeTag(statement) != .@"return" or try r.holdsWait(statement, false)) return false;
+        }
+        return true;
+    }
+
+    /// Whether `node` holds a wait, outside nested functions and types;
+    /// with `deferred`, one in a `defer`.
+    fn holdsWait(r: *Rule, node: Node.Index, deferred: bool) Allocator.Error!bool {
+        const tree = r.tree;
+        if (isNested(tree.nodeTag(node))) return false;
+        if (deferred and tree.nodeTag(node) == .@"defer") return r.holdsWait(node, false);
+        if (!deferred) if (ioCallee(tree, node)) |callee| {
+            if (isWait(calleeName(tree, callee) orelse "")) return true;
+        };
+        var nodes: std.ArrayList(Node.Index) = .empty;
+        try children.append(r.arena, tree, node, &nodes);
+        for (nodes.items) |child| if (try r.holdsWait(child, deferred)) return true;
+        return false;
     }
 
     /// Reports what `node` drops in a loop and outside a `defer`. Nested
@@ -500,6 +590,26 @@ fn enclosingFn(t: Types, node: Node.Index) ?Node.Index {
             .test_decl => return null,
             else => {},
         }
+    }
+    return null;
+}
+
+/// The loop a bare `break` in its body leaves: the innermost around it.
+/// Null for a labeled break or one with a value, which the syntax would
+/// have to follow further, and for a break in a loop's `else`.
+fn brokenLoop(t: Types, node: Node.Index) ?Node.Index {
+    const tree = t.tree;
+    const label, const value = tree.nodeData(node).opt_token_and_opt_node;
+    if (label != .none or value != .none) return null;
+    var child = node;
+    var up = t.parents[@backingInt(node)].unwrap();
+    while (up) |parent| : (up = t.parents[@backingInt(parent)].unwrap()) {
+        if (isNested(tree.nodeTag(parent))) return null;
+        const body = if (tree.fullWhile(parent)) |loop| loop.ast.then_expr else if (tree.fullFor(parent)) |loop| loop.ast.then_expr else {
+            child = parent;
+            continue;
+        };
+        return if (body == child) parent else null;
     }
     return null;
 }
@@ -774,6 +884,96 @@ test "not reported: a value in a task's own function or a callback, re-armed or 
         \\fn read(io: Io, file: Io.File) u64 { return file.length(io) catch return 0; }
         \\fn thread(m: *std.Thread.Mutex) bool { m.lock() catch return false; return true; }
     , "");
+}
+
+test "not reported: a null every caller ends its task on (#287)" {
+    try expectDropped(
+        \\fn start(io: Io, q: *Q, fx: *Fx) !void {
+        \\    _ = try io.concurrent(looped, .{q});
+        \\    _ = try io.concurrent(returned, .{q});
+        \\    _ = try io.concurrent(broke, .{q});
+        \\    try fx.spawn(spawned, .{q});
+        \\}
+        \\const Q = struct {
+        \\    io: Io, mutex: Io.Mutex, wake: Io.Condition, done: Io.Event, item: ?u32,
+        \\    fn next(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch return null; return q.item; }
+        \\};
+        \\fn looped(q: *Q) void { defer q.done.set(q.io); while (q.next()) |item| use(item); }
+        \\fn b(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch return null; return q.item; }
+        \\fn returned(q: *Q) void { while (true) { const item = b(q) orelse return; use(item); } }
+        \\fn c(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch return null; return q.item; }
+        \\fn broke(q: *Q) usize { var n: usize = 0; outer: while (true) { const item = c(q) orelse break; n += item; } return n; }
+        \\fn d(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch { q.misses += 1; return null; }; return q.item; }
+        \\fn spawned(q: *Q) void { while (d(q)) |item| { use(item); } }
+    , "");
+}
+
+test "a null a caller goes on past, or that callers elsewhere may (#287)" {
+    try expectDropped(
+        \\fn start(io: Io, q: *Q) !void {
+        \\    _ = try io.concurrent(retried, .{q});
+        \\    _ = try io.concurrent(skipped, .{q});
+        \\    _ = try io.concurrent(after, .{q});
+        \\    _ = try io.concurrent(deferred, .{q});
+        \\    _ = try io.concurrent(otherwise, .{q});
+        \\    _ = try io.concurrent(inner, .{q});
+        \\    _ = try io.concurrent(dropped, .{q});
+        \\    _ = try io.concurrent(shown, .{q});
+        \\    _ = try io.concurrent(taken, .{q});
+        \\    _ = try io.concurrent(ticks, .{q});
+        \\    _ = try io.concurrent(lastWait, .{q});
+        \\    _ = try io.concurrent(leftWait, .{q});
+        \\    _ = try io.concurrent(logged, .{q});
+        \\    plain(q);
+        \\}
+        \\fn a(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch return null; return q.item; }
+        \\fn retried(q: *Q) void { while (true) { while (a(q)) |item| use(item); } }
+        \\fn b(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch return null; return q.item; }
+        \\fn skipped(q: *Q) void { while (true) { const item = b(q) orelse continue; use(item); } }
+        \\fn c(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch return null; return q.item; }
+        \\fn after(q: *Q) void { while (c(q)) |item| use(item); q.io.sleep(.fromSeconds(1), .awake) catch {}; }
+        \\fn d(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch return null; return q.item; }
+        \\fn deferred(q: *Q) void { defer q.done.wait(q.io) catch {}; while (d(q)) |item| use(item); }
+        \\fn e(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch return null; return q.item; }
+        \\fn otherwise(q: *Q) void { while (e(q)) |item| use(item) else q.retry(); }
+        \\fn f(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch return null; return q.item; }
+        \\fn inner(q: *Q) void { while (true) { while (true) { const item = f(q) orelse break; use(item); } } }
+        \\fn g(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch return null; return q.item; }
+        \\fn dropped(q: *Q) void { while (true) _ = g(q); }
+        \\fn h(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch return null; return q.item; }
+        \\fn plain(q: *Q) void { while (h(q)) |item| use(item); }
+        \\pub fn i(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch return null; return q.item; }
+        \\fn shown(q: *Q) void { while (i(q)) |item| use(item); }
+        \\fn j(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch return null; return q.item; }
+        \\const later = &j;
+        \\fn taken(q: *Q) void { while (j(q)) |item| use(item); }
+        \\fn k(q: *Q) bool { q.wake.wait(q.io, &q.mutex) catch return false; return true; }
+        \\fn ticks(q: *Q) void { while (k(q)) {} }
+        \\fn m(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch return null; return q.item; }
+        \\fn n(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch return null; return q.item; }
+        \\fn lastWait(q: *Q) Io.Cancelable!void { while (n(q)) |item| use(item); return q.done.wait(q.io); }
+        \\fn o(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch return null; return q.item; }
+        \\fn leftWait(q: *Q) Io.Cancelable!void { while (true) { const item = o(q) orelse return q.done.wait(q.io); use(item); } }
+        \\fn p(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch return null; return q.item; }
+        \\fn logged(q: *Q) void { while (p(q)) |item| use(item); q.report(); }
+    ,
+        \\17:48 q.wake.wait answered: return null
+        \\19:48 q.wake.wait answered: return null
+        \\21:48 q.wake.wait answered: return null
+        \\23:48 q.wake.wait answered: return null
+        \\25:48 q.wake.wait answered: return null
+        \\27:48 q.wake.wait answered: return null
+        \\29:48 q.wake.wait answered: return null
+        \\31:48 q.wake.wait answered: return null
+        \\33:52 q.wake.wait answered: return null
+        \\35:48 q.wake.wait answered: return null
+        \\38:48 q.wake.wait answered: return false
+        \\40:48 q.wake.wait answered: return null
+        \\41:48 q.wake.wait answered: return null
+        \\43:48 q.wake.wait answered: return null
+        \\45:48 q.wake.wait answered: return null
+        \\
+    );
 }
 
 test "any Io call returned as another error in a set written out without Canceled (#271)" {
