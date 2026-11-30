@@ -206,7 +206,7 @@ One needs no failure: twice, for a release written out under a plain
 
 | Rule | Catches | What goes wrong |
 |---|---|---|
-| [cancel](docs/rules/cancel.md) | In a task's loop, an `Io` call whose error is dropped with `catch {}` or `catch continue`; anywhere, a wait whose error is returned as another (`io.sleep(...) catch return error.Timeout`), or any `Io` call's in a function whose error set is written out without `error.Canceled` | `error.Canceled` comes once, so the loop runs on and the cancel waits for good; renamed, a canceled task says it timed out and its caller retries |
+| [cancel](docs/rules/cancel.md) | In a task's loop, an `Io` call whose error is dropped with `catch {}` or `catch continue`; anywhere, a wait whose error is returned as another (`io.sleep(...) catch return error.Timeout`), or any `Io` call's in a function whose error set is written out without `error.Canceled`; a wait answered with a value (`lock(io) catch return false`) | `error.Canceled` comes once, so the loop runs on and the cancel waits for good; renamed, a canceled task says it timed out and its caller retries; answered, the caller is told the wait finished and its loop runs on past the cancel |
 | [fit](docs/rules/fit.md) | A number printed into a buffer too small for it, under `catch unreachable` | A panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast |
 
 ### Silently wrong results

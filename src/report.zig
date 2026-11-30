@@ -113,6 +113,9 @@ pub const Finding = struct {
         /// returned, as written: `error.Timeout`. Empty for an error
         /// dropped (#238).
         mapped: []const u8 = "",
+        /// The value a wait's handler returns in its place, as written:
+        /// `false`. Empty unless it is a value (#284).
+        answer: []const u8 = "",
     };
 
     pub const Fit = struct {
@@ -666,8 +669,12 @@ fn writeOrphan(w: *Writer, o: Finding.Orphan) Writer.Error!void {
     });
 }
 
-/// cancel's message: the error dropped, or what it is returned as.
+/// cancel's message: the error dropped, what it is returned as, or the
+/// value returned in its place.
 fn writeCancel(w: *Writer, c: Finding.Cancel) Writer.Error!void {
+    if (c.answer.len > 0) return w.print("whatever {s} returns comes back as `{s}`, error.Canceled included, as though the wait had finished, and the cancel is spent, since it is delivered once: a task that calls this in its loop runs on past it", .{
+        c.callee, c.answer,
+    });
     if (c.mapped.len == 0) return w.print("`{s}` drops what {s} returns, error.Canceled included, which is delivered once", .{
         c.handler, c.callee,
     });
