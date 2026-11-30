@@ -513,7 +513,7 @@ const Int = struct {
     fn longest(int: Int) u64 {
         if (int.bits == 0) return 1;
         const k: f64 = @floatFromInt(if (int.signed) int.bits - 1 else int.bits);
-        const digits: u64 = @intFromFloat(@floor(k * @log10(2.0)) + 1);
+        const digits: u64 = @trunc(@floor(k * @log10(2.0)) + 1);
         return digits + @intFromBool(int.signed);
     }
 };
@@ -909,8 +909,8 @@ test "Int.longest is the most std.fmt prints" {
         var buf: [400]u8 = undefined;
         const U = @Int(.unsigned, bits);
         const I = @Int(.signed, bits);
-        const unsigned = (try std.fmt.bufPrint(&buf, "{d}", .{std.math.maxInt(U)})).len;
-        const signed = (try std.fmt.bufPrint(&buf, "{d}", .{@as(I, std.math.minInt(I))})).len;
+        const unsigned = (try std.mem.print(&buf, "{d}", .{std.math.maxInt(U)})).len;
+        const signed = (try std.mem.print(&buf, "{d}", .{@as(I, std.math.minInt(I))})).len;
         try std.testing.expectEqual(unsigned, Int.parse(@typeName(U)).?.longest());
         try std.testing.expectEqual(signed, Int.parse(@typeName(I)).?.longest());
     }
@@ -947,7 +947,7 @@ test "placeholders: the literal text is what std.fmt prints besides the argument
     }) |case| {
         var buf: [64]u8 = undefined;
         // Each argument, a 0, prints one byte.
-        const printed = try std.fmt.bufPrint(&buf, case[0], case[1]);
+        const printed = try std.mem.print(&buf, case[0], case[1]);
         var it: Placeholders = .{ .format = case[0] };
         while (it.next()) |_| {}
         try std.testing.expectEqual(printed.len - case[1].len, it.literal);
@@ -963,10 +963,10 @@ test "Float.worst and Float.scientific are the most std.fmt prints" {
         var two: usize = 0;
         var scientific: usize = 0;
         for ([_]T{ m.floatMax(T), -m.floatMax(T), -m.floatMax(T) / 3, m.floatTrueMin(T), -m.floatTrueMin(T), -m.floatTrueMin(T) * 3, -m.floatMin(T) }) |v| {
-            full = @max(full, (try std.fmt.bufPrint(&buf, "{d}", .{v})).len);
-            whole = @max(whole, (try std.fmt.bufPrint(&buf, "{d:.0}", .{v})).len);
-            two = @max(two, (try std.fmt.bufPrint(&buf, "{d:.2}", .{v})).len);
-            scientific = @max(scientific, (try std.fmt.bufPrint(&buf, "{e}", .{v})).len);
+            full = @max(full, (try std.mem.print(&buf, "{d}", .{v})).len);
+            whole = @max(whole, (try std.mem.print(&buf, "{d:.0}", .{v})).len);
+            two = @max(two, (try std.mem.print(&buf, "{d:.2}", .{v})).len);
+            scientific = @max(scientific, (try std.mem.print(&buf, "{e}", .{v})).len);
         }
         try std.testing.expectEqual(full, float.worst(null, 0));
         try std.testing.expectEqual(whole, float.worst(.{ .digits = 0 }, 0));

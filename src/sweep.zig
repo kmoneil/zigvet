@@ -118,7 +118,7 @@ fn freeOf(arena: Allocator, tree: *const Ast, body: []const Node.Index, name: []
                 const payload = prong.payload_token orelse continue;
                 const switch_node = for (body) |s| {
                     const full = tree.fullSwitch(s) orelse continue;
-                    if (std.mem.indexOfScalar(Node.Index, full.ast.cases, node) != null) break full.ast.condition;
+                    if (std.mem.findScalar(Node.Index, full.ast.cases, node) != null) break full.ast.condition;
                 } else continue;
                 break :blk .{ switch_node, payload };
             },
@@ -227,7 +227,7 @@ fn resetOnError(arena: Allocator, tree: *const Ast, parents: []const Node.Option
     while (pending.pop()) |n| {
         if (kept.isNested(tree.nodeTag(n))) continue;
         if (tree.nodeTag(n) == .@"errdefer") {
-            if (tree.nodeMainToken(n) < tree.nodeMainToken(loop) and std.mem.indexOf(u8, tree.getNodeSource(n), list) != null) return true;
+            if (tree.nodeMainToken(n) < tree.nodeMainToken(loop) and std.mem.find(u8, tree.getNodeSource(n), list) != null) return true;
             continue;
         }
         try children.append(arena, tree, n, &pending);

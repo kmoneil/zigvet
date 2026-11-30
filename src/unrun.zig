@@ -165,8 +165,8 @@ pub fn summarize(gpa: Allocator, arena: Allocator, path: []const u8, tree: *cons
         .arena = arena,
         .scratch = scratch_state.allocator(),
         .tree = tree,
-        .dir = std.fs.path.dirname(path) orelse ".",
-        .build = std.mem.eql(u8, std.fs.path.basename(path), "build.zig") or hasBuildParam(tree),
+        .dir = std.Io.Dir.path.dirname(path) orelse ".",
+        .build = std.mem.eql(u8, std.Io.Dir.path.basename(path), "build.zig") or hasBuildParam(tree),
     };
     for (tree.rootDecls()) |member| if (declName(tree, member)) |name| try scan.names.put(scan.scratch, name, {});
     var summary: Summary = .{ .path = try arena.dupe(u8, path) };
@@ -361,7 +361,7 @@ const Scan = struct {
                 }
                 // A module, by name: its tests never run in this one.
                 if (!std.mem.endsWith(u8, written, ".zig")) return null;
-                const path = try std.fs.path.resolveAlloc(scan.scratch, &.{ scan.dir, written });
+                const path = try std.Io.Dir.path.resolveAlloc(scan.scratch, &.{ scan.dir, written });
                 const entry = try scan.imported.getOrPut(scan.scratch, path);
                 if (!entry.found_existing) try scan.imports.append(scan.arena, .{
                     .path = try scan.arena.dupe(u8, path),
@@ -620,11 +620,11 @@ const Reach = struct {
     /// The std.zig checked in the directory of `path` or the nearest one
     /// above it: the standard library's own files import it as `std`.
     fn stdAbove(r: *Reach, path: []const u8) Allocator.Error!?usize {
-        var dir = std.fs.path.dirname(path);
+        var dir = std.Io.Dir.path.dirname(path);
         while (true) {
-            const candidate = try std.fs.path.resolveAlloc(r.arena, &.{ dir orelse ".", "std.zig" });
+            const candidate = try std.Io.Dir.path.resolveAlloc(r.arena, &.{ dir orelse ".", "std.zig" });
             if (r.by_path.get(candidate)) |t| return t;
-            dir = std.fs.path.dirname(dir orelse return null);
+            dir = std.Io.Dir.path.dirname(dir orelse return null);
         }
     }
 
@@ -640,19 +640,19 @@ const Reach = struct {
             // A build helper's `b.path` is relative to the build root, a
             // directory above it with a build.zig.
             var bases: std.ArrayList([]const u8) = .empty;
-            try bases.append(r.arena, std.fs.path.dirname(file.path) orelse ".");
+            try bases.append(r.arena, std.Io.Dir.path.dirname(file.path) orelse ".");
             for (files) |other| {
-                if (!std.mem.eql(u8, std.fs.path.basename(other.path), "build.zig")) continue;
-                const dir = std.fs.path.dirname(other.path) orelse ".";
+                if (!std.mem.eql(u8, std.Io.Dir.path.basename(other.path), "build.zig")) continue;
+                const dir = std.Io.Dir.path.dirname(other.path) orelse ".";
                 if (within(file.path, dir)) try bases.append(r.arena, dir);
             }
             for (bases.items) |base| {
                 for (build.paths) |path| {
-                    const resolved = try std.fs.path.resolveAlloc(r.arena, &.{ base, path });
+                    const resolved = try std.Io.Dir.path.resolveAlloc(r.arena, &.{ base, path });
                     if (r.by_path.get(resolved)) |t| r.root[t] = true;
                 }
                 for (build.dirs) |dir| {
-                    const resolved = try std.fs.path.resolveAlloc(r.arena, &.{ base, dir });
+                    const resolved = try std.Io.Dir.path.resolveAlloc(r.arena, &.{ base, dir });
                     for (files, 0..) |under, t| if (within(under.path, resolved)) {
                         r.root[t] = true;
                     };
@@ -831,9 +831,9 @@ const Reach = struct {
 
 /// Whether `path` is `dir` or inside it, both cleaned as walk cleans them.
 fn within(path: []const u8, dir: []const u8) bool {
-    if (std.mem.eql(u8, dir, ".")) return !std.fs.path.isAbsolute(path) and !std.mem.startsWith(u8, path, "..");
+    if (std.mem.eql(u8, dir, ".")) return !std.Io.Dir.path.isAbsolute(path) and !std.mem.startsWith(u8, path, "..");
     if (!std.mem.startsWith(u8, path, dir)) return false;
-    return path.len == dir.len or std.fs.path.isSep(path[dir.len]);
+    return path.len == dir.len or std.Io.Dir.path.isSep(path[dir.len]);
 }
 
 /// The strongly connected component of each file in the graph of
@@ -915,7 +915,7 @@ fn expectUnrunNamed(sources: []const [2][:0]const u8, named: []const []const u8,
         var tree = try Ast.parse(gpa, file[1], .{});
         defer tree.deinit(gpa);
         try std.testing.expectEqual(0, tree.errors.len);
-        summary.* = try summarize(gpa, arena, try std.fs.path.resolveAlloc(arena, &.{file[0]}), &tree);
+        summary.* = try summarize(gpa, arena, try std.Io.Dir.path.resolveAlloc(arena, &.{file[0]}), &tree);
         for (named) |path| {
             if (std.mem.eql(u8, path, file[0])) summary.named = true;
         }
@@ -928,7 +928,7 @@ fn expectUnrunNamed(sources: []const [2][:0]const u8, named: []const []const u8,
         const loc = report.location(file[1], finding.offset);
         try out.writer.print("{s}:{d}:{d} {d} | {s}\n", .{ file[0], loc.line + 1, loc.column + 1, finding.detail.unrun.tests, finding.hint });
     }
-    std.mem.replaceScalar(u8, out.written(), std.fs.path.sep, '/');
+    std.mem.replaceScalar(u8, out.written(), std.Io.Dir.path.sep, '/');
     try expect.findings(@src(), expected, out.written());
 }
 

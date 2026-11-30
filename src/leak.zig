@@ -229,7 +229,7 @@ const Rule = struct {
         var tried: std.ArrayList(Node.Index) = .empty;
         for (nodes.items) |node| {
             if (tree.nodeTag(node) == .@"try") try tried.append(r.arena, tree.nodeData(node).node);
-            if (std.mem.indexOfScalar(Node.Index, tried.items, node) != null) continue;
+            if (std.mem.findScalar(Node.Index, tried.items, node) != null) continue;
             if (try r.releases(node, name)) return node;
         }
         return null;

@@ -238,11 +238,11 @@ fn ownerNames(arena: Allocator, tree: *const Ast) Allocator.Error!std.StringHash
     // still open.
     var open: std.ArrayList(usize) = .empty;
     for (functions.items, 0..) |*function, index| {
-        while (open.getLastOrNull()) |top| {
+        while (open.last()) |top| {
             if (functions.items[top].last >= function.first) break;
             _ = open.pop();
         }
-        function.outer = open.getLastOrNull();
+        function.outer = open.last();
         try open.append(arena, index);
     }
     for (tree.nodes.items(.tag), 0..) |tag, i| {

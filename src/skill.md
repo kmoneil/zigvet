@@ -1381,7 +1381,7 @@ With nothing installed, as a package pinned to a release tag:
 `zig fetch --save git+https://github.com/kmoneil/zigvet#v<version>`, then
 
 ```zig
-const zigvet = b.dependency("zigvet", .{ .target = b.graph.host, .optimize = .ReleaseSafe });
+const zigvet = b.dependency("zigvet", .{ .target = b.graph.host, .optimize = .safe });
 const lint = b.addRunArtifact(zigvet.artifact("zigvet"));
 lint.setCwd(b.path("."));
 lint.addArgs(&.{ "build.zig", "src" });

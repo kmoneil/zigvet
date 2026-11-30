@@ -105,9 +105,9 @@ pub fn names(arena: Allocator) Allocator.Error![]const u8 {
 /// Writes the stub to `dir/zigvet/SKILL.md`, making the directories, and
 /// returns the path written.
 pub fn install(arena: Allocator, io: Io, dir: []const u8) ![]const u8 {
-    const sub = try std.fs.path.join(arena, &.{ dir, "zigvet" });
+    const sub = try std.Io.Dir.path.join(arena, &.{ dir, "zigvet" });
     try Io.Dir.cwd().createDirPath(io, sub);
-    const path = try std.fs.path.join(arena, &.{ sub, "SKILL.md" });
+    const path = try std.Io.Dir.path.join(arena, &.{ sub, "SKILL.md" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = stub });
     return path;
 }
@@ -432,9 +432,9 @@ test "install writes the stub as SKILL.md under the directory named" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    const dir = try std.fs.path.join(arena, &.{ base, "skills" });
+    const dir = try std.Io.Dir.path.join(arena, &.{ base, "skills" });
     const path = try install(arena, io, dir);
-    try std.testing.expect(std.mem.endsWith(u8, path, "zigvet" ++ std.fs.path.sep_str ++ "SKILL.md"));
+    try std.testing.expect(std.mem.endsWith(u8, path, "zigvet" ++ std.Io.Dir.path.sep_str ++ "SKILL.md"));
     const written = try tmp.dir.readFileAlloc(io, "skills/zigvet/SKILL.md", arena, .limited(1 << 20));
     try std.testing.expectEqualStrings(stub, written);
 }

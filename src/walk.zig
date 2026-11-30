@@ -27,7 +27,7 @@ pub fn collect(
     files: *std.ArrayList([]const u8),
 ) !void {
     const stat = try base.statFile(io, arg, .{});
-    const root = try std.fs.path.resolveAlloc(arena, &.{arg});
+    const root = try std.Io.Dir.path.resolveAlloc(arena, &.{arg});
     if (excluded(root, excludes)) return;
     if (stat.kind != .directory) {
         try files.append(arena, root);
@@ -39,11 +39,11 @@ pub fn collect(
     defer walker.deinit();
     while (try walker.next(io)) |entry| switch (entry.kind) {
         .directory => if (!skipDir(entry.basename)) {
-            const path = try std.fs.path.resolveAlloc(arena, &.{ arg, entry.path });
+            const path = try std.Io.Dir.path.resolveAlloc(arena, &.{ arg, entry.path });
             if (!excluded(path, excludes)) try walker.enter(io, entry);
         },
         .file => if (entry.basename[0] != '.' and std.mem.endsWith(u8, entry.basename, ".zig")) {
-            const path = try std.fs.path.resolveAlloc(arena, &.{ arg, entry.path });
+            const path = try std.Io.Dir.path.resolveAlloc(arena, &.{ arg, entry.path });
             if (!excluded(path, excludes)) try files.append(arena, path);
         },
         else => {},
@@ -54,7 +54,7 @@ pub fn collect(
 fn excluded(path: []const u8, excludes: []const []const u8) bool {
     for (excludes) |exclude| {
         if (!std.mem.startsWith(u8, path, exclude)) continue;
-        if (path.len == exclude.len or std.fs.path.isSep(path[exclude.len])) return true;
+        if (path.len == exclude.len or std.Io.Dir.path.isSep(path[exclude.len])) return true;
     }
     return false;
 }
@@ -103,7 +103,7 @@ test "collect: .zig files under a directory, skipping build output and hidden fi
         "proj/.zig-cache/e.zig",
         "proj/.git/f.zig",
     }) |sub_path| {
-        if (std.fs.path.dirname(sub_path)) |parent| try tmp.dir.createDirPath(io, parent);
+        if (std.Io.Dir.path.dirname(sub_path)) |parent| try tmp.dir.createDirPath(io, parent);
         try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = "" });
     }
 
@@ -144,7 +144,7 @@ test "collect: one file reached several ways is listed once" {
 fn expectPaths(arena: Allocator, expected: []const []const u8, actual: []const []const u8) !void {
     try std.testing.expectEqual(expected.len, actual.len);
     for (expected, actual) |want, got| {
-        try std.testing.expectEqualStrings(try std.fs.path.resolveAlloc(arena, &.{want}), got);
+        try std.testing.expectEqualStrings(try std.Io.Dir.path.resolveAlloc(arena, &.{want}), got);
     }
 }
 
@@ -173,13 +173,13 @@ test "collect: an excluded directory is not walked into, an excluded file not li
         "proj/gen/b.zig",
         "proj/gen/c.zig",
     }) |sub_path| {
-        if (std.fs.path.dirname(sub_path)) |parent| try tmp.dir.createDirPath(io, parent);
+        if (std.Io.Dir.path.dirname(sub_path)) |parent| try tmp.dir.createDirPath(io, parent);
         try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = "" });
     }
 
     const excludes = [_][]const u8{
-        try std.fs.path.resolveAlloc(arena, &.{"proj/_tmp"}),
-        try std.fs.path.resolveAlloc(arena, &.{"proj/gen/c.zig"}),
+        try std.Io.Dir.path.resolveAlloc(arena, &.{"proj/_tmp"}),
+        try std.Io.Dir.path.resolveAlloc(arena, &.{"proj/gen/c.zig"}),
     };
     var files: std.ArrayList([]const u8) = .empty;
     try collect(arena, io, tmp.dir, "proj", &excludes, &files);

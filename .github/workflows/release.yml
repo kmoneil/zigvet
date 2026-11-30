@@ -56,11 +56,16 @@ jobs:
       - name: install gnarl
         shell: bash
         run: bash scripts/install-gnarl.sh
+      # zigdep, which `zig build test` runs too: one release, pinned with
+      # its checksums in the script.
+      - name: install zigdep
+        shell: bash
+        run: bash scripts/install-zigdep.sh
       - name: tests and the case corpus, in every mode a user builds
         run: |
           zig build test --summary all
-          zig build test -Doptimize=ReleaseSafe --summary all
-          zig build test -Doptimize=ReleaseFast --summary all
+          zig build test -Doptimize=safe --summary all
+          zig build test -Doptimize=fast --summary all
       # What a project that depends on this tag gets builds (#174).
       - name: builds as a dependency
         run: bash scripts/dependency-build.sh

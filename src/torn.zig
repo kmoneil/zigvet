@@ -179,7 +179,7 @@ fn resetOnError(arena: Allocator, tree: *const Ast, parents: []const Node.Option
     while (pending.pop()) |n| {
         if (kept.isNested(tree.nodeTag(n))) continue;
         if (tree.nodeTag(n) == .@"errdefer") {
-            if (tree.nodeMainToken(n) < tree.nodeMainToken(node) and std.mem.indexOf(u8, tree.getNodeSource(n), place) != null) return true;
+            if (tree.nodeMainToken(n) < tree.nodeMainToken(node) and std.mem.find(u8, tree.getNodeSource(n), place) != null) return true;
             continue;
         }
         try children.append(arena, tree, n, &pending);

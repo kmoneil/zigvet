@@ -26,7 +26,7 @@ cat >build.zig <<'EOF'
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const zigvet = b.dependency("zigvet", .{ .target = b.graph.host, .optimize = .ReleaseSafe });
+    const zigvet = b.dependency("zigvet", .{ .target = b.graph.host, .optimize = .safe });
     b.installArtifact(zigvet.artifact("zigvet"));
 }
 EOF

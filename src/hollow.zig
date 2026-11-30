@@ -331,9 +331,9 @@ fn named(arena: Allocator, tree: *const Ast, node: Node.Index, by: By, place: []
     return switch (by) {
         .store, .address => null,
         .unwrap, .compare => tree.getNodeSource(node),
-        .@"orelse" => try std.fmt.allocPrint(arena, "{s} orelse", .{place}),
-        .@"if" => try std.fmt.allocPrint(arena, "if ({s})", .{place}),
-        .@"while" => try std.fmt.allocPrint(arena, "while ({s})", .{place}),
+        .@"orelse" => try arena.print("{s} orelse", .{place}),
+        .@"if" => try arena.print("if ({s})", .{place}),
+        .@"while" => try arena.print("while ({s})", .{place}),
     };
 }
 

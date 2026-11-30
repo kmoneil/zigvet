@@ -94,7 +94,7 @@ a lint step, the way `zig fmt --check` is used:
 ```zig
 const zigvet = b.dependency("zigvet", .{
     .target = b.graph.host,
-    .optimize = .ReleaseSafe,
+    .optimize = .safe,
 });
 const vet = b.addRunArtifact(zigvet.artifact("zigvet"));
 vet.setCwd(b.path("."));
