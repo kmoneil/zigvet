@@ -62,8 +62,11 @@
 //! Not reported: an inferred set (`!T`), a merge (`||`) or a set from
 //! elsewhere, any of which may hold error.Canceled; a test; and
 //! `concurrent`, which fails only for want of a thread. The set comes from
-//! the syntax, the call's from its name: a function of the project's own
-//! that is passed `io` and cannot return error.Canceled is reported too.
+//! the syntax, the call's from its name. Nor, of a wait or any other Io
+//! call, one to a function of the file's own whose error set is written
+//! out without error.Canceled (`fn connect(io: Io) ConnectError!u32`,
+//! #295): no cancel comes back through it, and the hint would not compile.
+//! One declared in another file is beyond the syntax, and reported.
 //!
 //! And in any function, a wait whose handler returns a value in its place
 //! (#284), a handler of the same shapes:
@@ -240,12 +243,22 @@ const Rule = struct {
             const capture = if (tree.tokenTag(catch_token + 1) == .pipe) tree.tokenSlice(catch_token + 2) else null;
             const instead = returnedFor(tree, handler, capture, returned.contains(node)) orelse continue;
             if (namesCanceled(tree, handler)) continue;
+            if (try r.cannotCancel(callee)) continue;
             if (tree.nodeTag(instead) == .error_value) {
                 try r.renamed(node, callee, wait, tree.getNodeSource(instead));
             } else if (wait and isAnswer(tree, instead)) {
                 try r.answered(node, handed, callee, tree.getNodeSource(instead));
             }
         }
+    }
+
+    /// Whether `callee` names a function of the file's own whose error set,
+    /// written out, has no error.Canceled: no cancel comes back through it
+    /// to be renamed or answered for (#295).
+    fn cannotCancel(r: *Rule, callee: Node.Index) Allocator.Error!bool {
+        const t = try r.fileTypes();
+        const fn_decl, _ = t.callee(callee) orelse return false;
+        return writtenSet(t, fn_decl) != null;
     }
 
     /// The file's types, made the first time they are asked for.
@@ -564,8 +577,13 @@ fn returnedCatches(arena: Allocator, tree: *const Ast) Allocator.Error!std.AutoH
 /// an inferred set (`!T`), a merge (`||`) and a set from elsewhere, which
 /// may hold error.Canceled.
 fn promisedSet(t: Types, node: Node.Index) ?[]const u8 {
+    return writtenSet(t, enclosingFn(t, node) orelse return null);
+}
+
+/// The error set `fn_decl` is declared to return, as written, when it is
+/// written out without error.Canceled, as `promisedSet` reads it.
+fn writtenSet(t: Types, fn_decl: Node.Index) ?[]const u8 {
     const tree = t.tree;
-    const fn_decl = enclosingFn(t, node) orelse return null;
     var buffer: [1]Node.Index = undefined;
     const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
     const return_type = proto.ast.return_type.unwrap() orelse return null;
@@ -1007,6 +1025,40 @@ test "not reported: an Io call that is no wait, in a set that may hold Canceled,
         \\fn notReturned(io: Io, dir: Io.Dir) error{Missing}!void { const f = dir.openFile(io, "a", .{}) catch |err| switch (err) { else => error.Missing }; if (f) |file| file.close(io) else |_| {} }
         \\test "in a test" { _ = std.testing.io; _ = Io.Dir.cwd().openFile(std.testing.io, "a", .{}) catch return error.Missing; }
     , "");
+}
+
+test "not reported: a callee of the file's own whose error set, written out, has no Canceled (#295)" {
+    try expectDropped(
+        \\const ConnectError = error{ ConnectionRefused, ConnectionTimedOut };
+        \\fn connect(io: Io, port: u16) ConnectError!u32 { _ = io; return port; }
+        \\pub fn open(io: Io, port: u16) error{CannotOpen}!u32 { return connect(io, port) catch return error.CannotOpen; }
+        \\fn inline_(io: Io) error{Refused}!u32 { _ = io; return 1; }
+        \\fn viaInline(io: Io) error{Down}!u32 { return inline_(io) catch return error.Down; }
+        \\const Conn = struct { io: Io, fn dial(c: *Conn, io: Io) error{Refused}!void { _ = c; _ = io; } fn start(c: *Conn) error{Down}!void { c.dial(c.io) catch return error.Down; } };
+        \\fn sleep(io: Io, ms: u64) error{Timeout}!void { _ = io; _ = ms; }
+        \\fn pause(io: Io) error{Late}!void { sleep(io, 5) catch return error.Late; }
+        \\fn lock(io: Io) error{Busy}!void { _ = io; }
+        \\fn held(io: Io) bool { lock(io) catch return false; return true; }
+    , "");
+}
+
+test "a callee of the file's own whose error set may hold Canceled (#295)" {
+    try expectDropped(
+        \\fn inferred(io: Io) !u32 { _ = io; return 1; }
+        \\fn a(io: Io) error{Bad}!u32 { return inferred(io) catch return error.Bad; }
+        \\fn listed(io: Io) error{ Canceled, Refused }!u32 { _ = io; return 1; }
+        \\fn b(io: Io) error{Bad}!u32 { return listed(io) catch return error.Bad; }
+        \\fn any(io: Io) anyerror!u32 { _ = io; return 1; }
+        \\fn c(io: Io) error{Bad}!u32 { return any(io) catch return error.Bad; }
+        \\fn merged(io: Io) (Io.Cancelable || error{Refused})!u32 { _ = io; return 1; }
+        \\fn d(io: Io) error{Bad}!u32 { return merged(io) catch return error.Bad; }
+    ,
+        \\2:51 inferred mapped: return error.Bad
+        \\4:49 listed mapped: return error.Bad
+        \\6:46 any mapped: return error.Bad
+        \\8:49 merged mapped: return error.Bad
+        \\
+    );
 }
 
 test "a callee with no name: no wait, but an Io call all the same (#288)" {
