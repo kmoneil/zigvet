@@ -23,7 +23,7 @@ for the lock. A web framework's batched insert has this exact code.
 
 The fix is `defer stmt.finalize();` straight after the `prepare`, in
 place of the one by hand, or an `errdefer` where the function returns
-the local on some path.
+or stores the local on some path, which a `defer` would free.
 
 ## What leak reports
 
@@ -42,8 +42,10 @@ allocator's `create(T)` made is released by `destroy`, and what its
 made in it. The release may be in each branch of a statement there, an
 `if` with an `else` or a `switch`, when every branch releases it
 (`if (keep) file.close(io) else { file.close(io); try remove(); }`).
-Or, when the function returns or stores the local on some path, it may
-be released on any path of a statement there
+Or, when the function returns or stores the local on some path (an
+assignment of it whole, `outer = simple;` or `out.* = .{ .buf = buf };`,
+not one that only reads it), it may be released on any path of a
+statement there
 ([#292](https://github.com/kmoneil/zigvet/issues/292)):
 
 ```zig
@@ -58,9 +60,12 @@ return tree;
 
 What is not released is handed out, so it is the function's own until
 then; the fix is `errdefer tree.deinit(gpa);` straight after the parse.
-When the release is in a branch, the condition that picks it runs before
-any, so a failure there is reported too
-(`if (try other()) |_| { tree.deinit(gpa); ... }`).
+When the release is in a branch, what comes before it on the way there
+is reported too: the condition that picks the branch, which runs before
+any (`if (try other()) |_| { tree.deinit(gpa); ... }`), and a statement
+before the release in the branch
+(`if (bad) { try log(); tree.deinit(gpa); return error.Bad; }`,
+[#294](https://github.com/kmoneil/zigvet/issues/294)).
 Reported at the first statement between that fails with an
 error, a `try`, a `return error.X`, or a `return` of what a `catch` or
 an `else |err|` caught, on a path that does not release it first; for
@@ -101,5 +106,12 @@ local (#292) adds one over the same code, real: a chart library's label
 formatter that frees its default label on one path and returns it on the
 other, with a call that can run out of memory in the condition that picks
 between them. Nothing in the standard library or the public projects.
+Reading a failure anywhere in the statement that releases it, on a path
+that has not released or stored it first (#294), adds three more, all
+real: a geometry library's ring simplified and stored on one path, freed
+on another, and lost when the append on a third path runs out of memory;
+an integration test's poll that gives up without releasing what it last
+read; and, in a terminal's configuration loader, a path that is freed or
+returned on every path but the one where making the other path fails.
 
 [All rules](index.md)

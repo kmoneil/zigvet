@@ -638,7 +638,7 @@ with something that can fail before both, or in the condition that picks
 between them.
 
 `defer` the release straight after the local is made, in place of the one
-by hand; an `errdefer` if the function returns the local.
+by hand; an `errdefer` if the function returns or stores the local.
 
 ```zig
 fn insert(conn: *Conn, rows: []const Row) !void {
