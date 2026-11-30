@@ -54,3 +54,61 @@ file src/cancel.zig
 == not in a function passed by name, a task's or a callback (#284)
 -        if (proto.name_token) |token| if (handed.contains(tree.tokenSlice(token))) return;
 +        if (proto.name_token) |token| if (false and handed.contains(tree.tokenSlice(token))) return;
+
+== a null alone ends a task's loop, not another value (#287)
+-        if (std.mem.eql(u8, answer, "null") and try r.endsTasks(proto, handed)) return;
++        if (try r.endsTasks(proto, handed)) return;
+
+== a function neither pub nor export, whose callers are all in the file (#287)
+-        if (proto.visib_token != null or proto.extern_export_inline_token != null) return false;
++        if (false) return false;
+
+== a name used for calls alone, not taken as a value (#287)
+-        if ((tree.fullCall(&call_buffer, call) orelse return false).ast.fn_expr != ref) return false;
++        if ((tree.fullCall(&call_buffer, call) orelse return true).ast.fn_expr != ref) return false;
+
+== one call at least (#287)
+-        return called;
++        return true;
+
+== a call in a task's own function (#287)
+-        if (!handed.contains(tree.tokenSlice(proto.name_token orelse return false))) return false;
++        _ = handed.contains(tree.tokenSlice(proto.name_token orelse return false));
+
+== a task with no wait in a defer (#287)
+-        if (try r.holdsWait(body, true)) return false;
++        if (false and try r.holdsWait(body, true)) return false;
+
+== a wait by name, not any Io call (#287)
+-            if (isWait(calleeName(tree, callee) orelse "")) return true;
++            if (true or isWait(calleeName(tree, callee) orelse "")) return true;
+
+== a while with no else (#287)
+-            return loop.ast.cond_expr == call and loop.ast.else_expr == .none and try r.endsBody(body, use);
++            return loop.ast.cond_expr == call and try r.endsBody(body, use);
+
+== a loop that is a statement of the task's body (#287)
+-        const at = std.mem.indexOfScalar(Node.Index, statements, loop) orelse return false;
++        const at = std.mem.indexOfScalar(Node.Index, statements, loop) orelse return true;
+
+== nothing after the loop but a return (#287)
+-            if (r.tree.nodeTag(statement) != .@"return" or try r.holdsWait(statement, false)) return false;
++            if (try r.holdsWait(statement, false)) return false;
+
+== a return after the loop that does not wait (#287)
+-            if (r.tree.nodeTag(statement) != .@"return" or try r.holdsWait(statement, false)) return false;
++            if (r.tree.nodeTag(statement) != .@"return") return false;
+
+== orelse return that does not wait (#287)
+-            .@"return" => !try r.holdsWait(handler, false),
++            .@"return" => true,
+
+== orelse break out of a loop that ends the task (#287)
+-            .@"break" => if (brokenLoop(t, handler)) |loop| try r.endsBody(body, loop) else false,
++            .@"break" => true,
+
+== not orelse continue, or anything else (#287)
+-            .@"break" => if (brokenLoop(t, handler)) |loop| try r.endsBody(body, loop) else false,
+-            else => false,
++            .@"break" => if (brokenLoop(t, handler)) |loop| try r.endsBody(body, loop) else false,
++            else => true,
