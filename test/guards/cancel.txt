@@ -4,8 +4,8 @@
 file src/cancel.zig
 
 == a wait, or another Io call only in a set written out without Canceled (#271)
--                promise = promisedSet(file_types.?, node) orelse continue;
-+                promise = promisedSet(file_types.?, node) orelse "";
+-        const promise: ?[]const u8 = if (wait) null else promisedSet(try r.fileTypes(), node) orelse return;
++        const promise: ?[]const u8 = if (wait) null else promisedSet(try r.fileTypes(), node) orelse "";
 
 == concurrent, which fails only for want of a thread (#271)
 -            if (!wait and std.mem.eql(u8, name, "concurrent")) continue;
@@ -20,21 +20,37 @@ file src/cancel.zig
 +        return value;
 
 == a bare error value only where the catch is returned (#271)
--            const instead = returnedInstead(tree, handler, capture, returned.contains(node)) orelse continue;
-+            const instead = returnedInstead(tree, handler, capture, returned.contains(node) or true) orelse continue;
+-            const instead = returnedFor(tree, handler, capture, returned.contains(node)) orelse continue;
++            const instead = returnedFor(tree, handler, capture, returned.contains(node) or true) orelse continue;
 
 == a handler that names error.Canceled or calls recancel
 -            if (namesCanceled(tree, handler)) continue;
 +            if (false and namesCanceled(tree, handler)) continue;
 
 == a return of an error written out, not of a value or the error caught
--        return if (tree.nodeTag(value) == .error_value) value else null;
-+        return value;
+-            if (tree.nodeTag(instead) == .error_value) {
++            if (true) {
 
 == a switch on the error caught, not on something else
 -    if (!isName(tree, full.ast.condition, capture orelse return null)) return null;
 +    if (capture == null) return null;
 
 == the else prong, where an error no prong names goes
--        if (prong.ast.values.len == 0) return returnedInstead(tree, prong.ast.target_expr, capture, returned);
-+        if (true) return returnedInstead(tree, prong.ast.target_expr, capture, returned);
+-        if (prong.ast.values.len == 0) return returnedFor(tree, prong.ast.target_expr, capture, returned);
++        if (true) return returnedFor(tree, prong.ast.target_expr, capture, returned);
+
+== a value only for a wait (#284)
+-            } else if (wait and isAnswer(tree, instead)) {
++            } else if (isAnswer(tree, instead)) {
+
+== a value written out, not one computed (#284)
+-            } else if (wait and isAnswer(tree, instead)) {
++            } else if (wait) {
+
+== of names, only true, false and null, not the error caught (#284)
+-        .identifier => for ([_][]const u8{ "true", "false", "null" }) |word| {
++        .identifier => for ([_][]const u8{ "true", "false", "null", "err" }) |word| {
+
+== not in a function passed by name, a task's or a callback (#284)
+-        if (proto.name_token) |token| if (handed.contains(tree.tokenSlice(token))) return;
++        if (proto.name_token) |token| if (false and handed.contains(tree.tokenSlice(token))) return;

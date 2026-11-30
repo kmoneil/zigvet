@@ -64,6 +64,22 @@
 //! `concurrent`, which fails only for want of a thread. The set comes from
 //! the syntax, the call's from its name: a function of the project's own
 //! that is passed `io` and cannot return error.Canceled is reported too.
+//!
+//! And in any function, a wait whose handler returns a value in its place
+//! (#284), a handler of the same shapes:
+//!
+//!     l.mutex.lock(io) catch return false;
+//!
+//! The caller is answered as though the wait had finished ("not held", for
+//! a lock that is), and the cancel is spent: a task that calls this in its
+//! loop runs on past it, and whoever canceled it waits for the loop to end
+//! by itself. The value is one written out: `true`, `false`, `null`, a
+//! number, a character, a string or an enum tag. Not reported: a value
+//! computed (`catch return s.fail(...)` is mostly an error under another
+//! name); a handler that names error.Canceled or calls `recancel`; and a
+//! function passed by name to a call (`io.concurrent(poll, ...)`,
+//! `fx.spawn(poll, ...)`), whose result is how a task answers its cancel,
+//! or a callback's caller's to read.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -81,21 +97,26 @@ const Types = types.Types;
 /// loop. Everything is allocated with `arena`.
 pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
     var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings };
-    try rule.mapped();
 
     // Where tasks start: every function handed to `async` or `concurrent`.
+    // And every name handed to any call, which may be a function something
+    // else starts or calls back (`fx.spawn(poll, ...)`).
     var tasks: std.StringHashMapUnmanaged(void) = .empty;
+    var handed: std.StringHashMapUnmanaged(void) = .empty;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, node) orelse continue;
         const method = calleeName(tree, call.ast.fn_expr) orelse continue;
-        if (tree.nodeTag(call.ast.fn_expr) != .field_access) continue;
-        if (!std.mem.eql(u8, method, "async") and !std.mem.eql(u8, method, "concurrent")) continue;
+        const starts = tree.nodeTag(call.ast.fn_expr) == .field_access and
+            (std.mem.eql(u8, method, "async") or std.mem.eql(u8, method, "concurrent"));
         for (call.ast.params) |param| {
-            if (calleeName(tree, param)) |name| try tasks.put(arena, name, {});
+            const name = calleeName(tree, param) orelse continue;
+            try handed.put(arena, name, {});
+            if (starts) try tasks.put(arena, name, {});
         }
     }
+    try rule.mapped(&handed);
     if (tasks.count() == 0) return;
 
     // The file's functions by name, and the ones a task runs: a task's own,
@@ -181,17 +202,18 @@ const Rule = struct {
     arena: Allocator,
     tree: *const Ast,
     findings: *std.ArrayList(Finding),
+    /// The file's types, for the calls that need them: `fileTypes`.
+    types: ?Types = null,
 
     /// Reports every Io call whose handler returns another error in place
     /// of whatever the call returned: a wait in any function, and any other
     /// Io call in a function whose error set is written out without
-    /// error.Canceled (#271). A `defer` cannot return, so none of these is
-    /// in one.
-    fn mapped(r: *Rule) Allocator.Error!void {
+    /// error.Canceled (#271). And a wait whose handler returns a value in
+    /// its place, in a function `handed` does not name (#284). A `defer`
+    /// cannot return, so none of these is in one.
+    fn mapped(r: *Rule, handed: *const std.StringHashMapUnmanaged(void)) Allocator.Error!void {
         const tree = r.tree;
         const returned = try returnedCatches(r.arena, tree);
-        // The file's types, made for the first call that is not a wait.
-        var file_types: ?Types = null;
         for (0..tree.nodes.len) |i| {
             const node: Node.Index = @fromBackingInt(@intCast(i));
             if (tree.nodeTag(node) != .@"catch") continue;
@@ -203,27 +225,73 @@ const Rule = struct {
             if (!wait and std.mem.eql(u8, name, "concurrent")) continue;
             const catch_token = tree.nodeMainToken(node);
             const capture = if (tree.tokenTag(catch_token + 1) == .pipe) tree.tokenSlice(catch_token + 2) else null;
-            const instead = returnedInstead(tree, handler, capture, returned.contains(node)) orelse continue;
+            const instead = returnedFor(tree, handler, capture, returned.contains(node)) orelse continue;
             if (namesCanceled(tree, handler)) continue;
-            const text = tree.getNodeSource(instead);
-            var promise: ?[]const u8 = null;
-            if (!wait) {
-                if (file_types == null) file_types = try .init(r.arena, tree);
-                promise = promisedSet(file_types.?, node) orelse continue;
+            if (tree.nodeTag(instead) == .error_value) {
+                try r.renamed(node, callee, wait, tree.getNodeSource(instead));
+            } else if (wait and isAnswer(tree, instead)) {
+                try r.answered(node, handed, callee, tree.getNodeSource(instead));
             }
-            try r.findings.append(r.arena, .{
-                .offset = tree.tokenStart(catch_token),
-                .hint = if (promise) |set|
-                    try r.arena.print("let error.Canceled through as it is: `catch |err| switch (err) {{ error.Canceled => |e| return e, else => return {s} }}`, and add Canceled to `{s}`", .{ text, set })
-                else
-                    try r.arena.print("let error.Canceled through as it is: `try` the call when that is its only error, or `catch |err| switch (err) {{ error.Canceled => |e| return e, else => return {s} }}`; the function's error set gains error.Canceled", .{text}),
-                .detail = .{ .cancel = .{
-                    .callee = tree.getNodeSource(callee),
-                    .handler = try r.arena.print("return {s}", .{text}),
-                    .mapped = text,
-                } },
-            });
         }
+    }
+
+    /// The file's types, made the first time they are asked for.
+    fn fileTypes(r: *Rule) Allocator.Error!Types {
+        if (r.types == null) r.types = try .init(r.arena, r.tree);
+        return r.types.?;
+    }
+
+    /// Reports the Io call `node` catches, `callee`, whose handler returns
+    /// `instead`, another error: a wait in any function, and another call
+    /// in a function whose error set is written out without error.Canceled
+    /// (#271).
+    fn renamed(r: *Rule, node: Node.Index, callee: Node.Index, wait: bool, instead: []const u8) Allocator.Error!void {
+        const tree = r.tree;
+        const promise: ?[]const u8 = if (wait) null else promisedSet(try r.fileTypes(), node) orelse return;
+        try r.findings.append(r.arena, .{
+            .offset = tree.tokenStart(tree.nodeMainToken(node)),
+            .hint = if (promise) |set|
+                try r.arena.print("let error.Canceled through as it is: `catch |err| switch (err) {{ error.Canceled => |e| return e, else => return {s} }}`, and add Canceled to `{s}`", .{ instead, set })
+            else
+                try r.arena.print("let error.Canceled through as it is: `try` the call when that is its only error, or `catch |err| switch (err) {{ error.Canceled => |e| return e, else => return {s} }}`; the function's error set gains error.Canceled", .{instead}),
+            .detail = .{ .cancel = .{
+                .callee = tree.getNodeSource(callee),
+                .handler = try r.arena.print("return {s}", .{instead}),
+                .mapped = instead,
+            } },
+        });
+    }
+
+    /// Reports the wait `node` catches, `callee`, whose handler returns
+    /// `answer` in its place (#284): to the caller it reads as the wait's
+    /// having finished, and the cancel is spent, so a task whose loop calls
+    /// the function runs on past it. Not in a function `handed` names, one
+    /// passed by name to a call (`io.concurrent(poll, ...)`,
+    /// `fx.spawn(poll, ...)`): a task's result is how it answers its
+    /// cancel, and a callback's is its caller's to read.
+    fn answered(r: *Rule, node: Node.Index, handed: *const std.StringHashMapUnmanaged(void), callee: Node.Index, answer: []const u8) Allocator.Error!void {
+        const tree = r.tree;
+        const function = enclosingFn(try r.fileTypes(), node) orelse return;
+        var buffer: [1]Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, tree.nodeData(function).node_and_node[0]).?;
+        if (proto.name_token) |token| if (handed.contains(tree.tokenSlice(token))) return;
+        // `E!T` or `!T`: the result has room for error.Canceled.
+        const fails = if (proto.ast.return_type.unwrap()) |result|
+            tree.nodeTag(result) == .error_union or tree.tokenTag(tree.firstToken(result) - 1) == .bang
+        else
+            false;
+        try r.findings.append(r.arena, .{
+            .offset = tree.tokenStart(tree.nodeMainToken(node)),
+            .hint = if (fails)
+                try r.arena.print("let error.Canceled through: `try` the call when that is its only error, or `catch |err| switch (err) {{ error.Canceled => |e| return e, else => return {s} }}`; or call `io.recancel()` in the handler, before `return {s}`", .{ answer, answer })
+            else
+                try r.arena.print("call `io.recancel()` in the handler, before `return {s}`, so the next wait returns error.Canceled; or let error.Canceled through, which the function's result needs an error set for", .{answer}),
+            .detail = .{ .cancel = .{
+                .callee = tree.getNodeSource(callee),
+                .handler = try r.arena.print("return {s}", .{answer}),
+                .answer = answer,
+            } },
+        });
     }
 
     /// Reports what `node` drops in a loop and outside a `defer`. Nested
@@ -349,28 +417,39 @@ fn isWait(name: []const u8) bool {
     return false;
 }
 
-/// The error `handler` returns for whatever was caught: the `error.X` of
-/// `return error.X`, by itself, as the last statement of a block, or as
-/// the `else` of a `switch` on `capture`, the error caught. When the catch
-/// is itself returned (`returned`), `error.X` alone is returned too:
+/// What `handler` returns for whatever was caught: the `X` of `return X`,
+/// by itself, as the last statement of a block, or as the `else` of a
+/// `switch` on `capture`, the error caught. When the catch is itself
+/// returned (`returned`), `error.X` alone is returned too:
 /// `return f(io) catch |err| switch (err) { ..., else => error.X };`.
-fn returnedInstead(tree: *const Ast, handler: Node.Index, capture: ?[]const u8, returned: bool) ?Node.Index {
+fn returnedFor(tree: *const Ast, handler: Node.Index, capture: ?[]const u8, returned: bool) ?Node.Index {
     if (returned and tree.nodeTag(handler) == .error_value) return handler;
-    if (tree.nodeTag(handler) == .@"return") {
-        const value = tree.nodeData(handler).opt_node.unwrap() orelse return null;
-        return if (tree.nodeTag(value) == .error_value) value else null;
-    }
+    if (tree.nodeTag(handler) == .@"return") return tree.nodeData(handler).opt_node.unwrap();
     var buffer: [2]Node.Index = undefined;
     if (tree.blockStatements(&buffer, handler)) |statements| {
-        return if (statements.len > 0) returnedInstead(tree, statements[statements.len - 1], capture, false) else null;
+        return if (statements.len > 0) returnedFor(tree, statements[statements.len - 1], capture, false) else null;
     }
     const full = tree.fullSwitch(handler) orelse return null;
     if (!isName(tree, full.ast.condition, capture orelse return null)) return null;
     for (full.ast.cases) |case| {
         const prong = tree.fullSwitchCase(case).?;
-        if (prong.ast.values.len == 0) return returnedInstead(tree, prong.ast.target_expr, capture, returned);
+        if (prong.ast.values.len == 0) return returnedFor(tree, prong.ast.target_expr, capture, returned);
     }
     return null;
+}
+
+/// A value written out that is no error: `false`, `null`, `0`, `-1`,
+/// `'x'`, `"none"`, `.stale` (#284). What it means is the function's; to
+/// its caller it reads as the wait's having finished.
+fn isAnswer(tree: *const Ast, node: Node.Index) bool {
+    return switch (tree.nodeTag(node)) {
+        .number_literal, .char_literal, .string_literal, .multiline_string_literal, .enum_literal => true,
+        .negation => tree.nodeTag(tree.nodeData(node).node) == .number_literal,
+        .identifier => for ([_][]const u8{ "true", "false", "null" }) |word| {
+            if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), word)) break true;
+        } else false,
+        else => false,
+    };
 }
 
 /// Every catch that is the value of a `return`: `return f(io) catch ...`.
@@ -395,14 +474,7 @@ fn returnedCatches(arena: Allocator, tree: *const Ast) Allocator.Error!std.AutoH
 /// may hold error.Canceled.
 fn promisedSet(t: Types, node: Node.Index) ?[]const u8 {
     const tree = t.tree;
-    var up = t.parents[@backingInt(node)].unwrap();
-    const fn_decl = while (up) |parent| : (up = t.parents[@backingInt(parent)].unwrap()) {
-        switch (tree.nodeTag(parent)) {
-            .fn_decl => break parent,
-            .test_decl => return null,
-            else => {},
-        }
-    } else return null;
+    const fn_decl = enclosingFn(t, node) orelse return null;
     var buffer: [1]Node.Index = undefined;
     const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
     const return_type = proto.ast.return_type.unwrap() orelse return null;
@@ -417,6 +489,19 @@ fn promisedSet(t: Types, node: Node.Index) ?[]const u8 {
         if (std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "Canceled")) return null;
     }
     return tree.getNodeSource(written);
+}
+
+/// The function `node` is in; null in a test.
+fn enclosingFn(t: Types, node: Node.Index) ?Node.Index {
+    var up = t.parents[@backingInt(node)].unwrap();
+    while (up) |parent| : (up = t.parents[@backingInt(parent)].unwrap()) {
+        switch (t.tree.nodeTag(parent)) {
+            .fn_decl => return parent,
+            .test_decl => return null,
+            else => {},
+        }
+    }
+    return null;
 }
 
 /// The `error{...}` the name `use` is declared as, in a container around
@@ -559,7 +644,8 @@ fn expectDropped(source: [:0]const u8, expected: []const u8) !void {
     for (findings.items) |finding| {
         const loc = report.location(source, finding.offset);
         const c = finding.detail.cancel;
-        try out.writer.print("{d}:{d} {s} {s}{s}\n", .{ loc.line + 1, loc.column + 1, c.callee, if (c.mapped.len > 0) "mapped: " else "", c.handler });
+        const kind = if (c.mapped.len > 0) "mapped: " else if (c.answer.len > 0) "answered: " else "";
+        try out.writer.print("{d}:{d} {s} {s}{s}\n", .{ loc.line + 1, loc.column + 1, c.callee, kind, c.handler });
     }
     try expect.findings(@src(), expected, out.written());
 }
@@ -639,14 +725,13 @@ test "a wait whose every error is returned as another, in any function (#238)" {
     );
 }
 
-test "not reported: error.Canceled kept, named or re-armed, a value, no wait, no Io (#238)" {
+test "not reported: error.Canceled kept, named or re-armed, no wait, no Io (#238)" {
     try expectDropped(
         \\fn kept(io: Io) !void { io.sleep(.fromSeconds(5), .awake) catch return error.Canceled; }
         \\fn handed(io: Io) !void { io.sleep(.fromSeconds(5), .awake) catch |err| return err; }
         \\fn named(io: Io, e: *Io.Event, t: Io.Timeout) !void { e.waitTimeout(io, t) catch |err| switch (err) { error.Canceled => |c| return c, else => return error.Timeout }; }
         \\fn tested(io: Io) !void { io.sleep(.fromSeconds(5), .awake) catch |err| { if (err == error.Canceled) return err; return error.Timeout; }; }
         \\fn rearmed(io: Io) !void { io.sleep(.fromSeconds(5), .awake) catch { io.recancel(); return error.Timeout; }; }
-        \\fn value(io: Io) bool { io.sleep(.fromSeconds(5), .awake) catch return false; return true; }
         \\fn bare(io: Io) void { io.sleep(.fromSeconds(5), .awake) catch return; }
         \\fn onOther(io: Io, mode: Mode) !void { io.sleep(.fromSeconds(5), .awake) catch |err| switch (mode) { .a => log(err), else => return error.Timeout }; }
         \\fn noElse(io: Io, e: *Io.Event, t: Io.Timeout) !void { e.waitTimeout(io, t) catch |err| switch (err) { error.Timeout => return error.Late }; }
@@ -655,6 +740,39 @@ test "not reported: error.Canceled kept, named or re-armed, a value, no wait, no
         \\fn thread(c: *std.Thread.Condition, m: *std.Thread.Mutex) !void { c.timedWait(m, 5) catch return error.Timeout; }
         \\fn noIo(e: *Event) !void { e.wait() catch return error.Timeout; }
         \\fn awaited(io: Io, g: *Io.Group) !void { g.await(io) catch return error.Failed; }
+    , "");
+}
+
+test "a wait whose handler returns a value in its place, in any function but a task's own (#284)" {
+    try expectDropped(
+        \\fn isHeld(l: *Lease, io: Io) bool { l.mutex.lock(io) catch return false; defer l.mutex.unlock(io); return l.held; }
+        \\fn find(t: *Table, io: Io, k: u32) ?Entry { t.mutex.lock(io) catch return null; defer t.mutex.unlock(io); return t.get(k); }
+        \\fn count(t: *Table, io: Io) usize { t.mutex.lock(io) catch { t.misses += 1; return 0; }; defer t.mutex.unlock(io); return t.len; }
+        \\fn state(t: *Table, io: Io) State { t.mutex.lock(io) catch |err| switch (err) { else => return .stale }; defer t.mutex.unlock(io); return t.state; }
+        \\fn tick(io: Io) !bool { io.sleep(.fromMilliseconds(1), .awake) catch return true; return false; }
+        \\fn offset(s: *S) i64 { s.done.waitTimeout(s.io, .none) catch return -1; return s.at; }
+        \\fn start(io: Io) !void { _ = try io.concurrent(other, .{io}); }
+    ,
+        \\1:54 l.mutex.lock answered: return false
+        \\2:62 t.mutex.lock answered: return null
+        \\3:54 t.mutex.lock answered: return 0
+        \\4:54 t.mutex.lock answered: return .stale
+        \\5:64 io.sleep answered: return true
+        \\6:56 s.done.waitTimeout answered: return -1
+        \\
+    );
+}
+
+test "not reported: a value in a task's own function or a callback, re-armed or Canceled named, computed, no wait (#284)" {
+    try expectDropped(
+        \\fn start(io: Io, w: *W, fx: *Fx) !void { _ = try io.concurrent(worker, .{ w, io }); try fx.spawn(Probe.health, .{w}); }
+        \\fn worker(w: *W, io: Io) usize { while (true) { io.sleep(.fromMilliseconds(1), .awake) catch return 0; w.n += 1; } }
+        \\const Probe = struct { fn health(io: Io, w: *W) Health { io.sleep(.fromSeconds(1), .awake) catch return .unknown; return w.health(); } };
+        \\fn rearmed(l: *Lease, io: Io) bool { l.mutex.lock(io) catch { io.recancel(); return false; }; defer l.mutex.unlock(io); return l.held; }
+        \\fn named(io: Io) bool { io.sleep(.fromSeconds(1), .awake) catch |err| switch (err) { error.Canceled => return false }; return true; }
+        \\fn computed(l: *Lease, io: Io) bool { l.mutex.lock(io) catch return l.fallback; defer l.mutex.unlock(io); return l.held; }
+        \\fn read(io: Io, file: Io.File) u64 { return file.length(io) catch return 0; }
+        \\fn thread(m: *std.Thread.Mutex) bool { m.lock() catch return false; return true; }
     , "");
 }
 

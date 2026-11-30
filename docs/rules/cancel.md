@@ -8,7 +8,7 @@ parent: Rules
 In a task's loop, an `Io` call whose error is dropped with `catch {}` or
 `catch continue`. And anywhere, a wait whose error is returned as another,
 or any `Io` call's, in a function whose error set is written out without
-`error.Canceled`.
+`error.Canceled`; and a wait whose handler returns a value in its place.
 
 ```zig
 fn worker(io: Io) void {
@@ -50,6 +50,32 @@ on, or retries. The fix is to let it through, `try io.sleep(...)`, or for
 a wait with a timeout of its own,
 `catch |err| switch (err) { error.Canceled => |e| return e, else => return error.Timeout }`,
 which adds `error.Canceled` to the function's error set, as it should be.
+
+Or answered with a value:
+
+```zig
+fn isHeld(l: *Lease, io: Io) bool {
+    l.mutex.lock(io) catch return false;
+    defer l.mutex.unlock(io);
+    return l.held;
+}
+```
+
+A cancel during the lock comes back as `false`, "not held", for a lock
+that is, and it is spent. A task that calls `isHeld` in its loop runs on
+past its cancel, and whoever called `cancel` waits for the loop to end by
+itself. When the result has no room for an error, call `io.recancel()` in
+the handler, so the task's next wait returns `error.Canceled`:
+
+```zig
+l.mutex.lock(io) catch {
+    io.recancel();
+    return false;
+};
+```
+
+or let `error.Canceled` through, `try l.mutex.lock(io)`, with it in the
+function's error set.
 
 ## What cancel reports
 
@@ -100,6 +126,13 @@ A canceled task that loads the roots is told the file was bad. The set is
 cancel through with `error.Canceled => |e| return e` and add `Canceled` to
 the set.
 
+And in any function, a wait whose handler returns a value in its place
+([#284](https://github.com/kmoneil/zigvet/issues/284)), in the same
+shapes: `catch return false`, a block's last statement, or the `else` of
+a `switch` on the error caught. The value is one written out: `true`,
+`false`, `null`, a number, a character, a string or an enum tag
+(`catch return .stale`).
+
 Not reported: `cancel` and `await`, which drop the task's own result, not a
 cancelation sent to it; anything in a `defer` or `errdefer`; handlers that
 use the error or leave (`catch return`, `catch null`); and a task started
@@ -110,8 +143,13 @@ says how to tell. Of the handlers that name it: one that calls
 hands the error on (`error.Canceled => |e| return e`), and the same
 handler in the task's own function, where returning ends the task. Of the
 waits: `catch return error.Canceled`; a handler that names
-`error.Canceled` or calls `recancel`; one that returns a value, or
-nothing. Of other `Io` calls (a read, an open, a connect), one in a
+`error.Canceled` or calls `recancel`; one that returns nothing
+(`catch return`); one that returns a value computed
+(`catch return s.fail(...)`, most often an error under another name, or a
+struct built for the caller); and one that returns a value written out in
+a function passed by name to a call (`io.concurrent(poll, ...)`,
+`fx.spawn(poll, ...)`), whose result is how a task answers its cancel, or
+a callback's caller's to read. Of other `Io` calls (a read, an open, a connect), one in a
 function whose error set is inferred (`!T`), merged (`||`) or declared in
 another file, any of which may hold `error.Canceled`; one in a test; and
 `concurrent`, which fails only for want of a thread. Those calls have many
@@ -147,5 +185,15 @@ that is passed `io` and cannot return `error.Canceled`. Seventeen are in
 the standard library's toolchain discovery (`LibCInstallation`,
 `WindowsSdk`) and the build runner's web server, and three in command-line
 tools: code nothing cancels, where the set is meant as written.
+
+Of waits answered with a value (#284), it reports nothing over the Zig
+0.17.1 lib directory and the eleven application repos, and two over the
+fourteen public projects, both of the issue's kind in code nothing cancels:
+a terminal's blocking queue, whose timed push says nothing was pushed, and
+a test helper's wait for a child process. Read as any value, task or not,
+the same code gives 17 more: an error built by a call
+(`catch return s.fail(...)`) in the build runner and a C compiler's
+driver, a struct a framework's task returns as its answer to a cancel, and
+probes whose task returns `.canceled`, which is the point of them.
 
 [All rules](index.md)
