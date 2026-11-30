@@ -4,24 +4,24 @@
 file src/leak.zig
 
 == a defer or errdefer that names the local covers what follows
--                if (deferred(tree, later, name)) {
-+                if (false and deferred(tree, later, name)) {
+-            if (deferred(tree, later, name)) {
++            if (false and deferred(tree, later, name)) {
 
 == a defer or errdefer in a block around the failure covers it (#183)
 -                    if (deferred(tree, s, name)) return true;
 +                    if (false and deferred(tree, s, name)) return true;
 
 == a local assigned to between
--            if (try assigns(arena, tree, between, name)) continue;
-+            if (false and try assigns(arena, tree, between, name)) continue;
+-        if (try assigns(r.arena, tree, between, name)) return null;
++        if (false and try assigns(r.arena, tree, between, name)) return null;
 
 == an empty value holds nothing until its first use
--                between = between[first + 1 ..];
-+                between = between[first..];
+-            between = between[first + 1 ..];
++            between = between[first..];
 
 == code in a test block
--            if (unlock.inTest(tree, parents, statement)) continue;
-+            _ = parents;
+-            if (unlock.inTest(tree, try rule.parentsOf(), statement)) continue;
++            _ = try rule.parentsOf();
 
 == a call under orelse is a lookup, not something made
 -        .@"catch" => {
@@ -69,12 +69,12 @@ file src/leak.zig
 +            if (std.ascii.startsWithIgnoreCase(name[start..], word)) return if (start == 0 and stop == name.len) .whole else .part;
 
 == a failed expect ends the test it is in
--                    .@"try" => !std.mem.startsWith(u8, unlock.what(tree, node), "expect") and
-+                    .@"try" => true or !std.mem.startsWith(u8, unlock.what(tree, node), "expect") and
+-                .@"try" => !std.mem.startsWith(u8, unlock.what(tree, node), "expect") and
++                .@"try" => true or !std.mem.startsWith(u8, unlock.what(tree, node), "expect") and
 
 == a return that hands the local on
--                if (r.returned(node) and mentions(tree, node, name)) continue;
-+                if (false and r.returned(node)) continue;
+-            if (r.returned(node) and mentions(tree, node, name)) continue;
++            if (false and r.returned(node)) continue;
 
 == released on the failing path first
 -                    if (try r.releaseIn(s, name) != null or try stores(r.arena, tree, s, name)) return true;
@@ -94,3 +94,27 @@ file src/leak.zig
 == every prong of a switch must release it
 -                    const found = try r.releasedInBranch(tree.fullSwitchCase(case).?.ast.target_expr, name) orelse return null;
 +                    const found = try r.releasedInBranch(tree.fullSwitchCase(case).?.ast.target_expr, name) orelse continue;
+
+== released on another path only when the rest is returned or stored (#292)
+-            if (!try handedOut(r.arena, r.tree, later, name) and !try storedIn(r.arena, r.tree, later, name)) return null;
++            _ = try handedOut(r.arena, r.tree, later, name);
+
+== returned, not only stored (#292)
+-            if (!try handedOut(r.arena, r.tree, later, name) and !try storedIn(r.arena, r.tree, later, name)) return null;
++            if (!try storedIn(r.arena, r.tree, later, name)) return null;
+
+== stored, not only returned (#292)
+-            if (!try handedOut(r.arena, r.tree, later, name) and !try storedIn(r.arena, r.tree, later, name)) return null;
++            if (!try handedOut(r.arena, r.tree, later, name)) return null;
+
+== a release on another path, not one under try (#292)
+-            if (std.mem.indexOfScalar(Node.Index, tried.items, node) != null) continue;
++            if (false and std.mem.indexOfScalar(Node.Index, tried.items, node) != null) continue;
+
+== a defer or errdefer that names the local covers the condition too (#292)
+-                picks = null;
++                picks = picks;
+
+== the condition that picks the branch that releases it (#292)
+-        return if (picks) |cond| try r.failureIn(cond, end, name) else null;
++        return null;

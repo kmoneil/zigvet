@@ -632,6 +632,11 @@ fn insert(conn: *Conn, rows: []const Row) !void {
 }
 ```
 
+The same when it is released on one path and returned or stored on
+another (`if (bad) { tree.deinit(gpa); return error.Bad; } return tree;`),
+with something that can fail before both, or in the condition that picks
+between them.
+
 `defer` the release straight after the local is made, in place of the one
 by hand; an `errdefer` if the function returns the local.
 
