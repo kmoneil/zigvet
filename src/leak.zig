@@ -37,8 +37,10 @@
 //!     return tree;
 //!
 //! What is not released is handed out, so it is the function's own until
-//! then. When the release is in a branch, the condition that picks it runs
-//! before any, and a failure there counts too (`if (try other()) |_|`).
+//! then. When the release is in a branch, what comes before it on the way
+//! there counts too: the condition that picks the branch, which runs
+//! before any (`if (try other()) |_|`), and a statement before the release
+//! in the branch (`if (bad) { try log(); tree.deinit(gpa); ... }`, #294).
 //! It is reported at the first statement between that can fail with an
 //! error, a `try`, a `return error.X`, or a `return` of what a `catch` or
 //! an `else |err|` caught, on a path that does not release it first; for
@@ -82,10 +84,10 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
             const name = tree.tokenSlice(decl.ast.mut_token + 1);
             rule.paired = made.release;
             const release = try rule.released(statements, at, name) orelse continue;
-            const point = try rule.leakedAt(statements[at + 1 .. release.at + 1], name, made.empty) orelse continue;
+            const point = try rule.leakedAt(statements[at + 1 .. release.at + 1], name, made.empty, release) orelse continue;
             if (unlock.inTest(tree, try rule.parentsOf(), statement)) continue;
             const release_source = tree.getNodeSource(release.call);
-            const hint = if (try handedOut(arena, tree, statements[at + 1 ..], name))
+            const hint = if (try handedOut(arena, tree, statements[at + 1 ..], name) or try storedIn(arena, tree, statements[at + 1 ..], name))
                 try arena.print("release it in an `errdefer` right after it is made (`errdefer {s};`), so a failure cannot skip it", .{release_source})
             else
                 try arena.print("release it in a `defer` right after it is made (`defer {s};`, in place of the {s} below), so a failure cannot skip it", .{ release_source, if (release.branched) "ones" else "one" });
@@ -234,21 +236,25 @@ const Rule = struct {
     }
 
     /// The first failure that leaks the local `name`, in `statements`, the
-    /// ones after it is made up to the one that releases it: in those
-    /// between, or, when the release is in a branch, in the condition that
-    /// picks the branch, which runs before any (#292). Nothing after a
-    /// `defer` that names it, or once it is assigned to; and for one made
-    /// `empty`, nothing before the first statement that uses it.
-    fn leakedAt(r: *Rule, statements: []const Node.Index, name: []const u8, empty: bool) Allocator.Error!?Node.Index {
+    /// ones after it is made up to the one that holds its release,
+    /// `release`: in those between, or, when the release is in a branch,
+    /// in that statement on a path that has not released or stored it
+    /// first: the condition that picks the branch (#292), a statement before
+    /// the release in it (`if (bad) { try log(); tree.deinit(gpa); ... }`),
+    /// or one in another branch, or later in a loop's body (#294). Nothing
+    /// after a `defer` that names it, or once it is assigned to; and for one
+    /// made `empty`, nothing before the first statement that uses it.
+    fn leakedAt(r: *Rule, statements: []const Node.Index, name: []const u8, empty: bool, release: Release) Allocator.Error!?Node.Index {
         const tree = r.tree;
         const end = statements[statements.len - 1];
         var between = statements[0 .. statements.len - 1];
-        var picks = condition(tree, end);
+        // A release that is the statement itself has no way to it.
+        var on_the_way = release.branched;
         // A `defer` or `errdefer` that names it covers what follows.
         for (between, 0..) |later, k| {
             if (deferred(tree, later, name)) {
                 between = between[0..k];
-                picks = null;
+                on_the_way = false;
                 break;
             }
         }
@@ -261,10 +267,10 @@ const Rule = struct {
             } else return null;
             between = between[first + 1 ..];
         }
-        if (between.len == 0 and picks == null) return null;
+        if (between.len == 0 and !on_the_way) return null;
         _ = try r.parentsOf();
         if (try r.failure(between, name)) |point| return point;
-        return if (picks) |cond| try r.failureIn(cond, end, name) else null;
+        return if (on_the_way) try r.failureIn(end, end, name) else null;
     }
 
     /// The call `statement` is, if it releases the local `name`: as
@@ -456,14 +462,6 @@ fn deferred(tree: *const Ast, statement: Node.Index, name: []const u8) bool {
     };
 }
 
-/// What an `if` or a `switch` tests to pick a branch, which runs before
-/// any of them.
-fn condition(tree: *const Ast, statement: Node.Index) ?Node.Index {
-    if (tree.fullIf(statement)) |full| return full.ast.cond_expr;
-    if (tree.fullSwitch(statement)) |full| return full.ast.condition;
-    return null;
-}
-
 /// The name a call's function is written with: `prepare` of `prepare(gpa)`
 /// or `finalize` of `stmt.finalize()`.
 fn calleeName(tree: *const Ast, fn_expr: Node.Index) ?[]const u8 {
@@ -573,10 +571,36 @@ fn handedOut(arena: Allocator, tree: *const Ast, statements: []const Node.Index,
     return false;
 }
 
-/// Whether one of `statements` stores the local `name` somewhere else.
+/// Whether one of `statements` keeps the local `name` somewhere else, an
+/// assignment of it whole (`outer = simple;`, `self.buf = buf;`,
+/// `out.* = .{ .stmt = stmt };`): not one that only reads it
+/// (`blade_ran = try bladeRunning(mower);`).
 fn storedIn(arena: Allocator, tree: *const Ast, statements: []const Node.Index, name: []const u8) Allocator.Error!bool {
     for (statements) |statement| {
-        if (mentions(tree, statement, name) and try stores(arena, tree, statement, name)) return true;
+        if (!mentions(tree, statement, name)) continue;
+        var nodes: std.ArrayList(Node.Index) = .empty;
+        try unlock.within(arena, tree, statement, &nodes);
+        for (nodes.items) |node| {
+            if (tree.nodeTag(node) != .assign) continue;
+            const lhs, const rhs = tree.nodeData(node).node_and_node;
+            const root = kept.rootOf(tree, lhs) orelse continue;
+            if (!isName(tree, root, name) and !isName(tree, root, "_") and isWhole(tree, rhs, name)) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether `node` is the local `name` itself, through `&` and parentheses,
+/// or a struct or array literal that holds it as a field or an element.
+fn isWhole(tree: *const Ast, node: Node.Index, name: []const u8) bool {
+    const n = stripped(tree, node);
+    if (isName(tree, n, name)) return true;
+    var buffer: [2]Node.Index = undefined;
+    if (tree.fullStructInit(&buffer, n)) |init| {
+        for (init.ast.fields) |field| if (isWhole(tree, field, name)) return true;
+    }
+    if (tree.fullArrayInit(&buffer, n)) |init| {
+        for (init.ast.elements) |element| if (isWhole(tree, element, name)) return true;
     }
     return false;
 }
@@ -764,10 +788,51 @@ test "a local the function returns or stores, released on another path, after a 
         \\3:84 buf <- fill, gpa.free(buf) errdefer
         \\4:79 buf <- kind, gpa.free(buf) errdefer
         \\5:71 buf <- check, gpa.free(buf)
-        \\6:89 buf <- fill, gpa.free(buf)
-        \\7:93 buf <- fill, gpa.free(buf)
+        \\6:89 buf <- fill, gpa.free(buf) errdefer
+        \\7:93 buf <- fill, gpa.free(buf) errdefer
         \\
     );
+}
+
+test "a failure in the statement that releases it, on a path that has not (#294)" {
+    try expectLeaks(
+        \\fn inBranch(gpa: Allocator, text: [:0]const u8) !Ast { var tree = try Ast.parse(gpa, text, .{}); if (tree.errors.len > 0) { try log(); tree.deinit(gpa); return error.Bad; } return tree; }
+        \\fn early(gpa: Allocator, bad: bool, worse: bool) ![]u8 { const buf = try gpa.alloc(u8, 4); if (bad) { if (worse) return error.Worse; gpa.free(buf); return error.Bad; } return buf; }
+        \\fn inner(gpa: Allocator, bad: bool) ![]u8 { const buf = try gpa.alloc(u8, 4); if (bad) { if (try check()) |_| { gpa.free(buf); return error.A; } } return buf; }
+        \\fn looped(gpa: Allocator) ![]u8 { const buf = try gpa.alloc(u8, 4); while (try next()) |x| { if (x == 0) { gpa.free(buf); return error.Z; } } return buf; }
+        \\fn each(gpa: Allocator, keep: bool) !void { const buf = try gpa.alloc(u8, 4); if (keep) { try fill(buf); gpa.free(buf); } else gpa.free(buf); }
+        \\fn two(gpa: Allocator) ![]u8 { const buf = try gpa.alloc(u8, 4); if (try check()) |_| { try log(); gpa.free(buf); return error.A; } return buf; }
+        \\fn other(gpa: Allocator, bad: bool) ![]u8 { const buf = try gpa.alloc(u8, 4); if (bad) { gpa.free(buf); return error.Bad; } else { try log(); } return buf; }
+        \\fn later(gpa: Allocator, items: []const u8) ![]u8 { const buf = try gpa.alloc(u8, 4); for (items) |it| { if (it == 0) { gpa.free(buf); return error.Z; } try log(); } return buf; }
+    ,
+        \\1:125 tree <- log, tree.deinit(gpa) errdefer
+        \\2:114 buf <- error.Worse, gpa.free(buf) errdefer
+        \\3:94 buf <- check, gpa.free(buf) errdefer
+        \\4:76 buf <- next, gpa.free(buf) errdefer
+        \\5:91 buf <- fill, gpa.free(buf)
+        \\6:70 buf <- check, gpa.free(buf) errdefer
+        \\7:132 buf <- log, gpa.free(buf) errdefer
+        \\8:154 buf <- log, gpa.free(buf) errdefer
+        \\
+    );
+}
+
+test "kept is stored whole, not read by an assignment: the errdefer hint or the defer one (#294)" {
+    try expectLeaks(
+        \\fn readThenFree(gpa: Allocator) !void { const buf = try gpa.alloc(u8, 4); try fill(buf); n = count(buf); gpa.free(buf); }
+        \\fn wrapped(out: *Out, gpa: Allocator, keep: bool) !void { const buf = try gpa.alloc(u8, 4); try fill(buf); if (keep) { out.* = .{ .buf = buf }; } else { gpa.free(buf); } }
+    ,
+        \\1:75 buf <- fill, gpa.free(buf)
+        \\2:93 buf <- fill, gpa.free(buf) errdefer
+        \\
+    );
+}
+
+test "not reported: an errdefer in the branch before the failure, a failure after the release (#294)" {
+    try expectLeaks(
+        \\fn covered(gpa: Allocator, bad: bool) ![]u8 { const buf = try gpa.alloc(u8, 4); if (bad) { errdefer gpa.free(buf); try log(); gpa.free(buf); return error.Bad; } return buf; }
+        \\fn after(gpa: Allocator, bad: bool) ![]u8 { const buf = try gpa.alloc(u8, 4); if (bad) { gpa.free(buf); try log(); return error.Bad; } return buf; }
+    , "");
 }
 
 test "not reported: covered before it, released under try, neither returned nor stored, a test (#292)" {
@@ -776,6 +841,7 @@ test "not reported: covered before it, released under try, neither returned nor 
         \\fn coveredPick(gpa: Allocator, text: [:0]const u8) !Ast { var tree = try Ast.parse(gpa, text, .{}); errdefer tree.deinit(gpa); if (try other()) |_| { tree.deinit(gpa); return error.Bad; } return tree; }
         \\fn stepped(gpa: Allocator) !Scope { var scope = try push(gpa); _ = try other(); if (bad()) { try scope.finalize(); return error.Bad; } return scope; }
         \\fn used(gpa: Allocator, text: [:0]const u8) !void { var tree = try Ast.parse(gpa, text, .{}); if (try other()) |_| { tree.deinit(gpa); return; } use(tree); }
+        \\fn readOnly(self: *S, gpa: Allocator) !void { const buf = try gpa.alloc(u8, 4); try fill(buf); self.n = count(buf); if (bad()) { gpa.free(buf); return error.Bad; } }
         \\test "parsed" { var tree = try Ast.parse(std.testing.allocator, "", .{}); _ = try other(); if (bad()) { tree.deinit(std.testing.allocator); return error.Bad; } keep(tree); return; }
     , "");
 }
