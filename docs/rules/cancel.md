@@ -177,10 +177,16 @@ function whose error set is inferred (`!T`), merged (`||`) or declared in
 another file, any of which may hold `error.Canceled`; one in a test; and
 `concurrent`, which fails only for want of a thread. Those calls have many
 errors of their own, and the handler is written for them in code nothing
-cancels, the standard library's included. Which errors a call can return
-is beyond the syntax: an `Io` call is known by being passed `io`, so a
-function of the project's own that takes `io` and has no
-`error.Canceled` to return is reported too.
+cancels, the standard library's included. And a call, a wait or any
+other, to a function the same file declares with its error set written
+out without `error.Canceled`
+([#295](https://github.com/kmoneil/zigvet/issues/295)),
+`fn connect(io: Io, port: u16) ConnectError!u32` with
+`const ConnectError = error{ ConnectionRefused, ConnectionTimedOut };`:
+no cancel comes back through it, and the hint would not compile. Which
+errors a call can return is otherwise beyond the syntax: an `Io` call is
+known by being passed `io`, so such a function declared in another file
+is reported.
 
 ## Found in real code
 
@@ -203,8 +209,9 @@ application repos and the fourteen public projects. Three are the issue's
 kind, in an application framework: a private CA file read and the system
 roots' rescan, which say the certificates were unreadable or missing, and
 a resolver's configuration read, which says the nameservers were
-unreachable. One is a false report there, a connect of the framework's own
-that is passed `io` and cannot return `error.Canceled`. Seventeen are in
+unreachable. One was a false report there, a connect of the framework's
+own that is passed `io` and cannot return `error.Canceled`, which #295
+leaves out. Seventeen are in
 the standard library's toolchain discovery (`LibCInstallation`,
 `WindowsSdk`) and the build runner's web server, and three in command-line
 tools: code nothing cancels, where the set is meant as written.

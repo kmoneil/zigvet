@@ -112,3 +112,7 @@ file src/cancel.zig
 -            else => false,
 +            .@"break" => if (brokenLoop(t, handler)) |loop| try r.endsBody(body, loop) else false,
 +            else => true,
+
+== a callee of the file's own whose written-out set has no Canceled (#295)
+-            if (try r.cannotCancel(callee)) continue;
++            if (false and try r.cannotCancel(callee)) continue;
