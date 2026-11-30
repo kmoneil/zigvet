@@ -7,6 +7,10 @@ file src/gone.zig
 -            return if (isStdContainer(tree, type_expr)) .{ .call = call, .place = place } else null;
 +            return if (isStdContainer(tree, type_expr) or true) .{ .call = call, .place = place } else null;
 
+== a name Zig 0.17 gives a std container counts only in its namespace
+-    return std.mem.eql(u8, qualifier, namespace);
++    return std.mem.eql(u8, qualifier, namespace) or qualifier.len > 0;
+
 == free or destroy on what names an allocator, handed what does not
 -        if (!allocatorLike(tree, receiver) or allocatorLike(tree, place)) return null;
 +        if (false and (!allocatorLike(tree, receiver) or allocatorLike(tree, place))) return null;

@@ -279,27 +279,44 @@ fn allocatorLike(tree: *const Ast, node: Node.Index) bool {
 
 /// Whether `type_expr`, maybe a pointer to one, is a std container whose
 /// `deinit` sets it `undefined`, by the name it is made or declared with:
-/// `std.ArrayList(u8)`, `*std.AutoHashMapUnmanaged(K, V)`, `std.BufSet`.
+/// `std.ArrayList(u8)`, `*std.AutoHashMapUnmanaged(K, V)`, `std.BufSet`,
+/// `std.array_hash_map.Auto(K, V)`.
 fn isStdContainer(tree: *const Ast, type_expr: Node.Index) bool {
     const t = types.pointee(tree, type_expr) orelse type_expr;
-    const name = switch (tree.nodeTag(t)) {
-        .call_one, .call_one_comma, .call, .call_comma => name: {
+    const named = switch (tree.nodeTag(t)) {
+        .call_one, .call_one_comma, .call, .call_comma => named: {
             var buffer: [1]Node.Index = undefined;
-            break :name calledName(tree, tree.fullCall(&buffer, t).?.ast.fn_expr) orelse return false;
+            break :named tree.fullCall(&buffer, t).?.ast.fn_expr;
         },
-        else => calledName(tree, t) orelse return false,
+        else => t,
     };
-    return std_containers.has(name);
+    const name = calledName(tree, named) orelse return false;
+    if (std_containers.has(name)) return true;
+    // `Auto` alone is anything's name; std's is `array_hash_map.Auto`.
+    const namespace = namespaced_containers.get(name) orelse return false;
+    if (tree.nodeTag(named) != .field_access) return false;
+    const qualifier = calledName(tree, tree.nodeData(named).node_and_token[0]) orelse return false;
+    return std.mem.eql(u8, qualifier, namespace);
 }
 
 /// std's containers whose `deinit` ends with `self.* = undefined` (Zig
-/// 0.17.1).
+/// 0.17.1), by the names they had before it too.
 const std_containers: std.StaticStringMap(void) = .initComptime(.{
     .{"ArrayList"},        .{"ArrayListUnmanaged"},        .{"ArrayListAligned"},   .{"ArrayListAlignedUnmanaged"},
     .{"HashMap"},          .{"HashMapUnmanaged"},          .{"AutoHashMap"},        .{"AutoHashMapUnmanaged"},
     .{"StringHashMap"},    .{"StringHashMapUnmanaged"},    .{"ArrayHashMap"},       .{"ArrayHashMapUnmanaged"},
     .{"AutoArrayHashMap"}, .{"AutoArrayHashMapUnmanaged"}, .{"StringArrayHashMap"}, .{"StringArrayHashMapUnmanaged"},
     .{"MultiArrayList"},   .{"BufSet"},
+});
+
+/// The same, by the names Zig 0.17 gives them in their namespace, each
+/// with that namespace (#300): `std.array_hash_map.Auto(K, V)` for
+/// `std.AutoArrayHashMapUnmanaged(K, V)`, `std.array_list.Aligned(T, a)`
+/// for `std.ArrayListAligned(T, a)`. Not `std.array_list.Managed`, whose
+/// `deinit` takes it by value and leaves it as it was.
+const namespaced_containers: std.StaticStringMap([]const u8) = .initComptime(.{
+    .{ "Auto", "array_hash_map" }, .{ "String", "array_hash_map" }, .{ "Custom", "array_hash_map" },
+    .{ "Aligned", "array_list" },
 });
 
 /// What `node` does with `place`, if anything: reads through it, or ends
@@ -536,6 +553,31 @@ test "not reported: given something new, its address taken, a defer, a branch, t
     , "");
 }
 
+test "std's containers by the names Zig 0.17 gives them, in their namespace (#300)" {
+    try expectGone(
+        \\fn auto(gpa: Allocator) usize { var m: std.array_hash_map.Auto(u32, u32) = .empty; m.deinit(gpa); return m.count(); }
+        \\fn string(gpa: Allocator, m: *std.array_hash_map.String(u32)) void { m.deinit(gpa); _ = m.get("a"); }
+        \\fn custom(gpa: Allocator, m: *std.array_hash_map.Custom(u32, u32, Ctx, true)) usize { m.deinit(gpa); return m.count(); }
+        \\fn aligned(gpa: Allocator, l: *std.array_list.Aligned(u8, null)) usize { l.deinit(gpa); return l.items.len; }
+        \\fn imported(gpa: Allocator, m: *array_hash_map.Auto(u32, u32)) usize { m.deinit(gpa); return m.count(); }
+    ,
+        \\1:106 m.count after m.deinit(gpa) (line 1)
+        \\2:89 m.get after m.deinit(gpa) (line 2)
+        \\3:109 m.count after m.deinit(gpa) (line 3)
+        \\4:96 l.items after l.deinit(gpa) (line 4)
+        \\5:94 m.count after m.deinit(gpa) (line 5)
+        \\
+    );
+}
+
+test "not reported: those names in another namespace or none, and a managed list, whose deinit leaves it be (#300)" {
+    try expectGone(
+        \\fn other(gpa: Allocator, m: *cache.Auto(u32)) usize { m.deinit(gpa); return m.count(); }
+        \\fn bare(gpa: Allocator, m: *Auto(u32, u32)) usize { m.deinit(gpa); return m.count(); }
+        \\fn list(gpa: Allocator, l: *mine.array_list.Custom(u8)) usize { l.deinit(gpa); return l.items.len; }
+        \\fn managed(l: *std.array_list.Managed(u8)) usize { l.deinit(); return l.items.len; }
+    , "");
+}
 test "the message and the hint" {
     const gpa = std.testing.allocator;
     var tree = try Ast.parse(gpa,

@@ -219,14 +219,17 @@ const Made = struct {
 /// `list.toOwnedSlice(gpa)`, `none` for what is no memory.
 const From = enum { receiver, first, none };
 
-/// Std's functions that hand back what the caller releases, by name.
+/// Std's functions that hand back what the caller releases, by name. An
+/// allocator's `print` is `std.fmt.allocPrint` as Zig 0.17 names it
+/// (#300); a writer's is never reported, since memory is only from a
+/// receiver named for `gpa`.
 const makers: std.StaticStringMap(From) = .initComptime(.{
-    .{ "alloc", .receiver },            .{ "alignedAlloc", .receiver }, .{ "allocSentinel", .receiver },
-    .{ "allocWithOptions", .receiver }, .{ "create", .receiver },       .{ "dupe", .receiver },
-    .{ "dupeZ", .receiver },            .{ "dupeSentinel", .receiver }, .{ "allocPrint", .first },
-    .{ "allocPrintSentinel", .first },  .{ "toOwnedSlice", .first },    .{ "toOwnedSliceSentinel", .first },
-    .{ "spawn", .none },                .{ "openFile", .none },         .{ "openDir", .none },
-    .{ "createFile", .none },
+    .{ "alloc", .receiver },            .{ "alignedAlloc", .receiver },      .{ "allocSentinel", .receiver },
+    .{ "allocWithOptions", .receiver }, .{ "create", .receiver },            .{ "dupe", .receiver },
+    .{ "dupeZ", .receiver },            .{ "dupeSentinel", .receiver },      .{ "print", .receiver },
+    .{ "printSentinel", .receiver },    .{ "allocPrint", .first },           .{ "allocPrintSentinel", .first },
+    .{ "toOwnedSlice", .first },        .{ "toOwnedSliceSentinel", .first }, .{ "spawn", .none },
+    .{ "openFile", .none },             .{ "openDir", .none },               .{ "createFile", .none },
 });
 
 /// `argument` as something made in place: `try gpa.dupe(u8, s)`.
@@ -424,6 +427,30 @@ test "not reported: an arena, a name that says neither, a call that cannot fail,
     , "");
 }
 
+test "an allocator's print, std.fmt.allocPrint as Zig 0.17 names it (#300)" {
+    try expectOrphans(
+        \\fn note(self: *App, n: u32) !void { try self.push(try self.gpa.print("{d}", .{n})); }
+        \\fn keep(gpa: Allocator, list: *List, n: u32) !void { try list.append(gpa, try gpa.print("{d}", .{n})); }
+        \\fn zero(gpa: Allocator, list: *ZList, n: u32) !void { try list.append(gpa, try gpa.printSentinel("{d}", .{n}, 0)); }
+        \\fn pair(gpa: Allocator, a: []const u8) ![2][]u8 { return .{ try gpa.print("{s}!", .{a}), try gpa.dupe(u8, a) }; }
+        \\const App = struct { fn push(self: *App, text: []u8) !void { try self.entries.append(self.gpa, text); } };
+    ,
+        \\1:51 self.gpa.print <- self.push
+        \\2:75 gpa.print <- list.append
+        \\3:76 gpa.printSentinel <- list.append
+        \\4:61 gpa.print <- gpa.dupe in an initializer
+        \\
+    );
+}
+
+test "not reported: a print by a writer, an arena or a name that says neither (#300)" {
+    try expectOrphans(
+        \\fn written(gpa: Allocator, w: *Writer, list: *Lens) !void { try list.append(gpa, try w.print("{d}", .{1})); }
+        \\fn arena(arena: Allocator, list: *List, n: u32) !void { try list.append(arena, try arena.print("{d}", .{n})); }
+        \\fn generic(allocator: Allocator, list: *List, n: u32) !void { try list.append(allocator, try allocator.print("{d}", .{n})); }
+        \\fn bound(gpa: Allocator, list: *List, n: u32) !void { const s = try gpa.print("{d}", .{n}); errdefer gpa.free(s); try list.append(gpa, s); }
+    , "");
+}
 test "a dupe of an empty slice makes nothing, and cannot fail (#251)" {
     try expectOrphans(
         \\fn seed(gpa: Allocator, queue: *List) !void { try queue.append(gpa, try gpa.dupe(u8, "")); }

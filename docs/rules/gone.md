@@ -60,8 +60,12 @@ A release that is a statement of the block, alone, under `try` or as
   `fba.allocator()`) and `x` does not;
 - `x.deinit(...)`, where the file writes `x`'s type as one of std's
   containers whose `deinit` sets it `undefined` (`std.ArrayList(T)`, the
-  hash maps and array hash maps, `MultiArrayList`, `BufSet`), or as one of
-  its own whose `deinit` destroys it.
+  hash maps and array hash maps, `MultiArrayList`, `BufSet`), by the names
+  they had before Zig 0.17 and the ones it gives them in their namespace
+  (`std.array_hash_map.Auto(K, V)`, `std.array_list.Aligned(T, null)`,
+  [#300](https://github.com/kmoneil/zigvet/issues/300)), or as one of its
+  own whose `deinit` destroys it. Not `std.array_list.Managed`, whose
+  `deinit` takes it by value and leaves it as it was.
 
 It is reported at the first read through the place in a later statement
 of the block, a field of it (`s.id`, `list.items`, a method called on it),
@@ -107,5 +111,10 @@ field (`event.alloc`, `frame.id`), a window destroyed with an allocator
 then used (`window.destroy(gpa)`), a handle pool whose `destroy` takes a
 handle by value, an `initHeader` that starts by setting
 `self.* = undefined`, and std's `old_memory[0..0]` after a free.
+
+The names Zig 0.17 gives the array containers
+([#300](https://github.com/kmoneil/zigvet/issues/300)) add nothing over
+the same code, though the application repos write them more than a
+hundred times.
 
 [All rules](index.md)
