@@ -67,7 +67,9 @@ return .{ .gpa = gpa, .a = a, .b = b };
 
 An argument written `try <call>`, where the call is one of std's that
 hand back what the caller releases, by name: an allocator's `alloc`,
-`dupe`, `create` and their variants, `allocPrint`, a list's
+`dupe`, `create`, `print` and their variants, `std.fmt.allocPrint` (the
+allocator's `print` before Zig 0.17,
+[#300](https://github.com/kmoneil/zigvet/issues/300)), a list's
 `toOwnedSlice`, `Thread.spawn`, and a directory's `openFile`, `openDir`
 and `createFile`. It is reported when the call it is an argument of can
 fail where it stands: it is under `try`, or what a `catch` handles.
@@ -151,5 +153,10 @@ into an entry that is then appended, two in an editor and one in an HTML
 parser, two lists turned into slices side by side. And one in Zig
 0.17.1's own sources, in translate-c, where a source buffer becomes a
 slice two fields before a second `toOwnedSlice` that can fail.
+
+An allocator's `print`, `std.fmt.allocPrint` as Zig 0.17 names it
+([#300](https://github.com/kmoneil/zigvet/issues/300)), adds nothing over
+the same code, though the application repos already call it dozens of
+times: none of those is an argument of a call that can fail.
 
 [All rules](index.md)
