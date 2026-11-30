@@ -87,7 +87,7 @@ fn reportsAsExpected(arena: Allocator, path: []const u8, source: [:0]const u8) !
     // findings moved or changed their words, not one that gained or lost
     // them all.
     if (test_options.update and expected.len > 0 and out.written().len > 0) {
-        const full_path = try std.fs.path.join(arena, &.{ cases_dir, path });
+        const full_path = try std.Io.Dir.path.join(arena, &.{ cases_dir, path });
         try Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = full_path, .data = try rewriteCase(arena, source, out.written()) });
         std.debug.print("{s}: -Dupdate rewrote the expected findings to:\n{s}\n", .{ full_path, out.written() });
         return true;
@@ -171,12 +171,12 @@ fn compilerRejects(arena: Allocator, io: Io, paths: []const []const u8) !usize {
     var targets: std.ArrayList(?[]const u8) = .empty;
     try targets.append(arena, null);
     for (ci_systems) |system| {
-        if (system.arch == builtin.cpu.arch and system.os == builtin.os.tag) continue;
+        if (system.arch == builtin.target.cpu.arch and system.os == builtin.target.os.tag) continue;
         try targets.append(arena, system.target);
     }
     const compiles = try arena.alloc(Compile, paths.len * targets.items.len);
     for (paths, 0..) |path, i| {
-        const full_path = try std.fs.path.join(arena, &.{ cases_dir, path });
+        const full_path = try std.Io.Dir.path.join(arena, &.{ cases_dir, path });
         for (targets.items, 0..) |target, j| compiles[i * targets.items.len + j] = .{ .path = full_path, .target = target };
     }
     var group: Io.Group = .init;

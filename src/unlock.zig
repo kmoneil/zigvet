@@ -102,7 +102,7 @@ fn deferUnlocks(tree: *const Ast, statements: []const Node.Index, holder: []cons
             .@"defer", .@"errdefer" => {
                 const source = tree.getNodeSource(statement);
                 var at: usize = 0;
-                while (std.mem.indexOfPos(u8, source, at, holder)) |found| : (at = found + 1) {
+                while (std.mem.findPos(u8, source, at, holder)) |found| : (at = found + 1) {
                     const rest = source[found + holder.len ..];
                     if (rest.len > method.len + 1 and rest[0] == '.' and std.mem.startsWith(u8, rest[1..], method) and rest[1 + method.len] == '(') return true;
                 }

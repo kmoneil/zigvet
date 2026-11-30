@@ -135,7 +135,7 @@ fn findingOf(arena: Allocator, tree: *const Ast, view: View, name: []const u8, c
         var buffer: [1]Node.Index = undefined;
         const parse = tree.fullCall(&buffer, view.node).?;
         return .{ .offset = offset, .hint = hint_borrow, .detail = .{ .freed = .{
-            .returned = try std.fmt.allocPrint(arena, "{s}(...)", .{tree.getNodeSource(parse.ast.fn_expr)}),
+            .returned = try arena.print("{s}(...)", .{tree.getNodeSource(parse.ast.fn_expr)}),
             .release = release,
             .through = view.through,
             .borrowed = tree.getNodeSource(input),

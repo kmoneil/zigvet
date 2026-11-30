@@ -8,7 +8,7 @@
 #
 # --base is a git ref, built here, or a zigvet binary; it defaults to the
 # latest tag. --head is the same, and defaults to the working tree, changes
-# not yet committed included. Both are built with -Doptimize=ReleaseSafe; a
+# not yet committed included. Both are built with -Doptimize=safe; a
 # ref's build is kept in .zig-cache/corpus-diff, keyed by commit and Zig
 # version, so the next run reuses it.
 #
@@ -79,7 +79,7 @@ zig_version=$(zig version)
 resolve() {
 	local arg=$1 side=$2 sha src
 	if [ -z "$arg" ]; then
-		(cd "$root" && zig build -Doptimize=ReleaseSafe --prefix "$tmp/$side") >&2 ||
+		(cd "$root" && zig build -Doptimize=safe --prefix "$tmp/$side") >&2 ||
 			fail "the working tree does not build"
 		bin=$tmp/$side/bin/zigvet
 		name="working tree"
@@ -94,7 +94,7 @@ resolve() {
 			src=$tmp/$side-src
 			mkdir -p "$src"
 			git -C "$root" archive "$sha" | tar -x -C "$src"
-			(cd "$src" && zig build -Doptimize=ReleaseSafe --prefix "${bin%/bin/zigvet}") >&2 ||
+			(cd "$src" && zig build -Doptimize=safe --prefix "${bin%/bin/zigvet}") >&2 ||
 				fail "$arg does not build with Zig $zig_version"
 		fi
 		name="$arg ($(git -C "$root" rev-parse --short "$sha"))"

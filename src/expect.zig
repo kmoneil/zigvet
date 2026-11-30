@@ -16,12 +16,12 @@ const test_options = @import("test_options");
 /// rewrites that literal to `found` instead, when it is in the file
 /// exactly once, and says so. The tests run from the repository root, and
 /// `src.file` is the path under `src/`.
-pub fn findings(src: std.builtin.SourceLocation, expected: []const u8, found: []const u8) !void {
+pub fn findings(src: std.lang.SourceLocation, expected: []const u8, found: []const u8) !void {
     if (std.mem.eql(u8, expected, found)) return;
     if (test_options.update and expected.len > 0 and found.len > 0) {
         const gpa = std.testing.allocator;
         const io = std.testing.io;
-        const path = try std.fs.path.join(gpa, &.{ "src", src.file });
+        const path = try std.Io.Dir.path.join(gpa, &.{ "src", src.file });
         defer gpa.free(path);
         const cwd = std.Io.Dir.cwd();
         const source = try cwd.readFileAlloc(io, path, gpa, .limited(1 << 24));

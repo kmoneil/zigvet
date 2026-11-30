@@ -64,6 +64,20 @@ pub fn build(b: *std.Build) void {
     complexity.has_side_effects = true;
     b.step("complexity", "Fail a function newly over its complexity limit (gnarl, from the PATH)").dependOn(&complexity.step);
 
+    // zigdep (github.com/kmoneil/zigdep), a program on the PATH: a use of a
+    // name the Zig building this has deprecated or removed fails the build.
+    // `--zig-exe` reads the standard library of the zig running the build,
+    // the one that compiles the code. Not test/: each case is written as
+    // the code it stands for is, deprecated names and all, and the case
+    // runner compiles it, so a name a new Zig removes fails there. It runs
+    // every time, as gnarl does: what zigdep reads is not among the step's
+    // inputs. `zig build test` runs it too, except on Windows, which has no
+    // zigdep release yet.
+    const zigdep = b.addSystemCommand(&.{ "zigdep", "build.zig", "src", "--zig-exe", b.graph.zig_exe });
+    zigdep.setCwd(b.path("."));
+    zigdep.has_side_effects = true;
+    b.step("zigdep", "Fail on a use of a name Zig has deprecated (zigdep, from the PATH)").dependOn(&zigdep.step);
+
     // `zig fmt --check` over what CI's format job checks, this list being
     // the one it reads. `zig build test` runs it too, so a file zig fmt
     // would change fails here rather than first in CI. Not in a consuming
@@ -90,11 +104,12 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = test_module }));
     run_tests.setCwd(b.path("."));
     run_tests.has_side_effects = true;
-    const test_step = b.step("test", "Run unit tests, the case corpus, zigvet over src/, gnarl's check and zig fmt --check");
+    const test_step = b.step("test", "Run unit tests, the case corpus, zigvet over src/, gnarl's and zigdep's checks and zig fmt --check");
     test_step.dependOn(&run_tests.step);
     test_step.dependOn(&lint.step);
     test_step.dependOn(&complexity.step);
     test_step.dependOn(&fmt.step);
+    if (b.graph.host.result.os.tag != .windows) test_step.dependOn(&zigdep.step);
 
     // `zig build release`: every release binary, ReleaseSafe so the checks
     // that make a crash a report rather than a wrong answer stay in, into
@@ -104,7 +119,7 @@ pub fn build(b: *std.Build) void {
     for (release_targets) |release_target| {
         const release_exe = b.addExecutable(.{
             .name = "zigvet",
-            .root_module = zigvetModule(b, b.resolveTargetQuery(release_target.query), .ReleaseSafe, options),
+            .root_module = zigvetModule(b, b.resolveTargetQuery(release_target.query), .safe, options),
         });
         // Stripped, so the same tag gives the same bytes on any machine:
         // the debug info holds the absolute paths of the checkout and the

@@ -128,7 +128,7 @@ fn countsAtComptime(arena: Allocator, tree: *const Ast, body: Node.Index) Alloca
 }
 
 /// A set of a function's parameters, by index, of the first 32.
-const Carried = std.bit_set.IntegerBitSet(32);
+const Carried = std.bit_set.Integer(32);
 
 const hint_literal = "make it comptime-known (`comptime` on the runtime elements) or a container-level const";
 const hint_storage = "return the value itself, have the caller pass in the memory, or allocate it";

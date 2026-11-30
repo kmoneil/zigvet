@@ -217,7 +217,7 @@ fn releasesByName(name: []const u8) bool {
     if (name.len > lower.len) return false;
     const folded = std.ascii.lowerString(&lower, name);
     for ([_][]const u8{ "free", "destroy", "deinit", "close", "unmap", "release" }) |word| {
-        if (std.mem.indexOf(u8, folded, word) != null) return true;
+        if (std.mem.find(u8, folded, word) != null) return true;
     }
     return false;
 }
@@ -461,7 +461,7 @@ fn closesQueue(t: types.Types, fn_expr: Node.Index) bool {
     const tree = t.tree;
     if (tree.nodeTag(fn_expr) != .field_access) return false;
     const type_expr = t.typeOf(tree.nodeData(fn_expr).node_and_token[0], 0) orelse return false;
-    return std.mem.indexOf(u8, tree.getNodeSource(type_expr), "Io.Queue(") != null;
+    return std.mem.find(u8, tree.getNodeSource(type_expr), "Io.Queue(") != null;
 }
 
 /// Whether `fn_decl`, a function that releases, stores to what it frees,
@@ -947,7 +947,7 @@ fn expectTwiceAcross(sources: []const [2][:0]const u8, expected: []const u8) !vo
         tree.* = try Ast.parse(gpa, file[1], .{});
         parsed += 1;
         try std.testing.expectEqual(0, tree.errors.len);
-        summary.* = try unrun.summarize(gpa, arena, try std.fs.path.resolveAlloc(arena, &.{file[0]}), tree);
+        summary.* = try unrun.summarize(gpa, arena, try std.Io.Dir.path.resolveAlloc(arena, &.{file[0]}), tree);
         fns.* = try functions(gpa, arena, tree);
     }
     var resolver: unrun.Resolver = try .init(arena, summaries);

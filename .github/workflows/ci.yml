@@ -53,19 +53,32 @@ jobs:
       - name: install gnarl
         shell: bash
         run: bash scripts/install-gnarl.sh
+      # zigdep, which `zig build test` runs where it has a release: not on
+      # Windows yet. One release, pinned with its checksums in the script.
+      - name: install zigdep
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/install-zigdep.sh
       # Unit tests and the case corpus, which also compiles every case, then
-      # zigvet over src/ and gnarl's complexity check.
+      # zigvet over src/, gnarl's complexity check and zigdep's.
       - name: zig build test
         run: zig build test --summary all
 
   # The released binaries are ReleaseSafe; ReleaseFast is how a consuming
-  # repo may build it from source.
+  # repo may build it from source. Each is named here as it always was,
+  # since the names are required checks, and passed as Zig 0.17 names it:
+  # `-Doptimize=ReleaseSafe` reads through Optimize.fromString, which goes
+  # after 0.18.
   release-modes:
-    name: release (${{ matrix.optimize }})
+    name: release (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
-        optimize: [ReleaseSafe, ReleaseFast]
+        include:
+          - name: ReleaseSafe
+            optimize: safe
+          - name: ReleaseFast
+            optimize: fast
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -76,6 +89,10 @@ jobs:
       - name: install gnarl
         shell: bash
         run: bash scripts/install-gnarl.sh
+      # zigdep, which `zig build test` runs too.
+      - name: install zigdep
+        shell: bash
+        run: bash scripts/install-zigdep.sh
       - name: zig build test
         run: zig build test -Doptimize=${{ matrix.optimize }} --summary all
 

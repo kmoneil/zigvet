@@ -46,7 +46,7 @@ noinline fn scopesForFixed(scope: Scope, asked: []const []const u8) []const []co
 const monitoring_read = [_][]const u8{Scope.monitoring.url()};
 
 test "clobberStack makes a slice into a returned frame read wrong" {
-    if (builtin.mode != .debug) return error.SkipZigTest;
+    if (builtin.optimize != .debug) return error.SkipZigTest;
     const asked = [_][]const u8{Scope.cloud_platform.url()};
     const got = scopesForDangling(.monitoring, &asked);
     clobberStack();

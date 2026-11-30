@@ -6,12 +6,16 @@ place it is pinned. `zig build` leaves
 the binary in `zig-out/bin/`, `zig build test` runs every test,
 `zig build lint` runs zigvet over its own `src/`,
 `zig build complexity` runs [gnarl](https://github.com/kmoneil/gnarl)'s
-complexity check, and `zig build fmt` fails if `zig fmt` would change a
-file. `zig build test` runs the last three as well, so it needs
-`gnarl` on the PATH: the release `complexity.zon`'s `.gnarl` names, or a
-later one that counts the same, from gnarl's releases or
-`brew install kmoneil/tap/gnarl`. Any other refuses to check and names both
-releases.
+complexity check, `zig build zigdep` runs
+[zigdep](https://github.com/kmoneil/zigdep) over `build.zig` and `src/`,
+and `zig build fmt` fails if `zig fmt` would change a file. `zig build test`
+runs the last four as well, so it needs `gnarl` and `zigdep` on the PATH.
+gnarl: the release `complexity.zon`'s `.gnarl` names, or a later one that
+counts the same, from gnarl's releases or `brew install kmoneil/tap/gnarl`.
+Any other refuses to check and names both releases. zigdep: any release,
+from its releases or `brew install kmoneil/tap/zigdep`; a newer one only
+finds more. It has no Windows release yet, so `zig build test` leaves it
+out on Windows.
 
 A project that depends on zigvet gets only what `build.zig.zon`'s `.paths`
 lists, so a file `build.zig` reads has to be listed there too.
@@ -89,6 +93,18 @@ other ([#154](https://github.com/kmoneil/zigvet/issues/154)). CI installs the
 release `scripts/install-gnarl.sh` pins. Moving to a new gnarl is one change:
 `.gnarl`, the version and checksums in that script, and
 `gnarl --update-baseline .` run with the new release.
+
+### Deprecated names
+
+`zigdep build.zig src`, run by `zig build test`, fails on a use of a name
+the Zig building zigvet has deprecated or removed, and says what to write
+instead; `zigdep --fix build.zig src` rewrites the ones that keep their
+meaning. It reads what is deprecated from that Zig's own standard
+library. `test/` is left out: a case is written as the code it stands for
+is, deprecated names and all, since a rule has to know both while code
+moves from one to the other, and the run compiles each case, so a name a
+new Zig removes fails there. CI installs the release
+`scripts/install-zigdep.sh` pins.
 
 ### Measuring a rule on real code
 

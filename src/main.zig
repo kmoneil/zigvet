@@ -111,7 +111,7 @@ const Walked = std.StringHashMapUnmanaged(void);
 /// is a directory. A file lists itself alone, cleaned as `walk.collect`
 /// cleans it, and is left out: what refers to it may not have been given.
 fn noteWalked(arena: std.mem.Allocator, walked: *Walked, arg: []const u8, added: []const []const u8) std.mem.Allocator.Error!void {
-    if (added.len == 1 and std.mem.eql(u8, added[0], try std.fs.path.resolveAlloc(arena, &.{arg}))) return;
+    if (added.len == 1 and std.mem.eql(u8, added[0], try std.Io.Dir.path.resolveAlloc(arena, &.{arg}))) return;
     for (added) |path| try walked.put(arena, path, {});
 }
 
@@ -275,7 +275,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) std.mem.Allocat
         }
         if (optionValue(args, &i, "--exclude")) |path| {
             if (path.len == 0) return .{ .usage_error = "--exclude needs a path" };
-            try excludes.append(arena, try std.fs.path.resolveAlloc(arena, &.{path}));
+            try excludes.append(arena, try std.Io.Dir.path.resolveAlloc(arena, &.{path}));
         } else if (optionValue(args, &i, "--format")) |name| {
             format = std.meta.stringToEnum(report.Format, name) orelse
                 return .{ .usage_error = try arena.print("--format takes text, github or json, not '{s}'", .{name}) };
@@ -324,7 +324,7 @@ test "a named path that yields no file to check is an error, not a clean run" {
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "empty");
     for ([_][]const u8{ "only-hidden/.cache/a.zig", "only-hidden/._a.zig", "gen/a.zig", "notes.txt" }) |sub_path| {
-        try tmp.dir.createDirPath(io, std.fs.path.dirname(sub_path) orelse ".");
+        try tmp.dir.createDirPath(io, std.Io.Dir.path.dirname(sub_path) orelse ".");
         try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = "" });
     }
     const exe = try Io.Dir.cwd().realPathFileAlloc(io, test_options.zigvet_exe, gpa);
@@ -401,7 +401,7 @@ test "unrun reads every file checked before it reports one, and an allow comment
     defer gpa.free(result.stderr);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, result.term);
     // The path as zigvet prints it, with Windows's separator there.
-    try std.testing.expectEqualStrings("storage" ++ std.fs.path.sep_str ++
+    try std.testing.expectEqualStrings("storage" ++ std.Io.Dir.path.sep_str ++
         \\s3.zig:1:1: unrun: nothing the tests reach refers to this file, so its test never runs
         \\    hint: add `_ = s3;` to a test block in storage.zig
         \\
@@ -415,7 +415,7 @@ test "noteWalked: a directory's files are recorded, a file named by itself is no
     const arena = arena_state.allocator();
     const clean = struct {
         fn clean(a: std.mem.Allocator, path: []const u8) ![]const u8 {
-            return std.fs.path.resolveAlloc(a, &.{path});
+            return std.Io.Dir.path.resolveAlloc(a, &.{path});
         }
     }.clean;
     var walked: Walked = .empty;
@@ -444,7 +444,7 @@ test "unrun does not report files named by themselves, whose test root may not b
     const exe = try Io.Dir.cwd().realPathFileAlloc(io, test_options.zigvet_exe, gpa);
     defer gpa.free(exe);
 
-    const sep = std.fs.path.sep_str;
+    const sep = std.Io.Dir.path.sep_str;
     const cases = [_]struct { argv: []const []const u8, exit: u8, stdout: []const u8 }{
         // The whole project: root.zig reaches both.
         .{ .argv = &.{ exe, "." }, .exit = 0, .stdout = "" },
@@ -597,7 +597,7 @@ test "parseArgs: paths and excludes, in any order" {
     try std.testing.expectEqualStrings("build.zig", run.paths[1]);
     try std.testing.expectEqual(2, run.excludes.len);
     try std.testing.expectEqualStrings("_tmp", run.excludes[0]);
-    try std.testing.expectEqualStrings(try std.fs.path.resolveAlloc(arena, &.{"src/vendor"}), run.excludes[1]);
+    try std.testing.expectEqualStrings(try std.Io.Dir.path.resolveAlloc(arena, &.{"src/vendor"}), run.excludes[1]);
     try std.testing.expectEqual(.text, run.format);
 }
 
@@ -700,7 +700,7 @@ test "zigvet skill prints the short guide, a rule's part, or the whole; --instal
     defer gpa.free(installed.stdout);
     defer gpa.free(installed.stderr);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, installed.term);
-    try std.testing.expectEqualStrings("agents" ++ std.fs.path.sep_str ++ "zigvet" ++ std.fs.path.sep_str ++ "SKILL.md\n", installed.stdout);
+    try std.testing.expectEqualStrings("agents" ++ std.Io.Dir.path.sep_str ++ "zigvet" ++ std.Io.Dir.path.sep_str ++ "SKILL.md\n", installed.stdout);
     const written = try tmp.dir.readFileAlloc(io, "agents/zigvet/SKILL.md", gpa, .limited(1 << 20));
     defer gpa.free(written);
     try std.testing.expectEqualStrings(skill.stub, written);
@@ -728,8 +728,8 @@ test "the skill names every flag zigvet takes, and no other" {
 }
 
 /// Every `--flag` in `text`.
-fn flags(arena: std.mem.Allocator, text: []const u8) !std.StringArrayHashMapUnmanaged(void) {
-    var out: std.StringArrayHashMapUnmanaged(void) = .empty;
+fn flags(arena: std.mem.Allocator, text: []const u8) !std.array_hash_map.String(void) {
+    var out: std.array_hash_map.String(void) = .empty;
     var i: usize = 0;
     while (std.mem.findPos(u8, text, i, "--")) |at| {
         i = at + 2;
@@ -747,7 +747,7 @@ test "findings land where stdout's file is, not over its start" {
     // On Windows, `std.process.spawn` opens the file again for the child
     // rather than passing on the handle, so the child's position starts at
     // 0 whatever the writer does, and the shared file cannot be set up.
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

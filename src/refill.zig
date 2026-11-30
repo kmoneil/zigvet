@@ -334,7 +334,7 @@ const Rule = struct {
             }
             var buffer: [2]Node.Index = undefined;
             const statements = t.blockStatements(&buffer, parent) orelse continue;
-            const at = std.mem.indexOfScalar(Node.Index, statements, child) orelse continue;
+            const at = std.mem.findScalar(Node.Index, statements, child) orelse continue;
             const decl = localIn(t, statements[0..at], name) orelse continue;
             return .{ .decl = decl, .block = parent, .looped = looped };
         }
@@ -402,7 +402,7 @@ const Rule = struct {
             var buffer: [2]Node.Index = undefined;
             const statements = t.blockStatements(&buffer, parent) orelse continue;
             // One after `child` is armed only after the failure.
-            const at = std.mem.indexOfScalar(Node.Index, statements, child) orelse continue;
+            const at = std.mem.findScalar(Node.Index, statements, child) orelse continue;
             for (statements[0..at]) |statement| {
                 switch (t.nodeTag(statement)) {
                     .@"defer" => {},

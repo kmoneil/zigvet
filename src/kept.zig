@@ -353,7 +353,7 @@ const Rule = struct {
         for (nodes.items) |child| try r.errdefersIn(child, &errdefers);
         for (errdefers.items) |node| {
             if (node == errdefer_node or tree.nodeMainToken(node) > tree.nodeMainToken(point)) continue;
-            if (std.mem.indexOf(u8, tree.getNodeSource(node), holder) != null) return true;
+            if (std.mem.find(u8, tree.getNodeSource(node), holder) != null) return true;
             if (tree.nodeMainToken(node) < tree.nodeMainToken(store)) continue;
             var deferred: std.ArrayList(Node.Index) = .empty;
             try r.withinAll(tree.nodeData(node).node, &deferred);

@@ -52,7 +52,7 @@ stack slot. The fix is one word: `&.{comptime Scope.monitoring.url()}`.
 | macOS, Linux | `brew install kmoneil/tap/zigvet` |
 | Windows | `scoop bucket add kmoneil https://github.com/kmoneil/scoop-bucket` then `scoop install kmoneil/zigvet` |
 | Anywhere | a binary from the [latest release](https://github.com/kmoneil/zigvet/releases/latest) |
-| From source | `zig build -Doptimize=ReleaseSafe` with Zig 0.17.1, which leaves it in `zig-out/bin/` |
+| From source | `zig build -Doptimize=safe` with Zig 0.17.1, which leaves it in `zig-out/bin/` |
 
 Homebrew and Scoop move to each release by themselves, after checking every
 file's build provenance. Each release carries a binary for Linux, macOS and
@@ -280,7 +280,7 @@ a lint step, the way `zig fmt --check` is used:
 ```zig
 const zigvet = b.dependency("zigvet", .{
     .target = b.graph.host,
-    .optimize = .ReleaseSafe,
+    .optimize = .safe,
 });
 const vet = b.addRunArtifact(zigvet.artifact("zigvet"));
 vet.setCwd(b.path("."));

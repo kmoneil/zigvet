@@ -144,7 +144,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         const proto = tree.fullFnProto(&buffer, tree.nodeData(node).node_and_node[0]).?;
         try functions.put(arena, tree.tokenSlice(proto.name_token orelse continue), node);
     }
-    var run: std.AutoArrayHashMapUnmanaged(Node.Index, void) = .empty;
+    var run: std.array_hash_map.Auto(Node.Index, void) = .empty;
     var names = tasks.keyIterator();
     while (names.next()) |name| {
         const task = functions.get(name.*) orelse continue;
@@ -159,7 +159,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
 
     // What a task calls inside one of its loops, and the first task found
     // to: a handler there that leaves on error.Canceled lets the loop go on.
-    var looped: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+    var looped: std.array_hash_map.String([]const u8) = .empty;
     names = tasks.keyIterator();
     while (names.next()) |name| {
         const task = functions.get(name.*) orelse continue;
@@ -376,7 +376,7 @@ const Rule = struct {
     fn endsBody(r: *Rule, body: Node.Index, loop: Node.Index) Allocator.Error!bool {
         var buffer: [2]Node.Index = undefined;
         const statements = r.tree.blockStatements(&buffer, body) orelse return false;
-        const at = std.mem.indexOfScalar(Node.Index, statements, loop) orelse return false;
+        const at = std.mem.findScalar(Node.Index, statements, loop) orelse return false;
         for (statements[at + 1 ..]) |statement| {
             if (r.tree.nodeTag(statement) != .@"return" or try r.holdsWait(statement, false)) return false;
         }
