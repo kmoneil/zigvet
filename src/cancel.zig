@@ -231,7 +231,8 @@ const Rule = struct {
             if (tree.nodeTag(node) != .@"catch") continue;
             const lhs, const handler = tree.nodeData(node).node_and_node;
             const callee = ioCallee(tree, lhs) orelse continue;
-            const name = calleeName(tree, callee).?;
+            // A callee with no name (`steps[0](io)`, `pick()(io)`) is no wait.
+            const name = calleeName(tree, callee) orelse "";
             const wait = isWait(name);
             // `concurrent` fails only for want of a thread.
             if (!wait and std.mem.eql(u8, name, "concurrent")) continue;
@@ -1006,6 +1007,22 @@ test "not reported: an Io call that is no wait, in a set that may hold Canceled,
         \\fn notReturned(io: Io, dir: Io.Dir) error{Missing}!void { const f = dir.openFile(io, "a", .{}) catch |err| switch (err) { else => error.Missing }; if (f) |file| file.close(io) else |_| {} }
         \\test "in a test" { _ = std.testing.io; _ = Io.Dir.cwd().openFile(std.testing.io, "a", .{}) catch return error.Missing; }
     , "");
+}
+
+test "a callee with no name: no wait, but an Io call all the same (#288)" {
+    try expectDropped(
+        \\fn indexed(io: Io) error{Timeout}!void { steps[0](io) catch return error.Timeout; }
+        \\fn picked(io: Io) error{Timeout}!void { pick()(io) catch return error.Timeout; }
+        \\fn inferred(io: Io, f: *const fn (Io) Io.Cancelable!void) !void { f.*(io) catch return error.Timeout; }
+        \\fn answered(io: Io) bool { steps[0](io) catch return false; return true; }
+        \\fn start(io: Io) !void { _ = try io.concurrent(task, .{io}); }
+        \\fn task(io: Io) void { while (true) steps[0](io) catch {}; }
+    ,
+        \\1:55 steps[0] mapped: return error.Timeout
+        \\2:52 pick() mapped: return error.Timeout
+        \\6:50 steps[0] catch {}
+        \\
+    );
 }
 
 test "not reported: outside tasks and their loops, cancel and await, defer, handlers that do something" {
