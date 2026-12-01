@@ -97,7 +97,7 @@ page shows them all with what goes wrong.
 - **Data races:** [race](rules/race.md)
 - **Arithmetic:** [wrap](rules/wrap.md), [narrow](rules/narrow.md),
   [counter](rules/counter.md), [remainder](rules/remainder.md),
-  [parsed](rules/parsed.md)
+  [parsed](rules/parsed.md), [capped](rules/capped.md)
 - **Portability:** [opath](rules/opath.md), [tail](rules/tail.md)
 - **Builds and tests:** [cached](rules/cached.md), [unrun](rules/unrun.md),
   [hoard](rules/hoard.md)

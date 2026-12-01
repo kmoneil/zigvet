@@ -109,6 +109,8 @@ first trips its rule, and the fix reports nothing.
   product overflows near the type's minimum, where `@mod` does not.
 - parsed: an `i64` from `parseInt` in a plain `-` or `+` with nothing
   bounding it first, which overflows for a value the text's writer picks.
+- capped: arithmetic straight on `@min(x, N)`, computed in the narrow
+  type `@min` gives its result (`u4` for 11), past what that type holds.
 - opath: a directory opened without `.iterate = true`, then listed,
   synced or given new permissions, which Linux refuses.
 - tail: `@call(.always_tail, ...)` with nothing that tests the backend,
@@ -1141,6 +1143,30 @@ pub fn fresh(timestamp: []const u8, now_s: i64) bool {
     const at = std.fmt.parseInt(i64, timestamp, 10) catch return false;
     if (at < now_s -| 300 or at > now_s +| 300) return false;
     return true;
+}
+```
+
+### capped
+
+`+`, `*` or `<<` by a constant straight on `@min(x, N)`, past what its
+type holds. `@min` with a comptime-known bound types its result as the
+narrowest unsigned integer that holds the most it returns: `@min(h, 11)`
+of a `u32` is a `u4`, so `2 * @min(h, 11)` overflows from 8, a panic in
+Debug and ReleaseSafe and a wrong value in ReleaseFast. A shift drops
+bits in every build mode. The type the result is stored in does not
+widen it.
+
+```zig
+pub fn weigh(histogram: *[256]u32) void {
+    for (histogram) |*h| h.* += 2 * @min(h.*, 11);
+}
+```
+
+Widen it before the arithmetic, or give it a local declared wide first.
+
+```zig
+pub fn weigh(histogram: *[256]u32) void {
+    for (histogram) |*h| h.* += 2 * @as(u32, @min(h.*, 11));
 }
 ```
 

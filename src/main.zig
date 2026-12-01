@@ -813,6 +813,7 @@ test {
     _ = @import("orphan.zig");
     _ = @import("nameless.zig");
     _ = @import("gone.zig");
+    _ = @import("capped.zig");
     _ = @import("leak.zig");
     _ = @import("owner.zig");
     _ = @import("refill.zig");
