@@ -128,3 +128,15 @@ file src/cancel.zig
 == a looped callee's catch {} in a defer (#305)
 -        if (tree.nodeTag(node) == .@"catch" and !inner.deferred) {
 +        if (tree.nodeTag(node) == .@"catch") {
+
+== a handler that calls recancel through a helper of the file's own (#313)
+-            if (try r.rearmsThrough(handler)) continue;
++            if (false and try r.rearmsThrough(handler)) continue;
+
+== a looped callee's handler that calls recancel through a helper (#313)
+-                if (!try r.rearmsThrough(tree.nodeData(node).node_and_node[1])) try r.left(node, leaves, try at.hint(r.arena));
++                if (true) try r.left(node, leaves, try at.hint(r.arena));
+
+== a helper only one whose body calls recancel (#313)
+-                if (callsRecancel(tree, tree.nodeData(fn_decl).node_and_node[1])) return true;
++                if (true or callsRecancel(tree, tree.nodeData(fn_decl).node_and_node[1])) return true;
