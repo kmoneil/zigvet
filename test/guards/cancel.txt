@@ -120,3 +120,11 @@ file src/cancel.zig
 == a Client only std's: a name's path ends at std (#304)
 -            if (path.len == 1 and isName(tree, node, "std")) return true;
 +            if (path.len == 1) return true;
+
+== a looped callee's catch {} in a loop of its own is walk's, reported once (#305)
+-            } else if (!inner.looping) {
++            } else if (true) {
+
+== a looped callee's catch {} in a defer (#305)
+-        if (tree.nodeTag(node) == .@"catch" and !inner.deferred) {
++        if (tree.nodeTag(node) == .@"catch") {

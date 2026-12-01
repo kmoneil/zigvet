@@ -94,6 +94,24 @@ names `error.Canceled` and leaves without it:
 `switch (err)` prong `error.Canceled => return` or `=> {}`. Leaving that
 function returns to the task's loop, which goes on with the cancel spent,
 and naming the error shows the call can return it, whatever its name.
+Reported there too, outside a `defer`: an `Io` call's `catch {}`
+([#305](https://github.com/kmoneil/zigvet/issues/305)), the same drop as
+in the task's own loop, one call away.
+
+```zig
+fn tick(io: Io) void {
+    io.sleep(.fromMilliseconds(1), .awake) catch {};
+}
+
+fn worker(io: Io) void {
+    var n: u32 = 0;
+    while (n < 300) : (n += 1) tick(io);
+}
+```
+
+`tick` takes the task's one `error.Canceled` and returns as though the
+wait had finished, so the loop runs on. A `catch {}` in a loop of `tick`'s
+own is reported once, as a task's loop's is.
 
 And in any function, task or not, a wait whose handler returns another
 error for whatever it caught: `catch return error.X`, by itself, as the
