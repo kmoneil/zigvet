@@ -18,13 +18,19 @@
 //! cancels.
 //!
 //! An Io call is known by name: one passed `io` or a field named `io`
-//! (`self.io`), or called on one (`io.sleep(...)`). Not reported: `cancel`
-//! and `await`, which drop the task's own result rather than the caller's
-//! cancelation; anything in a `defer` or `errdefer`, where the function is
-//! leaving anyway; and handlers that use the error or leave (`catch return`,
-//! `catch null`), which only the caller can judge. Whether the callee's
-//! error set holds error.Canceled is beyond the syntax; the hint says how to
-//! tell.
+//! (`self.io`), or called on one (`io.sleep(...)`). Or by its receiver's
+//! type: a method of std.http.Client that uses the `io` the client holds
+//! (`fetch`, `request`, the `connect...` ones and `initDefaultProxies`),
+//! on a value the file declares as a `std.http.Client` or a pointer to
+//! one, by that name or one the file gives it (#304). The call is passed
+//! no `io`.
+//!
+//! Not reported: `cancel` and `await`, which drop the task's own result
+//! rather than the caller's cancelation; anything in a `defer` or
+//! `errdefer`, where the function is leaving anyway; and handlers that use
+//! the error or leave (`catch return`, `catch null`), which only the caller
+//! can judge. Whether the callee's error set holds error.Canceled is beyond
+//! the syntax; the hint says how to tell.
 //!
 //! A function a task calls inside one of its loops is where a handler that
 //! leaves can drop it too: `catch |err| { if (err == error.Canceled) return;
@@ -213,6 +219,14 @@ const hint = "if its error set holds error.Canceled, return that (`catch |err| s
 /// alone, or it and a timeout.
 const waits = [_][]const u8{ "sleep", "wait", "waitTimeout", "lock", "lockShared", "checkCancel", "futexWait", "futexWaitTimeout" };
 
+/// std.http.Client's methods that use the `io` the client holds, to
+/// connect or to lock its pool: each error set has error.Canceled (Zig
+/// 0.17.1).
+const client_calls: std.StaticStringMap(void) = .initComptime(.{
+    .{"fetch"},             .{"request"},     .{"connect"},        .{"connectTcp"},
+    .{"connectTcpOptions"}, .{"connectUnix"}, .{"connectProxied"}, .{"initDefaultProxies"},
+});
+
 const Rule = struct {
     arena: Allocator,
     tree: *const Ast,
@@ -233,7 +247,7 @@ const Rule = struct {
             const node: Node.Index = @fromBackingInt(@intCast(i));
             if (tree.nodeTag(node) != .@"catch") continue;
             const lhs, const handler = tree.nodeData(node).node_and_node;
-            const callee = ioCallee(tree, lhs) orelse continue;
+            const callee = try r.ioCall(lhs) orelse continue;
             // A callee with no name (`steps[0](io)`, `pick()(io)`) is no wait.
             const name = calleeName(tree, callee) orelse "";
             const wait = isWait(name);
@@ -259,6 +273,25 @@ const Rule = struct {
         const t = try r.fileTypes();
         const fn_decl, _ = t.callee(callee) orelse return false;
         return writtenSet(t, fn_decl) != null;
+    }
+
+    /// The callee of `node` if it is an Io call: one `ioCallee` knows by
+    /// name, or a method of std.http.Client that uses the `io` the client
+    /// holds, on a value the file declares as one (`client: *std.http.Client`),
+    /// which is passed no `io` (#304).
+    fn ioCall(r: *Rule, node: Node.Index) Allocator.Error!?Node.Index {
+        const tree = r.tree;
+        if (ioCallee(tree, node)) |callee| return callee;
+        var made = node;
+        while (tree.nodeTag(made) == .grouped_expression) made = tree.nodeData(made).node_and_token[0];
+        var buffer: [1]Node.Index = undefined;
+        const callee = (tree.fullCall(&buffer, made) orelse return null).ast.fn_expr;
+        if (tree.nodeTag(callee) != .field_access) return null;
+        const receiver, const name = tree.nodeData(callee).node_and_token;
+        if (!client_calls.has(tree.tokenSlice(name))) return null;
+        const t = try r.fileTypes();
+        const written = t.typeOf(receiver, 0) orelse return null;
+        return if (namesStd(t, types.pointee(tree, written) orelse written, &.{ "std", "http", "Client" }, 0)) callee else null;
     }
 
     /// The file's types, made the first time they are asked for.
@@ -486,7 +519,7 @@ const Rule = struct {
             else => false,
         };
         if (!drops) return;
-        const callee = ioCallee(tree, lhs) orelse return;
+        const callee = try r.ioCall(lhs) orelse return;
         const last = tree.lastToken(rhs);
         const end = tree.tokenStart(last) + tree.tokenSlice(last).len;
         try r.findings.append(r.arena, .{
@@ -637,14 +670,47 @@ fn brokenLoop(t: Types, node: Node.Index) ?Node.Index {
 /// it.
 fn declaredSet(t: Types, use: Node.Index) ?Node.Index {
     const tree = t.tree;
+    const value = declaredValue(t, use) orelse return null;
+    return if (tree.nodeTag(value) == .error_set_decl) value else null;
+}
+
+/// What the name `use` is declared as, in a container around it: `X` of
+/// `const Name = X;`.
+fn declaredValue(t: Types, use: Node.Index) ?Node.Index {
+    const tree = t.tree;
     const name = tree.tokenSlice(tree.nodeMainToken(use));
     var around = t.enclosingContainer(use);
     while (around) |container| : (around = t.enclosingContainer(container)) {
         const decl = types.memberDecl(tree, container, name) orelse continue;
-        const value = tree.fullVarDecl(decl).?.ast.init_node.unwrap() orelse return null;
-        return if (tree.nodeTag(value) == .error_set_decl) value else null;
+        return tree.fullVarDecl(decl).?.ast.init_node.unwrap();
     }
     return null;
+}
+
+/// Whether `node` writes the declaration of std at `path` (`std`, `http`,
+/// `Client`): `std.http.Client`, `@import("std").http.Client`, or a name a
+/// container around it declares as it or a part of it (`const Client =
+/// std.http.Client;`, `const http = std.http;`).
+fn namesStd(t: Types, node: Node.Index, path: []const []const u8, depth: u8) bool {
+    const tree = t.tree;
+    if (depth > 8) return false;
+    switch (tree.nodeTag(node)) {
+        .field_access => {
+            const lhs, const field = tree.nodeData(node).node_and_token;
+            if (path.len < 2 or !std.mem.eql(u8, tree.tokenSlice(field), path[path.len - 1])) return false;
+            return namesStd(t, lhs, path[0 .. path.len - 1], depth + 1);
+        },
+        .identifier => {
+            if (path.len == 1 and isName(tree, node, "std")) return true;
+            return namesStd(t, declaredValue(t, node) orelse return false, path, depth + 1);
+        },
+        .builtin_call_two, .builtin_call_two_comma => {
+            if (path.len != 1 or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return false;
+            const arg = tree.nodeData(node).opt_node_and_opt_node[0].unwrap() orelse return false;
+            return tree.nodeTag(arg) == .string_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(arg)), "\"std\"");
+        },
+        else => return false,
+    }
 }
 
 /// Whether `handler` names error.Canceled or calls `recancel`: it has
