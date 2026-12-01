@@ -36,7 +36,9 @@
 //! leaves can drop it too: `catch |err| { if (err == error.Canceled) return;
 //! ... }`, or a `switch (err)` prong `error.Canceled => return` or `=> {}`.
 //! Leaving that function returns to the task's loop, which goes on with the
-//! cancel spent, and naming the error shows the call can return it. Not
+//! cancel spent, and naming the error shows the call can return it. So does
+//! an Io call's `catch {}` there (#305), as the task's own loop's would;
+//! one in a loop of the function's own is reported as a task's is. Not
 //! reported: a handler that calls `recancel`, returns a value, which the
 //! loop may read (`while (tick())`), or hands the error on
 //! (`error.Canceled => |e| return e`); and the same handler in the task's
@@ -164,7 +166,8 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
     for (run.keys()) |function| try rule.walk(tree.nodeData(function).node_and_node[1], false, false);
 
     // What a task calls inside one of its loops, and the first task found
-    // to: a handler there that leaves on error.Canceled lets the loop go on.
+    // to: a handler there that leaves on error.Canceled, or drops it with
+    // `catch {}`, lets the loop go on.
     var looped: std.array_hash_map.String([]const u8) = .empty;
     names = tasks.keyIterator();
     while (names.next()) |name| {
@@ -178,7 +181,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         }
     }
     for (looped.keys(), looped.values()) |callee, task| {
-        try rule.spent(tree.nodeData(functions.get(callee).?).node_and_node[1], false, callee, task);
+        try rule.spent(tree.nodeData(functions.get(callee).?).node_and_node[1], .{ .callee = callee, .task = task });
     }
 }
 
@@ -441,7 +444,7 @@ const Rule = struct {
             else => false,
         };
         const in_loop = looping or isLoop(tree.nodeTag(node));
-        if (tree.nodeTag(node) == .@"catch" and in_loop and !in_defer) try r.dropped(node);
+        if (tree.nodeTag(node) == .@"catch" and in_loop and !in_defer) try r.dropped(node, hint);
         var nodes: std.ArrayList(Node.Index) = .empty;
         try children.append(r.arena, tree, node, &nodes);
         for (nodes.items) |child| try r.walk(child, in_defer, in_loop);
@@ -461,33 +464,60 @@ const Rule = struct {
         for (nodes.items) |child| try r.loopCalls(child, in_loop, out);
     }
 
-    /// Reports, in `node`, of `callee`, which the loop in `task` calls, each
-    /// handler that names error.Canceled and leaves without it, outside a
-    /// `defer`.
-    fn spent(r: *Rule, node: Node.Index, deferred: bool, callee: []const u8, task: []const u8) Allocator.Error!void {
+    /// Where `spent` looks: in `callee`, which the loop in `task` calls,
+    /// and whether in a `defer` or a loop of its own there.
+    const Spent = struct {
+        callee: []const u8,
+        task: []const u8,
+        deferred: bool = false,
+        looping: bool = false,
+
+        fn hint(s: Spent, arena: Allocator) Allocator.Error![]const u8 {
+            return arena.print("{s} returns to the loop in {s}, which goes on with the cancel spent; return error.Canceled from {s} and `try` it in the loop, or call `io.recancel()`", .{ s.callee, s.task, s.callee });
+        }
+    };
+
+    /// Reports, in `node`, of `at.callee`, which the loop in `at.task`
+    /// calls, each handler that names error.Canceled and leaves without
+    /// it, and each Io call's `catch {}` (#305), outside a `defer`. One in
+    /// a loop of its own is `walk`'s, as a task's is.
+    fn spent(r: *Rule, node: Node.Index, at: Spent) Allocator.Error!void {
         const tree = r.tree;
         if (isNested(tree.nodeTag(node))) return;
-        const in_defer = deferred or switch (tree.nodeTag(node)) {
+        var inner = at;
+        inner.deferred = at.deferred or switch (tree.nodeTag(node)) {
             .@"defer", .@"errdefer" => true,
             else => false,
         };
-        if (tree.nodeTag(node) == .@"catch" and !in_defer) if (leavesOnCanceled(tree, node)) |at| {
-            var lhs = tree.nodeData(node).node_and_node[0];
-            while (tree.nodeTag(lhs) == .grouped_expression) lhs = tree.nodeData(lhs).node_and_token[0];
-            var buffer: [1]Node.Index = undefined;
-            const call = if (tree.fullCall(&buffer, lhs)) |c| c.ast.fn_expr else lhs;
-            try r.findings.append(r.arena, .{
-                .offset = tree.tokenStart(tree.firstToken(at)),
-                .hint = try r.arena.print("{s} returns to the loop in {s}, which goes on with the cancel spent; return error.Canceled from {s} and `try` it in the loop, or call `io.recancel()`", .{ callee, task, callee }),
-                .detail = .{ .cancel = .{
-                    .callee = tree.getNodeSource(call),
-                    .handler = try handlerText(r.arena, tree, at),
-                } },
-            });
-        };
+        inner.looping = at.looping or isLoop(tree.nodeTag(node));
+        if (tree.nodeTag(node) == .@"catch" and !inner.deferred) {
+            if (leavesOnCanceled(tree, node)) |leaves| {
+                try r.left(node, leaves, try at.hint(r.arena));
+            } else if (!inner.looping) {
+                try r.dropped(node, try at.hint(r.arena));
+            }
+        }
         var nodes: std.ArrayList(Node.Index) = .empty;
         try children.append(r.arena, tree, node, &nodes);
-        for (nodes.items) |child| try r.spent(child, in_defer, callee, task);
+        for (nodes.items) |child| try r.spent(child, inner);
+    }
+
+    /// Reports the handler of the catch `node` that names error.Canceled
+    /// and leaves without it at `leaves`, with `advice` as its hint.
+    fn left(r: *Rule, node: Node.Index, leaves: Node.Index, advice: []const u8) Allocator.Error!void {
+        const tree = r.tree;
+        var lhs = tree.nodeData(node).node_and_node[0];
+        while (tree.nodeTag(lhs) == .grouped_expression) lhs = tree.nodeData(lhs).node_and_token[0];
+        var buffer: [1]Node.Index = undefined;
+        const call = if (tree.fullCall(&buffer, lhs)) |c| c.ast.fn_expr else lhs;
+        try r.findings.append(r.arena, .{
+            .offset = tree.tokenStart(tree.firstToken(leaves)),
+            .hint = advice,
+            .detail = .{ .cancel = .{
+                .callee = tree.getNodeSource(call),
+                .handler = try handlerText(r.arena, tree, leaves),
+            } },
+        });
     }
 
     /// Appends the name of every function `node` calls.
@@ -503,8 +533,8 @@ const Rule = struct {
     }
 
     /// Reports `lhs catch rhs` when `rhs` drops the error and `lhs` is an
-    /// Io call.
-    fn dropped(r: *Rule, node: Node.Index) Allocator.Error!void {
+    /// Io call, with `advice` as its hint.
+    fn dropped(r: *Rule, node: Node.Index, advice: []const u8) Allocator.Error!void {
         const tree = r.tree;
         const lhs, const rhs = tree.nodeData(node).node_and_node;
         const catch_token = tree.nodeMainToken(node);
@@ -524,7 +554,7 @@ const Rule = struct {
         const end = tree.tokenStart(last) + tree.tokenSlice(last).len;
         try r.findings.append(r.arena, .{
             .offset = tree.tokenStart(catch_token),
-            .hint = hint,
+            .hint = advice,
             .detail = .{ .cancel = .{
                 .callee = tree.getNodeSource(callee),
                 .handler = tree.source[tree.tokenStart(catch_token)..end],

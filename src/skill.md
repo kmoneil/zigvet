@@ -680,8 +680,9 @@ fn keep(gpa: std.mem.Allocator, list: *std.ArrayList([]u8), s: []const u8) !void
 ### cancel
 
 In a task's loop, an `Io` call whose error is dropped with `catch {}` or
-`catch continue`. A task is a function handed to `async` or `concurrent`,
-or one it calls. `error.Canceled` comes once, so the task runs on, and
+`catch continue`, or one under `catch {}` in a function the loop calls,
+which returns to the loop. A task is a function handed to `async` or
+`concurrent`, or one it calls. `error.Canceled` comes once, so the task runs on, and
 whoever cancels it waits for good. And in any function, a wait (`sleep`,
 `wait`, `waitTimeout`, `lock`) under `catch return error.X`, which hands
 the cancel on under another name, and any `Io` call so handled in a
