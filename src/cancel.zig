@@ -669,9 +669,8 @@ fn brokenLoop(t: Types, node: Node.Index) ?Node.Index {
 /// The `error{...}` the name `use` is declared as, in a container around
 /// it.
 fn declaredSet(t: Types, use: Node.Index) ?Node.Index {
-    const tree = t.tree;
     const value = declaredValue(t, use) orelse return null;
-    return if (tree.nodeTag(value) == .error_set_decl) value else null;
+    return if (t.tree.nodeTag(value) == .error_set_decl) value else null;
 }
 
 /// What the name `use` is declared as, in a container around it: `X` of
