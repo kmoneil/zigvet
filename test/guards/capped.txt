@@ -1,0 +1,54 @@
+# capped's guards (#314): each what keeps a report out, and the edit that
+# takes it away. Run with scripts/guardcheck.sh; with any one of them
+# gone, a test must fail.
+file src/capped.zig
+
+== not at comptime, nor in @TypeOf
+-        if (atComptime(t.?, node)) continue;
++        if (false and atComptime(t.?, node)) continue;
+
+== comptime, @TypeOf, @Int, @Type and @Vector by name
+-                for (builtins) |builtin| if (std.mem.eql(u8, name, builtin)) return true;
++                for (builtins) |builtin| if (false and std.mem.eql(u8, name, builtin)) return true;
+
+== an array type's length, not its element type
+-            .array_type, .array_type_sentinel => if (tree.fullArrayType(parent).?.ast.elem_count == child) return true,
++            .array_type, .array_type_sentinel => {},
+
+== a container-level declaration
+-    return true;
+-}
+-
+-/// Whether the argument `param` is known at comptime as the syntax shows:
++    return false;
++}
++
++/// Whether the argument `param` is known at comptime as the syntax shows:
+
+== an argument the file shows signed or a float
+-                    if (ints.signOf(t, param, 0) == .signed) return false;
++                    if (false and ints.signOf(t, param, 0) == .signed) return false;
+
+== an argument known at comptime: a comptime parameter, comptime_int
+-                    if (comptimeKnown(t, param)) return false;
++                    if (false and comptimeKnown(t, param)) return false;
+
+== a comptime_int by its declared type
+-        if (std.mem.eql(u8, tree.getNodeSource(declared), "comptime_int")) return true;
++        if (false and std.mem.eql(u8, tree.getNodeSource(declared), "comptime_int")) return true;
+
+== a constant the narrow type cannot hold: a float's
+-        if (k > (@as(u64, 1) << @intCast(m.bits())) - 1 or (tag == .shl and k >= m.bits())) return null;
++        if (tag == .shl and k >= m.bits()) return null;
+
+== a constant with a type written takes the arithmetic to its type
+-                if (!typed) return .none;
++                if (false and !typed) return .none;
+
+== a constant shifted by the call, not the call shifted
+-        if (tag == .shl and lhs != child) return null;
++        if (false and tag == .shl and lhs != child) return null;
+
+== room left in the type
+-            if (apply(steps[0..count], m.largest) > top) {
++            if (true) {

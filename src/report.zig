@@ -11,7 +11,7 @@ const Writer = std.Io.Writer;
 
 /// Every rule, by the one lowercase word that names it in reports and in
 /// allow comments.
-pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone };
+pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped };
 
 /// Where a value made on the stack leaves the function that made it, or,
 /// for `outer_local` and `branch_local`, the turn of the loop or the
@@ -82,6 +82,7 @@ pub const Finding = struct {
         orphan: Orphan,
         nameless: Nameless,
         gone: Gone,
+        capped: Capped,
         allow: Allow,
     };
 
@@ -466,6 +467,25 @@ pub const Finding = struct {
         line: usize,
     };
 
+    pub const Capped = struct {
+        /// The arithmetic, as written: `2 * @min(h.*, 11)`.
+        expression: []const u8,
+        /// The `@min` call, as written: `@min(h.*, 11)`.
+        call: []const u8,
+        /// Its first argument that is not a constant: `h.*`.
+        operand: []const u8,
+        /// The bits of the call's type: 4 for `u4`.
+        bits: u16,
+        /// The most the call can return: 11.
+        largest: u64,
+        /// The least the call returns for which the arithmetic is past its
+        /// type: 8.
+        from: u64,
+        /// Whether that arithmetic is a shift, which drops bits in every
+        /// build mode rather than overflowing.
+        shifted: bool,
+    };
+
     /// An allow comment that suppresses nothing, and why.
     pub const Allow = union(enum) {
         /// Well formed, but nothing on the line below breaks the rule.
@@ -516,6 +536,7 @@ pub const Finding = struct {
             .orphan => .orphan,
             .nameless => .nameless,
             .gone => .gone,
+            .capped => .capped,
             .allow => null,
         };
     }
@@ -637,6 +658,7 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .orphan => |o| try writeOrphan(w, o),
         .nameless => |n| try writeNameless(w, n),
         .gone => |g| try w.print("`{s}` reads through `{s}` after `{s}` on line {d} released it: Debug's allocator writes over freed memory or unmaps it, and a release build reads whatever was put there since", .{ g.read, g.place, g.release, g.line }),
+        .capped => |c| try writeCapped(w, c),
         .remainder => |r| try w.print("`{s}` is `@mod({s}, {s})` by hand, and its product overflows for `{s}` near its type's minimum, where `@mod` gives the answer: a panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast", .{ r.expression, r.dividend, r.divisor, r.dividend }),
         .allow => |a| switch (a) {
             .stale => |r| try w.print("suppresses nothing: no {t} finding on the line below it", .{r}),
@@ -762,6 +784,17 @@ fn writeNarrow(w: *Writer, n: Finding.Narrow) Writer.Error!void {
     try w.print("`{s}` is computed in {s}, `{s}`'s type, ", .{ n.expression, n.type, n.operand });
     if (n.overflows_at) |at| try w.print("and overflows from `{s}` = {d}, ", .{ n.operand, at }) else try w.writeAll("and can overflow ");
     try w.writeAll("before it is widened to the `usize` the index takes");
+}
+
+/// capped's message: a shift drops bits in every build mode, and a sum or
+/// a product overflows.
+fn writeCapped(w: *Writer, c: Finding.Capped) Writer.Error!void {
+    try w.print("`{s}` is computed in u{d}, the narrowest type that holds the {d} `{s}` can return, and ", .{ c.expression, c.bits, c.largest, c.call });
+    if (c.shifted) {
+        try w.print("drops the bits it shifts out when the call returns {d} or more, in every build mode", .{c.from});
+    } else {
+        try w.print("overflows when the call returns {d} or more: a panic in Debug and ReleaseSafe, a wrong value in ReleaseFast", .{c.from});
+    }
 }
 
 fn writeFit(w: *Writer, f: Finding.Fit) Writer.Error!void {
