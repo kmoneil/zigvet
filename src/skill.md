@@ -109,8 +109,9 @@ first trips its rule, and the fix reports nothing.
   product overflows near the type's minimum, where `@mod` does not.
 - parsed: an `i64` from `parseInt` in a plain `-` or `+` with nothing
   bounding it first, which overflows for a value the text's writer picks.
-- capped: arithmetic straight on `@min(x, N)`, computed in the narrow
-  type `@min` gives its result (`u4` for 11), past what that type holds.
+- capped: arithmetic on `@min(x, N)` past the narrow type it gives
+  (`u4` for 11).
+- lenient: a Content-Length read with `parseInt`, which takes `+5`.
 - opath: a directory opened without `.iterate = true`, then listed,
   synced or given new permissions, which Linux refuses.
 - tail: `@call(.always_tail, ...)` with nothing that tests the backend,
@@ -1167,6 +1168,32 @@ Widen it before the arithmetic, or give it a local declared wide first.
 ```zig
 pub fn weigh(histogram: *[256]u32) void {
     for (histogram) |*h| h.* += 2 * @as(u32, @min(h.*, 11));
+}
+```
+
+### lenient
+
+A Content-Length read with `parseInt` or `parseUnsigned` and no check
+that it is digits first. Base-10 `parseInt` takes `+5`, `0_5` and `-0`;
+RFC 9110 has Content-Length as digits alone, and RFC 9112 has a
+recipient refuse anything else. A proxy in front that reads the same
+bytes otherwise frames another message: request smuggling. Known by
+name: a `"content-length"` literal in the text or an `if` around it, or
+a result stored in a name, or a function so named, that says it.
+
+```zig
+pub fn contentLength(value: []const u8) ?u64 {
+    return std.fmt.parseInt(u64, value, 10) catch null;
+}
+```
+
+Check that it is digits alone first, an empty one refused too.
+
+```zig
+pub fn contentLength(value: []const u8) ?u64 {
+    if (value.len == 0) return null;
+    for (value) |c| if (!std.ascii.isDigit(c)) return null;
+    return std.fmt.parseInt(u64, value, 10) catch null;
 }
 ```
 
