@@ -94,9 +94,17 @@ Not reported:
   (`const gpa = arena_state.allocator();`);
 - a call that cannot fail (`appendAssumeCapacity`), or whose `catch` is
   `unreachable`;
-- a call to a function of the file that frees that parameter itself when
-  it fails, with an `errdefer` naming it, as a function that takes
-  ownership does;
+- a call to a function of the file that takes that parameter whatever
+  happens, as a function that takes ownership does
+  ([#308](https://github.com/kmoneil/zigvet/issues/308)). It frees it when
+  it fails, with an `errdefer` naming it or a `defer` guarded by a flag it
+  sets once it has kept it (`defer if (!kept) gpa.free(url);`). Or it
+  keeps it, or the field of it the allocation is in, in a place reached
+  from another parameter (`img.current = req;`, `self.slots[i] = req.url`)
+  before anything in it can fail: a statement of its body with no `try`,
+  `catch` or `return` before it. Either way its failure leaves the caller
+  nothing to release, and an `errdefer` there would free it twice. A
+  callee declared in another file is beyond the syntax, and reported;
 - an argument that is no maker by name (`try parse(s)`), and a `spawn`
   that is not `Thread`'s;
 - a `dupe` of a slice known to be empty (`""`, `&.{}`, `&[_]u8{}`): an

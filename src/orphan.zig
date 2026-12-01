@@ -40,11 +40,20 @@
 //! Not reported: an allocator with `arena` in its name, or a local made
 //! from one (`const gpa = arena_state.allocator();`); a call that cannot
 //! fail (`appendAssumeCapacity`), or whose `catch` is `unreachable`; a call
-//! to a function of the file that frees that parameter itself when it
-//! fails, with an `errdefer` naming it; a `dupe` of a slice known to be
-//! empty (`""`, `&.{}`, `&[_]u8{}`), which allocates nothing and cannot
-//! fail, so it is neither reported nor taken as what fails after one; and
-//! code in a `test` block, where a failure ends the test.
+//! to a function of the file that takes that parameter whatever happens
+//! (#308); a `dupe` of a slice known to be empty (`""`, `&.{}`,
+//! `&[_]u8{}`), which allocates nothing and cannot fail, so it is neither
+//! reported nor taken as what fails after one; and code in a `test` block,
+//! where a failure ends the test.
+//!
+//! A callee takes its parameter when it frees it on failing, with an
+//! `errdefer` naming it or a `defer` guarded by a flag it sets once it has
+//! kept it (`defer if (!kept) gpa.free(url);`), or when it keeps it, or the
+//! field of it the allocation is in, in a place reached from another
+//! parameter (`img.current = req;`) before anything in it can fail: a
+//! statement of its body with no `try`, `catch` or `return` before it. Its
+//! failure leaves the caller nothing to release, and the hint's errdefer
+//! would free it twice. A callee in another file is beyond the syntax.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -100,7 +109,7 @@ fn inInitializers(arena: Allocator, tree: *const Ast, t: *?Types, findings: *std
         for (elements, 0..) |element, index| {
             const at, const made = holding(tree, element, 0) orelse continue;
             if (t.* == null) t.* = try .init(arena, tree);
-            const fails = failureAfter(t.*.?, node, elements[index + 1 ..], made) orelse continue;
+            const fails = failureAfter(t.*.?, node, elements[index..], made) orelse continue;
             // An initializer inside this one may have reported it already.
             if (reported(findings.items, tree.tokenStart(tree.firstToken(at)))) break;
             try findings.append(arena, .{
@@ -129,17 +138,17 @@ fn reported(findings: []const Finding, offset: usize) bool {
     return false;
 }
 
-/// What fails after `made`, an element of the initializer `node` with
-/// `later` after it, leaving it with nothing to release it: a `try` in a
-/// later element, or the call the initializer is an argument of. Null in
-/// a test, and for memory from an allocator not named for the
-/// general-purpose one.
-fn failureAfter(t: Types, node: Node.Index, later: []const Node.Index, made: Made) ?Node.Index {
+/// What fails after `made`, in `from[0]`, an element of the initializer
+/// `node` with the rest of `from` after it, leaving it with nothing to
+/// release it: a `try` in a later element, or the call the initializer is
+/// an argument of. Null in a test, and for memory from an allocator not
+/// named for the general-purpose one.
+fn failureAfter(t: Types, node: Node.Index, from: []const Node.Index, made: Made) ?Node.Index {
     if (inTest(t, node)) return null;
     if (made.allocator) |allocator| {
         if (!generalPurpose(t, allocator)) return null;
     }
-    return laterFailure(t.tree, later) orelse failingCall(t, node);
+    return laterFailure(t.tree, from[1..]) orelse failingCall(t, node, fieldOf(t.tree, from[0]));
 }
 
 /// The elements of `node` when it is a struct, tuple or array initializer.
@@ -184,15 +193,15 @@ fn laterFailure(tree: *const Ast, later: []const Node.Index) ?Node.Index {
 }
 
 /// The callee of the call the initializer `node` is an argument of, when
-/// that call can fail where it stands and does not free the argument
-/// itself.
-fn failingCall(t: Types, node: Node.Index) ?Node.Index {
+/// that call can fail where it stands and does not take the argument, or
+/// its `field` that holds what was made, whatever happens.
+fn failingCall(t: Types, node: Node.Index, field: ?[]const u8) ?Node.Index {
     const tree = t.tree;
     const parent = t.parents[@backingInt(node)].unwrap() orelse return null;
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, parent) orelse return null;
     const index = std.mem.findScalar(Node.Index, call.ast.params, node) orelse return null;
-    if (!canFail(t, parent) or takenOnFailure(t, call, index)) return null;
+    if (!canFail(t, parent) or takenOnFailure(t, call, index, field)) return null;
     return call.ast.fn_expr;
 }
 
@@ -204,7 +213,7 @@ fn orphaned(t: Types, node: Node.Index, call: Ast.full.Call, index: usize, made:
     if (made.allocator) |allocator| {
         if (!generalPurpose(t, allocator)) return false;
     }
-    return !takenOnFailure(t, call, index);
+    return !takenOnFailure(t, call, index, null);
 }
 
 /// What an argument makes under `try`: the call that makes it, and the
@@ -299,9 +308,12 @@ fn generalPurpose(t: Types, allocator: Node.Index) bool {
     return std.ascii.findIgnoreCase(text, "gpa") != null;
 }
 
-/// Whether `call` is to a function of the file that releases its argument
-/// `index` itself when it fails: an `errdefer` in it names that parameter.
-fn takenOnFailure(t: Types, call: Ast.full.Call, index: usize) bool {
+/// Whether `call` is to a function of the file that takes its argument
+/// `index` whatever happens, so its failure leaves the caller nothing to
+/// release: it releases the parameter when it fails (`releasedOnFailure`),
+/// or keeps it, or its `field` that holds what was made, before anything
+/// in it can fail (`keptFirst`, #308).
+fn takenOnFailure(t: Types, call: Ast.full.Call, index: usize, field: ?[]const u8) bool {
     const tree = t.tree;
     const fn_decl, const offset = t.callee(call.ast.fn_expr) orelse return false;
     const proto_node, const body = tree.nodeData(fn_decl).node_and_node;
@@ -312,18 +324,96 @@ fn takenOnFailure(t: Types, call: Ast.full.Call, index: usize) bool {
     const name = while (params.next()) |param| : (at += 1) {
         if (at == index + offset) break tree.tokenSlice(param.name_token orelse return false);
     } else return false;
+    return releasedOnFailure(tree, body, name) or keptFirst(tree, proto, body, name, field);
+}
+
+/// Whether `body` releases the parameter `name` when it fails: an
+/// `errdefer` names it, or a `defer` guarded by a flag the function sets
+/// once it has kept it (`defer if (!kept) gpa.free(url);`, #308) names it
+/// in what it runs.
+fn releasedOnFailure(tree: *const Ast, body: Node.Index, name: []const u8) bool {
     const first = tree.firstToken(body);
     const last = tree.lastToken(body);
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
-        if (tree.nodeTag(node) != .@"errdefer") continue;
+        const runs = switch (tree.nodeTag(node)) {
+            .@"errdefer" => node,
+            .@"defer" => (tree.fullIf(tree.nodeData(node).node) orelse continue).ast.then_expr,
+            else => continue,
+        };
         const from = tree.firstToken(node);
         if (from < first or from > last) continue;
-        for (from..tree.lastToken(node) + 1) |token| {
-            if (std.mem.eql(u8, tree.tokenSlice(@intCast(token)), name)) return true;
-        }
+        if (namesToken(tree, runs, name)) return true;
     }
     return false;
+}
+
+/// Whether `body` keeps the parameter `name`, or its `field`, in a place
+/// reached from another parameter (`img.current = req;`) in a statement
+/// of its own, with no `try`, `catch` or `return` before it: from then on
+/// the place holds it, whatever fails.
+fn keptFirst(tree: *const Ast, proto: Ast.full.FnProto, body: Node.Index, name: []const u8, field: ?[]const u8) bool {
+    var buffer: [2]Node.Index = undefined;
+    const statements = tree.blockStatements(&buffer, body) orelse return false;
+    for (statements) |statement| {
+        if (tree.nodeTag(statement) == .assign) {
+            const place, const value = tree.nodeData(statement).node_and_node;
+            if (holdsParam(tree, value, name, field) and outlives(tree, proto, place, name)) return true;
+        }
+        for (tree.firstToken(statement)..tree.lastToken(statement) + 1) |token| switch (tree.tokenTag(@intCast(token))) {
+            .keyword_try, .keyword_catch, .keyword_return => return false,
+            else => {},
+        };
+    }
+    return false;
+}
+
+/// Whether `value` is the parameter `name` whole, or its `field`:
+/// `req`, or `req.url` when `field` is `url`.
+fn holdsParam(tree: *const Ast, value: Node.Index, name: []const u8, field: ?[]const u8) bool {
+    const held = ints.unparen(tree, value);
+    if (tree.nodeTag(held) == .identifier) return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(held)), name);
+    if (tree.nodeTag(held) != .field_access) return false;
+    const lhs, const token = tree.nodeData(held).node_and_token;
+    const wanted = field orelse return false;
+    return std.mem.eql(u8, tree.tokenSlice(token), wanted) and holdsParam(tree, lhs, name, null);
+}
+
+/// Whether `place` is reached from a parameter other than `name`, through
+/// fields, pointers or indexes (`img.current`, `self.slots[i]`): memory
+/// the caller holds after the call.
+fn outlives(tree: *const Ast, proto: Ast.full.FnProto, place: Node.Index, name: []const u8) bool {
+    var root = place;
+    while (true) root = switch (tree.nodeTag(root)) {
+        .field_access => tree.nodeData(root).node_and_token[0],
+        .deref => tree.nodeData(root).node,
+        .array_access => tree.nodeData(root).node_and_node[0],
+        else => break,
+    };
+    if (root == place or tree.nodeTag(root) != .identifier) return false;
+    const root_name = tree.tokenSlice(tree.nodeMainToken(root));
+    if (std.mem.eql(u8, root_name, name)) return false;
+    var params = proto.iterate(tree);
+    while (params.next()) |param| {
+        if (std.mem.eql(u8, tree.tokenSlice(param.name_token orelse continue), root_name)) return true;
+    }
+    return false;
+}
+
+/// Whether a token of `node` is `name`.
+fn namesToken(tree: *const Ast, node: Node.Index, name: []const u8) bool {
+    for (tree.firstToken(node)..tree.lastToken(node) + 1) |token| {
+        if (std.mem.eql(u8, tree.tokenSlice(@intCast(token)), name)) return true;
+    }
+    return false;
+}
+
+/// The name `element` is given in a struct initializer: `url` of
+/// `.url = value`. Null for a tuple's or an array's element.
+fn fieldOf(tree: *const Ast, element: Node.Index) ?[]const u8 {
+    const first = tree.firstToken(element);
+    if (first < 3 or tree.tokenTag(first - 1) != .equal or tree.tokenTag(first - 3) != .period) return null;
+    return tree.tokenSlice(first - 2);
 }
 
 /// Runs the rule over `source` and compares one line per finding,

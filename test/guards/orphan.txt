@@ -28,8 +28,8 @@ file src/orphan.zig
 +            if (false and std.ascii.findIgnoreCase(tree.getNodeSource(init), "arena") != null) return false;
 
 == a function of the file that frees the argument when it fails
--    return !takenOnFailure(t, call, index);
-+    return !(false and takenOnFailure(t, call, index));
+-    return !takenOnFailure(t, call, index, null);
++    return !(false and takenOnFailure(t, call, index, null));
 
 == in an initializer, a test block
 -    if (inTest(t, node)) return null;
@@ -40,16 +40,16 @@ file src/orphan.zig
 +        if (false and !generalPurpose(t, allocator)) return null;
 
 == in an initializer, something that fails after it
--            const fails = failureAfter(t.*.?, node, elements[index + 1 ..], made) orelse continue;
-+            const fails = failureAfter(t.*.?, node, elements[index + 1 ..], made) orelse at;
+-            const fails = failureAfter(t.*.?, node, elements[index..], made) orelse continue;
++            const fails = failureAfter(t.*.?, node, elements[index..], made) orelse at;
 
 == a nested initializer's allocation, reported once
 -            if (reported(findings.items, tree.tokenStart(tree.firstToken(at)))) break;
 +            if (false and reported(findings.items, tree.tokenStart(tree.firstToken(at)))) break;
 
 == the call an initializer is an argument of can fail, and does not free it
--    if (!canFail(t, parent) or takenOnFailure(t, call, index)) return null;
-+    if (false and (!canFail(t, parent) or takenOnFailure(t, call, index))) return null;
+-    if (!canFail(t, parent) or takenOnFailure(t, call, index, field)) return null;
++    if (false and (!canFail(t, parent) or takenOnFailure(t, call, index, field))) return null;
 
 == a thread's spawn, not another's
 -    if (std.mem.eql(u8, name, "spawn") and !std.mem.endsWith(u8, tree.getNodeSource(receiver), "Thread")) return null;
@@ -62,3 +62,19 @@ file src/orphan.zig
 == in an initializer, a dupe of nothing, which cannot fail after one
 -        if (refill.knownEmpty(tree, node)) continue;
 +        if (false and refill.knownEmpty(tree, node)) continue;
+
+== a callee keeps its argument only before anything can fail (#308)
+-            .keyword_try, .keyword_catch, .keyword_return => return false,
++            .keyword_try, .keyword_catch, .keyword_return => {},
+
+== a field kept only when it is the one what was made is in (#308)
+-    return std.mem.eql(u8, tree.tokenSlice(token), wanted) and holdsParam(tree, lhs, name, null);
++    return (std.mem.eql(u8, tree.tokenSlice(token), wanted) or true) and holdsParam(tree, lhs, name, null);
+
+== a place reached from another parameter, not a local (#308)
+-        if (std.mem.eql(u8, tree.tokenSlice(param.name_token orelse continue), root_name)) return true;
++        if (true or std.mem.eql(u8, tree.tokenSlice(param.name_token orelse continue), root_name)) return true;
+
+== a guarded defer only when what it runs names the parameter (#308)
+-        if (namesToken(tree, runs, name)) return true;
++        if (namesToken(tree, runs, name) or tree.nodeTag(node) == .@"defer") return true;
