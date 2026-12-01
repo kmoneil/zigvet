@@ -16,8 +16,8 @@ file src/cancel.zig
 +        if (false and std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "Canceled")) return null;
 
 == a declared name only when it is an error{...} (#271)
--        return if (tree.nodeTag(value) == .error_set_decl) value else null;
-+        return value;
+-    return if (t.tree.nodeTag(value) == .error_set_decl) value else null;
++    return value;
 
 == a bare error value only where the catch is returned (#271)
 -            const instead = returnedFor(tree, handler, capture, returned.contains(node)) orelse continue;
@@ -88,8 +88,8 @@ file src/cancel.zig
 +            return loop.ast.cond_expr == call and try r.endsBody(body, use);
 
 == a loop that is a statement of the task's body (#287)
--        const at = std.mem.indexOfScalar(Node.Index, statements, loop) orelse return false;
-+        const at = std.mem.indexOfScalar(Node.Index, statements, loop) orelse return true;
+-        const at = std.mem.findScalar(Node.Index, statements, loop) orelse return false;
++        const at = std.mem.findScalar(Node.Index, statements, loop) orelse return true;
 
 == nothing after the loop but a return (#287)
 -            if (r.tree.nodeTag(statement) != .@"return" or try r.holdsWait(statement, false)) return false;
