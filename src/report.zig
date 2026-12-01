@@ -11,7 +11,7 @@ const Writer = std.Io.Writer;
 
 /// Every rule, by the one lowercase word that names it in reports and in
 /// allow comments.
-pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped };
+pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient };
 
 /// Where a value made on the stack leaves the function that made it, or,
 /// for `outer_local` and `branch_local`, the turn of the loop or the
@@ -83,6 +83,7 @@ pub const Finding = struct {
         nameless: Nameless,
         gone: Gone,
         capped: Capped,
+        lenient: Lenient,
         allow: Allow,
     };
 
@@ -486,6 +487,13 @@ pub const Finding = struct {
         shifted: bool,
     };
 
+    pub const Lenient = struct {
+        /// The call's callee, as written: `std.fmt.parseInt`.
+        callee: []const u8,
+        /// The text it reads, as written: `header_value`.
+        text: []const u8,
+    };
+
     /// An allow comment that suppresses nothing, and why.
     pub const Allow = union(enum) {
         /// Well formed, but nothing on the line below breaks the rule.
@@ -537,6 +545,7 @@ pub const Finding = struct {
             .nameless => .nameless,
             .gone => .gone,
             .capped => .capped,
+            .lenient => .lenient,
             .allow => null,
         };
     }
@@ -659,6 +668,7 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .nameless => |n| try writeNameless(w, n),
         .gone => |g| try w.print("`{s}` reads through `{s}` after `{s}` on line {d} released it: Debug's allocator writes over freed memory or unmaps it, and a release build reads whatever was put there since", .{ g.read, g.place, g.release, g.line }),
         .capped => |c| try writeCapped(w, c),
+        .lenient => |l| try w.print("`{s}` reads `{s}`, a Content-Length, and takes `+5`, `0_5` and `-0` as well as digits, where it is digits alone (RFC 9110): a reader that refuses them or reads them otherwise, a proxy in front of an HTTP server, frames the same bytes as another message", .{ l.callee, l.text }),
         .remainder => |r| try w.print("`{s}` is `@mod({s}, {s})` by hand, and its product overflows for `{s}` near its type's minimum, where `@mod` gives the answer: a panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast", .{ r.expression, r.dividend, r.divisor, r.dividend }),
         .allow => |a| switch (a) {
             .stale => |r| try w.print("suppresses nothing: no {t} finding on the line below it", .{r}),

@@ -93,7 +93,8 @@ page shows them all with what goes wrong.
 - **Silently wrong results:** [alias](rules/alias.md),
   [flush](rules/flush.md), [positional](rules/positional.md),
   [wipe](rules/wipe.md), [buckets](rules/buckets.md),
-  [hollow](rules/hollow.md), [nameless](rules/nameless.md)
+  [hollow](rules/hollow.md), [nameless](rules/nameless.md),
+  [lenient](rules/lenient.md)
 - **Data races:** [race](rules/race.md)
 - **Arithmetic:** [wrap](rules/wrap.md), [narrow](rules/narrow.md),
   [counter](rules/counter.md), [remainder](rules/remainder.md),

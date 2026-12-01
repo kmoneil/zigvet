@@ -1,0 +1,32 @@
+# lenient's guards (#312): each what keeps a report out, and the edit that
+# takes it away. Run with scripts/guardcheck.sh; with any one of them
+# gone, a test must fail.
+file src/lenient.zig
+
+== a Content-Length only: text, an if, a prong, a name or a function that says it
+-        if (!contentLength(t.?, node, text, function)) continue;
++        if (false and !contentLength(t.?, node, text, function)) continue;
+
+== digits checked before the call
+-        if (checked(tree, tree.getNodeSource(text), function, tree.firstToken(node))) continue;
++        if (false and checked(tree, tree.getNodeSource(text), function, tree.firstToken(node))) continue;
+
+== only before the call
+-        if (tree.firstToken(node) < tree.firstToken(body) or tree.firstToken(node) >= before) continue;
++        if (tree.firstToken(node) < tree.firstToken(body) or before == 0) continue;
+
+== a for over the same text
+-            if (std.mem.eql(u8, tree.getNodeSource(input), text) and testsDigits(tree, loop.ast.then_expr)) return true;
++            if (tree.getNodeSource(input).len > 0 and testsDigits(tree, loop.ast.then_expr)) return true;
+
+== a call passed the same text
+-    return passed and digits;
++    return digits;
+
+== an if's then branch, not its else
+-        return child == full.ast.then_expr and namesHeader(tree, full.ast.cond_expr);
++        return namesHeader(tree, full.ast.cond_expr);
+
+== "content-length" alone, not another header
+-        if (std.ascii.eqlIgnoreCase(tree.tokenSlice(@intCast(token)), "\"content-length\"")) return true;
++        return true;
