@@ -715,7 +715,8 @@ fn worker(io: std.Io) void {
 
 Return `error.Canceled`: with `try`, as here, or with
 `catch |err| switch (err) { error.Canceled => |e| return e, else => {} }`.
-Or call `io.recancel()` after handling it.
+Or call `io.recancel()` after handling it, in the handler or in a helper
+of the same file that the handler calls.
 
 ```zig
 fn start(io: std.Io) !std.Io.Future(std.Io.Cancelable!void) {

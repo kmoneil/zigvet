@@ -76,6 +76,10 @@
 //! #295): no cancel comes back through it, and the hint would not compile.
 //! One declared in another file is beyond the syntax, and reported.
 //!
+//! A handler calls `recancel` when it calls it itself or calls a function
+//! of the file's own whose body does, one call deep (#313): a helper every
+//! handler in a file shares, `keepCancel(io, err)`.
+//!
 //! And in any function, a wait whose handler returns a value in its place
 //! (#284), a handler of the same shapes:
 //!
@@ -260,6 +264,7 @@ const Rule = struct {
             const capture = if (tree.tokenTag(catch_token + 1) == .pipe) tree.tokenSlice(catch_token + 2) else null;
             const instead = returnedFor(tree, handler, capture, returned.contains(node)) orelse continue;
             if (namesCanceled(tree, handler)) continue;
+            if (try r.rearmsThrough(handler)) continue;
             if (try r.cannotCancel(callee)) continue;
             if (tree.nodeTag(instead) == .error_value) {
                 try r.renamed(node, callee, wait, tree.getNodeSource(instead));
@@ -267,6 +272,26 @@ const Rule = struct {
                 try r.answered(node, handed, callee, tree.getNodeSource(instead));
             }
         }
+    }
+
+    /// Whether `node` calls a function of the file's own whose body calls
+    /// `recancel` (#313): a helper every handler in a file shares, as
+    /// `keepCancel(io, err)` with `if (err == error.Canceled)
+    /// io.recancel();` in it, arms the cancel again as the call written in
+    /// the handler does. One call deep.
+    fn rearmsThrough(r: *Rule, node: Node.Index) Allocator.Error!bool {
+        const tree = r.tree;
+        var buffer: [1]Node.Index = undefined;
+        if (tree.fullCall(&buffer, node)) |call| {
+            if ((try r.fileTypes()).callee(call.ast.fn_expr)) |found| {
+                const fn_decl, _ = found;
+                if (callsRecancel(tree, tree.nodeData(fn_decl).node_and_node[1])) return true;
+            }
+        }
+        var nodes: std.ArrayList(Node.Index) = .empty;
+        try children.append(r.arena, tree, node, &nodes);
+        for (nodes.items) |child| if (try r.rearmsThrough(child)) return true;
+        return false;
     }
 
     /// Whether `callee` names a function of the file's own whose error set,
@@ -492,7 +517,7 @@ const Rule = struct {
         inner.looping = at.looping or isLoop(tree.nodeTag(node));
         if (tree.nodeTag(node) == .@"catch" and !inner.deferred) {
             if (leavesOnCanceled(tree, node)) |leaves| {
-                try r.left(node, leaves, try at.hint(r.arena));
+                if (!try r.rearmsThrough(tree.nodeData(node).node_and_node[1])) try r.left(node, leaves, try at.hint(r.arena));
             } else if (!inner.looping) {
                 try r.dropped(node, try at.hint(r.arena));
             }
@@ -752,6 +777,14 @@ fn namesCanceled(tree: *const Ast, handler: Node.Index) bool {
     return false;
 }
 
+/// Whether `node` holds the name `recancel`: `io.recancel()`.
+fn callsRecancel(tree: *const Ast, node: Node.Index) bool {
+    for (tree.firstToken(node)..tree.lastToken(node) + 1) |token| {
+        if (std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "recancel")) return true;
+    }
+    return false;
+}
+
 /// In `lhs catch |err| handler`, the part of the handler that names
 /// error.Canceled and leaves without it: `if (err == error.Canceled)
 /// return`, or a `switch (err)` prong `error.Canceled => return` or
@@ -762,9 +795,7 @@ fn leavesOnCanceled(tree: *const Ast, node: Node.Index) ?Node.Index {
     if (tree.tokenTag(catch_token + 1) != .pipe) return null;
     const capture = tree.tokenSlice(catch_token + 2);
     const handler = tree.nodeData(node).node_and_node[1];
-    for (tree.firstToken(handler)..tree.lastToken(handler) + 1) |token| {
-        if (std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "recancel")) return null;
-    }
+    if (callsRecancel(tree, handler)) return null;
     var buffer: [2]Node.Index = undefined;
     const statements = tree.blockStatements(&buffer, handler) orelse (&handler)[0..1];
     for (statements) |statement| {

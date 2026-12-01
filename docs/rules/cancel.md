@@ -234,6 +234,28 @@ errors a call can return is otherwise beyond the syntax: an `Io` call is
 known by being passed `io` (or, for `std.http.Client`, by its receiver's
 type), so such a function declared in another file is reported.
 
+A handler calls `recancel` when it calls it itself or calls a function
+the same file declares whose body does
+([#313](https://github.com/kmoneil/zigvet/issues/313)), one call deep:
+
+```zig
+_ = f.client.fetch(.{ .location = .{ .url = u } }) catch |err| switch (err) {
+    error.OutOfMemory => return error.OutOfMemory,
+    else => {
+        keepCancel(f.client.io, err);
+        return error.FetchFailed;
+    },
+};
+
+fn keepCancel(io: std.Io, err: anyerror) void {
+    if (err == error.Canceled) io.recancel();
+}
+```
+
+is not reported, as the handler with the helper's line written in place
+is not: the cancel is armed again, and the task meets it at its next
+wait.
+
 ## Found in real code
 
 Over Zig 0.17.0's standard library and compiler sources and seven
