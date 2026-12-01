@@ -85,7 +85,8 @@ starts, so cancel looks only in a function handed to `async` or
 `concurrent` (`io.concurrent(worker, ...)`, `group.async(io, handle, ...)`),
 or one such a function calls directly, in the same file, and only in its
 loops. Reported there: `catch {}`, `catch |_| {}` or `catch continue` on a
-call passed `io` or a field named `io`, or called on one.
+call passed `io` or a field named `io`, or called on one, or on a method of
+`std.http.Client` that uses the `io` the client holds (below).
 
 And in a function a task calls inside one of its loops, a handler that
 names `error.Canceled` and leaves without it:
@@ -125,6 +126,33 @@ A canceled task that loads the roots is told the file was bad. The set is
 (`const Error = error{ NoRootCertificates };`, then `Error!void`). Let the
 cancel through with `error.Canceled => |e| return e` and add `Canceled` to
 the set.
+
+`std.http.Client` holds its `Io` in a field, so its calls are passed none.
+They are known by the receiver's type instead
+([#304](https://github.com/kmoneil/zigvet/issues/304)): `fetch`,
+`request`, `connect`, `connectTcp`, `connectTcpOptions`, `connectUnix`,
+`connectProxied` or `initDefaultProxies`, each of whose error sets holds
+`error.Canceled`, called on a value the file declares as a
+`std.http.Client` or a pointer to one. That is a parameter, a field of a
+struct the file declares, or a local with the type written
+(`var client: std.http.Client = .{ ... }`), by the name `std.http.Client`
+or one the file gives it (`const Client = std.http.Client;`,
+`const http = std.http;`).
+
+```zig
+fn get(client: *std.http.Client, body: *Io.Writer, url: []const u8) FetchError!std.http.Status {
+    const res = client.fetch(.{ .location = .{ .url = url }, .response_writer = body }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.FetchFailed,
+    };
+    return res.status;
+}
+```
+
+With `const FetchError = error{ OutOfMemory, FetchFailed };`, a task
+canceled in the fetch is told the fetch failed. A client whose type the
+file does not write (`var client = makeClient();`), or declares in another
+file, is beyond the syntax.
 
 And in any function, a wait whose handler returns a value in its place
 ([#284](https://github.com/kmoneil/zigvet/issues/284)), in the same
@@ -185,8 +213,8 @@ out without `error.Canceled`
 `const ConnectError = error{ ConnectionRefused, ConnectionTimedOut };`:
 no cancel comes back through it, and the hint would not compile. Which
 errors a call can return is otherwise beyond the syntax: an `Io` call is
-known by being passed `io`, so such a function declared in another file
-is reported.
+known by being passed `io` (or, for `std.http.Client`, by its receiver's
+type), so such a function declared in another file is reported.
 
 ## Found in real code
 

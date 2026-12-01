@@ -116,3 +116,7 @@ file src/cancel.zig
 == a callee of the file's own whose written-out set has no Canceled (#295)
 -            if (try r.cannotCancel(callee)) continue;
 +            if (false and try r.cannotCancel(callee)) continue;
+
+== a Client only std's: a name's path ends at std (#304)
+-            if (path.len == 1 and isName(tree, node, "std")) return true;
++            if (path.len == 1) return true;

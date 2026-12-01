@@ -685,7 +685,10 @@ or one it calls. `error.Canceled` comes once, so the task runs on, and
 whoever cancels it waits for good. And in any function, a wait (`sleep`,
 `wait`, `waitTimeout`, `lock`) under `catch return error.X`, which hands
 the cancel on under another name, and any `Io` call so handled in a
-function whose error set is written out without `error.Canceled`. And a
+function whose error set is written out without `error.Canceled`. A
+`std.http.Client` method that uses the client's own `io` (`fetch`,
+`request`, `connect...`) counts as an `Io` call when the file writes the
+receiver's type. And a
 wait under `catch return false` (`null`, `0`, an enum tag), which answers
 as though the wait had finished and spends the cancel: call
 `io.recancel()` in the handler when the result has no room for an error.
