@@ -815,6 +815,7 @@ test {
     _ = @import("gone.zig");
     _ = @import("capped.zig");
     _ = @import("lenient.zig");
+    _ = @import("unclosed.zig");
     _ = @import("leak.zig");
     _ = @import("owner.zig");
     _ = @import("refill.zig");

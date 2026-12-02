@@ -75,6 +75,7 @@ first trips its rule, and the fix reports nothing.
   with no `defer`.
 - leak: a local released by hand later, with something that can fail in
   between and no `defer`.
+- unclosed: a file or directory opened, never closed.
 - orphan: an allocation made in the arguments of a call that can fail, or
   in an initializer before another, with no name to free it by.
 - cancel: an `Io` call's error dropped in a task's loop, so whoever
@@ -648,6 +649,42 @@ fn insert(conn: *Conn, rows: []const Row) !void {
     var stmt = try conn.prepare("insert into t values (?)");
     defer stmt.finalize();
     for (rows) |row| try stmt.bind(row);
+}
+```
+
+### unclosed
+
+A file or directory opened into a local (`openFile`, `createFile`,
+`openDir`, `createDirPathOpen`, or an `...Absolute` one) and never
+closed, returned, stored or handed to a call. Each call, or each turn of
+a loop, leaks a descriptor; once enough are open, an open somewhere else
+fails with `error.ProcessFdQuotaExceeded`. A reader, writer, iterator or
+walker made from it is followed too: a walker's `deinit` leaves the
+directory open. A file locked with `lock`, `tryLock` or a `.lock` option
+is left out, as its lock lasts while it is open.
+
+```zig
+fn totalSize(io: std.Io, dir: std.Io.Dir, names: []const []const u8) !u64 {
+    var total: u64 = 0;
+    for (names) |name| {
+        const file = try dir.openFile(io, name, .{});
+        total += try file.length(io);
+    }
+    return total;
+}
+```
+
+`defer` the close straight after the open.
+
+```zig
+fn totalSize(io: std.Io, dir: std.Io.Dir, names: []const []const u8) !u64 {
+    var total: u64 = 0;
+    for (names) |name| {
+        const file = try dir.openFile(io, name, .{});
+        defer file.close(io);
+        total += try file.length(io);
+    }
+    return total;
 }
 ```
 

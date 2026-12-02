@@ -88,7 +88,7 @@ page shows them all with what goes wrong.
   [refill](rules/refill.md), [owner](rules/owner.md), [kept](rules/kept.md),
   [handed](rules/handed.md), [torn](rules/torn.md), [twice](rules/twice.md),
   [sweep](rules/sweep.md), [unlock](rules/unlock.md), [leak](rules/leak.md),
-  [orphan](rules/orphan.md)
+  [unclosed](rules/unclosed.md), [orphan](rules/orphan.md)
 - **Errors swallowed:** [cancel](rules/cancel.md), [fit](rules/fit.md)
 - **Silently wrong results:** [alias](rules/alias.md),
   [flush](rules/flush.md), [positional](rules/positional.md),

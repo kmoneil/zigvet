@@ -1,0 +1,48 @@
+# unclosed's guards (#319): each what keeps a report out, and the edit
+# that takes it away. Run with scripts/guardcheck.sh; with any one of them
+# gone, a test must fail.
+file src/unclosed.zig
+
+== only what one of the openers made
+-    return if (isOneOf(method, &openers)) node else null;
++    return if (method.len > 0) node else null;
+
+== a path and options, as std's openers take
+-    if (call.ast.params.len < 2) return null;
++    if (call.ast.params.len < 0) return null;
+
+== a file its opener locks
+-            if (locksOnOpen(tree, call)) continue;
++            if (false and locksOnOpen(tree, call)) continue;
+
+== a lock of .none is no lock
+-            return !std.mem.eql(u8, tree.getNodeSource(field), ".none");
++            return true;
+
+== closed or handed on after it
+-            if (try settled(arena, tree, parents, nodes.items, name)) continue;
++            if (false and try settled(arena, tree, parents, nodes.items, name)) continue;
+
+== a close or a lock on the handle itself
+-        if (kind == .handle and (isRelease(field) or isOneOf(field, &lockers))) return .{ .ends = .closed };
++        if (kind == .handle and isOneOf(field, &lockers)) return .{ .ends = .closed };
+
+== a lock on the handle
+-        if (kind == .handle and (isRelease(field) or isOneOf(field, &lockers))) return .{ .ends = .closed };
++        if (kind == .handle and isRelease(field)) return .{ .ends = .closed };
+
+== a value made from it, handed on
+-        if (isOneOf(field, &makers)) return .{ .up = .{ .node = call, .kind = .made } };
++        if (false and isOneOf(field, &makers)) return .{ .up = .{ .node = call, .kind = .made } };
+
+== a field holding the handle, closed or handed on
+-    if (isOneOf(field, &holders)) return .{ .up = .{ .node = access, .kind = .handle } };
++    if (false and isOneOf(field, &holders)) return .{ .up = .{ .node = access, .kind = .handle } };
+
+== a local it is copied into, followed
+-            return .{ .ends = .{ .local = .{ .name = tree.tokenSlice(decl.ast.mut_token + 1), .kind = kind } } };
++            return .{ .ends = .lets_go };
+
+== anything else hands it on
+-        else => .{ .ends = .handed },
++        else => .{ .ends = .lets_go },

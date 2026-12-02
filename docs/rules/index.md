@@ -24,8 +24,8 @@ found in real code.
 ## Error paths: double frees, leaks, held locks
 
 These go wrong when something fails part way, the path tests seldom take.
-One needs no failure: twice, for a release written out under a plain
-`defer`.
+Two need no failure: twice, for a release written out under a plain
+`defer`, and unclosed, for a file never closed at all.
 
 | Rule | Catches | What goes wrong |
 |---|---|---|
@@ -38,6 +38,7 @@ One needs no failure: twice, for a release written out under a plain
 | [sweep](sweep.md) | A loop that frees what a list holds, can fail part way, and empties the list only after it | The list still holds what was freed |
 | [unlock](unlock.md) | A lock taken, then something that can fail before the unlock, with no `defer` | The lock stays held, and the next `lock` waits for good |
 | [leak](leak.md) | A local released by hand later in its block, with something that can fail between | The release never runs |
+| [unclosed](unclosed.md) | A file or directory opened into a local and never closed, returned, stored or handed to a call (`const file = try dir.openFile(io, name, .{});` in a loop) | Each call leaks a descriptor, and once enough are open an open somewhere else fails with `error.ProcessFdQuotaExceeded` |
 | [orphan](orphan.md) | An allocation made in the arguments of a call that can fail (`try list.append(gpa, try gpa.dupe(u8, s))`), or in an initializer with a failure after it (`.{ .a = try gpa.dupe(u8, x), .b = try gpa.dupe(u8, y) }`) | When what follows fails nothing has a name for it, and an `errdefer` after the initializer never runs: the copy leaks, and a thread spawned that way is left neither joined nor detached |
 
 ## Errors swallowed
