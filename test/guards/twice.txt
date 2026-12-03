@@ -23,18 +23,6 @@ file src/twice.zig
 -    if (closesQueue(t, fn_expr)) return true;
 +    if (false and closesQueue(t, fn_expr)) return true;
 
-== a local that names a type
--    if (tree.fullContainerDecl(&buffer, made) != null) return made;
-+    if (false and tree.fullContainerDecl(&buffer, made) != null) return made;
-
-== the type a function of the file is declared to return
--    return t.containerOf(returned(tree, fn_decl) orelse return null, 0);
-+    return t.containerOf(returned(tree, fn_decl) orelse return null, 9);
-
-== the type behind an error union's error set
--    if (tree.nodeTag(return_type) == .error_union) return tree.nodeData(return_type).node_and_node[1];
-+    if (false and tree.nodeTag(return_type) == .error_union) return tree.nodeData(return_type).node_and_node[1];
-
 == a function another file checked declares that stores to what it frees
 -            .place => |place| if (e.declared(place)) |f| return f.clears,
 +            .place => |place| if (e.declared(place)) |f| return f.clears and false,
@@ -114,3 +102,18 @@ file src/twice.zig
 == a continue of a labeled switch, not followed
 -            .@"break", .@"continue" => return if (grow.jumpTarget(tree, t.parents, statement)) |target| .{ .jumps = target } else .spared,
 +            .@"break", .@"continue" => return if (grow.jumpTarget(tree, t.parents, statement)) |target| .{ .jumps = target } else .goes_on,
+
+# The receiver lookup twice shares with owner, in src/types.zig since #224.
+file src/types.zig
+
+== a local that names a type
+-        if (tree.fullContainerDecl(&buffer, value) != null) return .{ memberFn(tree, value, name) orelse return null, 0 };
++        if (false and tree.fullContainerDecl(&buffer, value) != null) return .{ memberFn(tree, value, name) orelse return null, 0 };
+
+== the type a function of the file is declared to return
+-        return t.containerOf(pointee(tree, type_expr) orelse type_expr, 0);
++        return t.containerOf(pointee(tree, type_expr) orelse type_expr, 9);
+
+== the type behind an error union's error set
+-    if (tree.nodeTag(return_type) == .error_union) return tree.nodeData(return_type).node_and_node[1];
++    if (false and tree.nodeTag(return_type) == .error_union) return tree.nodeData(return_type).node_and_node[1];
