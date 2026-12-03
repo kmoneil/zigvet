@@ -1,11 +1,15 @@
-# lenient's guards (#312): each what keeps a report out, and the edit that
+# lenient's guards (#312, #332): each what keeps a report out, and the edit that
 # takes it away. Run with scripts/guardcheck.sh; with any one of them
 # gone, a test must fail.
 file src/lenient.zig
 
-== a Content-Length only: text, an if, a prong, a name or a function that says it
--        if (!contentLength(t.?, node, text, function)) continue;
-+        if (false and !contentLength(t.?, node, text, function)) continue;
+== a Content-Length or a chunk size only: text, an if, a prong, a name or a function that says it
+-        const field = try fieldOf(arena, t.?, node, text, call.ast.params[2], function) orelse continue;
++        const field = try fieldOf(arena, t.?, node, text, call.ast.params[2], function) orelse Field.content_length;
+
+== a chunk size in base 16 alone
+-    if (base16(t.tree, base) and try reads(arena, t, call, text, function, .chunk_size)) return .chunk_size;
++    if ((base16(t.tree, base) or true) and try reads(arena, t, call, text, function, .chunk_size)) return .chunk_size;
 
 == digits checked before the call
 -        if (checked(tree, tree.getNodeSource(text), function, tree.firstToken(node))) continue;
@@ -14,6 +18,22 @@ file src/lenient.zig
 == only before the call
 -        if (tree.firstToken(node) < tree.firstToken(body) or tree.firstToken(node) >= before) continue;
 +        if (tree.firstToken(node) < tree.firstToken(body) or before == 0) continue;
+
+== isHex, as well as isDigit
+-        for ([_][]const u8{ "isDigit", "isHex", "'0'", "'9'" }) |word| if (std.mem.eql(u8, s, word)) return true;
++        for ([_][]const u8{ "isDigit", "'0'", "'9'" }) |word| if (std.mem.eql(u8, s, word)) return true;
+
+== a helper whose name says hex, as well as digits
+-    return std.mem.find(u8, low, "digit") != null or std.mem.find(u8, low, "hex") != null;
++    return std.mem.find(u8, low, "digit") != null;
+
+== a set of digits holds hex digits alone
+-        if (!std.ascii.isHex(c)) return false;
++        if (false) return false;
+
+== a set of digits holds every decimal digit
+-    return seen == std.math.maxInt(u10);
++    return true;
 
 == a for over the same text
 -            if (std.mem.eql(u8, tree.getNodeSource(input), text) and testsDigits(tree, loop.ast.then_expr)) return true;
@@ -24,9 +44,13 @@ file src/lenient.zig
 +    return digits;
 
 == an if's then branch, not its else
--        return child == full.ast.then_expr and namesHeader(tree, full.ast.cond_expr);
-+        return namesHeader(tree, full.ast.cond_expr);
+-        return child == full.ast.then_expr and namesHeader(tree, full.ast.cond_expr, header(field));
++        return namesHeader(tree, full.ast.cond_expr, header(field));
 
-== "content-length" alone, not another header
--        if (std.ascii.eqlIgnoreCase(tree.tokenSlice(@intCast(token)), "\"content-length\"")) return true;
-+        return true;
+== the header's own name, not another header
+-    if (inner.len < name.len or !std.ascii.eqlIgnoreCase(inner[0..name.len], name)) return false;
++    if (inner.len < name.len) return false;
+
+== the name alone, or before a colon and spaces
+-    return rest[0] == ':' and std.mem.trimEnd(u8, rest[1..], " ").len == 0;
++    return true;

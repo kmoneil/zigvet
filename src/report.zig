@@ -493,6 +493,15 @@ pub const Finding = struct {
         callee: []const u8,
         /// The text it reads, as written: `header_value`.
         text: []const u8,
+        /// What the text is, by the name that says so.
+        field: Field,
+
+        pub const Field = enum {
+            /// Digits alone (RFC 9110).
+            content_length,
+            /// Hex digits alone, read in base 16 (RFC 9112).
+            chunk_size,
+        };
     };
 
     pub const Unclosed = struct {
@@ -679,7 +688,10 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .nameless => |n| try writeNameless(w, n),
         .gone => |g| try w.print("`{s}` reads through `{s}` after `{s}` on line {d} released it: Debug's allocator writes over freed memory or unmaps it, and a release build reads whatever was put there since", .{ g.read, g.place, g.release, g.line }),
         .capped => |c| try writeCapped(w, c),
-        .lenient => |l| try w.print("`{s}` reads `{s}`, a Content-Length, and takes `+5`, `0_5` and `-0` as well as digits, where it is digits alone (RFC 9110): a reader that refuses them or reads them otherwise, a proxy in front of an HTTP server, frames the same bytes as another message", .{ l.callee, l.text }),
+        .lenient => |l| switch (l.field) {
+            .content_length => try w.print("`{s}` reads `{s}`, a Content-Length, and takes `+5`, `0_5` and `-0` as well as digits, where it is digits alone (RFC 9110): a reader that refuses them or reads them otherwise, a proxy in front of an HTTP server, frames the same bytes as another message", .{ l.callee, l.text }),
+            .chunk_size => try w.print("`{s}` reads `{s}`, a chunk size, and takes `+5`, `0_5` and `-0` as well as hex digits, where it is hex digits alone (RFC 9112): a reader that refuses them or reads them otherwise, a proxy in front of an HTTP server, frames the same bytes as another message", .{ l.callee, l.text }),
+        },
         .unclosed => |u| try w.print("`{s}` is opened with `{s}` and never closed, returned, stored or handed on: {s} leaks a descriptor, and once enough are open an open fails with `error.ProcessFdQuotaExceeded`, far from here", .{ u.local, u.opener, if (u.looped) "each turn of the loop" else "each call" }),
         .remainder => |r| try w.print("`{s}` is `@mod({s}, {s})` by hand, and its product overflows for `{s}` near its type's minimum, where `@mod` gives the answer: a panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast", .{ r.expression, r.dividend, r.divisor, r.dividend }),
         .allow => |a| switch (a) {

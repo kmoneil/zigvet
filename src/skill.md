@@ -1221,8 +1221,11 @@ that it is digits first. Base-10 `parseInt` takes `+5`, `0_5` and `-0`;
 RFC 9110 has Content-Length as digits alone, and RFC 9112 has a
 recipient refuse anything else. A proxy in front that reads the same
 bytes otherwise frames another message: request smuggling. Known by
-name: a `"content-length"` literal in the text or an `if` around it, or
-a result stored in a name, or a function so named, that says it.
+name: a `"content-length"` literal (or `"Content-Length: "`) in the text,
+in a local the text uses (`head[at + cl.len ..]`), or in an `if` around
+it, or a result stored in a name, or a function so named, that says it.
+A chunk size read in base 16 the same way (`fn chunkSize`, `chunk_size`,
+an `if` on `"transfer-encoding"`), checked with `std.ascii.isHex`.
 
 ```zig
 pub fn contentLength(value: []const u8) ?u64 {
