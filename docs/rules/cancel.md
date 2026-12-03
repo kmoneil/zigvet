@@ -152,8 +152,9 @@ They are known by the receiver's type instead
 `connectProxied` or `initDefaultProxies`, each of whose error sets holds
 `error.Canceled`, called on a value the file declares as a
 `std.http.Client` or a pointer to one. That is a parameter, a field of a
-struct the file declares, or a local with the type written
-(`var client: std.http.Client = .{ ... }`), by the name `std.http.Client`
+struct the file declares, a local with the type written
+(`var client: std.http.Client = .{ ... }`), or a local copied from one of
+these (`const client = app.client;`), by the name `std.http.Client`
 or one the file gives it (`const Client = std.http.Client;`,
 `const http = std.http;`).
 

@@ -165,11 +165,11 @@ pub const Types = struct {
     /// The type the file writes for what `use`, an identifier, names: found
     /// by walking out from it, as Zig allows no shadowing. A local's
     /// annotation, or with none the type its initializer writes
-    /// (`const img = Image{ ... };`), a parameter's type, a container-level
-    /// variable's annotation, or what a capture is taken from: an element
-    /// of a `for` loop's input, the payload of an `if` or `while` on an
-    /// optional or error union, or a union's field for a `switch` prong on
-    /// one tag.
+    /// (`const img = Image{ ... };`) or copies (`var reply = last;`), a
+    /// parameter's type, a container-level variable's annotation, or what a
+    /// capture is taken from: an element of a `for` loop's input, the
+    /// payload of an `if` or `while` on an optional or error union, or a
+    /// union's field for a `switch` prong on one tag.
     pub fn bindingType(t: Types, use: Node.Index, depth: u8) ?Node.Index {
         const tree = t.tree;
         const name = tree.tokenSlice(tree.nodeMainToken(use));
@@ -181,7 +181,7 @@ pub const Types = struct {
         }) {
             switch (tree.nodeTag(parent)) {
                 .block, .block_semicolon, .block_two, .block_two_semicolon => {
-                    if (t.localBefore(parent, child, name)) |decl| return decl.ast.type_node.unwrap() orelse initType(tree, decl);
+                    if (t.localBefore(parent, child, name)) |decl| return decl.ast.type_node.unwrap() orelse t.initType(decl, depth);
                 },
                 .for_simple, .@"for" => {
                     const full = tree.fullFor(parent).?;
@@ -264,6 +264,18 @@ pub const Types = struct {
         return null;
     }
 
+    /// The type a local's initializer writes, for a declaration that writes
+    /// none: `Image` of `const img = Image{ .pixels = pixels };`, or the
+    /// type of the name or field it copies, `anyerror!Reply` of
+    /// `var reply = last;` with `last: anyerror!Reply`.
+    fn initType(t: Types, decl: Ast.full.VarDecl, depth: u8) ?Node.Index {
+        const tree = t.tree;
+        const value = decl.ast.init_node.unwrap() orelse return null;
+        var buffer: [2]Node.Index = undefined;
+        if (tree.fullStructInit(&buffer, value)) |struct_init| return struct_init.ast.type_expr.unwrap();
+        return t.typeOf(value, depth + 1);
+    }
+
     /// The local `name` declared in `block` before its statement `child`.
     fn localBefore(t: Types, block: Node.Index, child: Node.Index, name: []const u8) ?Ast.full.VarDecl {
         const tree = t.tree;
@@ -288,15 +300,6 @@ pub const Types = struct {
         };
     }
 };
-
-/// The type a local's initializer writes, for a declaration that writes
-/// none: `Image` of `const img = Image{ .pixels = pixels };`.
-fn initType(tree: *const Ast, decl: Ast.full.VarDecl) ?Node.Index {
-    const init = decl.ast.init_node.unwrap() orelse return null;
-    var buffer: [2]Node.Index = undefined;
-    const struct_init = tree.fullStructInit(&buffer, init) orelse return null;
-    return struct_init.ast.type_expr.unwrap();
-}
 
 /// The type `fn_decl` is declared to return, without the error set of an
 /// error union: `Store` of `!Store` and of `Allocator.Error!Store`.

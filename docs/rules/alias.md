@@ -70,7 +70,10 @@ initializer of one field into a place whose type the file does not show,
 such as a type from another file or a local set from a call, which is
 taken for a union. Then only a read of the whole place is reported. A
 struct given one field could be reported there too, but of the 3,050 such
-initializers in Zig 0.17.0's sources and twenty-six projects, none was.
+initializers in Zig 0.17.0's sources and twenty-six projects, none was. A
+local copied from a name or a field whose type the file shows has that type
+(`var reply = last;` with `last: anyerror!Reply`,
+[#327](https://github.com/kmoneil/zigvet/issues/327)).
 
 A test of whether the place is null, made in its own initializer
 (`label == null`, `label != null`, `label orelse d`, `if (label) |l|`,
