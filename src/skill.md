@@ -1225,7 +1225,11 @@ name: a `"content-length"` literal (or `"Content-Length: "`) in the text,
 in a local the text uses (`head[at + cl.len ..]`), or in an `if` around
 it, or a result stored in a name, or a function so named, that says it.
 A chunk size read in base 16 the same way (`fn chunkSize`, `chunk_size`,
-an `if` on `"transfer-encoding"`), checked with `std.ascii.isHex`.
+an `if` on `"transfer-encoding"`), checked with `std.ascii.isHex`. And a
+percent-escape (`s[i + 1 .. i + 3]`, base 16, after `s[i] == '%'` or a
+search for `'%'`) or an XML character reference (`name[1..]` after `'#'`,
+`name[2..]` after `'#'` and `'x'`): decode each digit with
+`std.fmt.charToDigit`, which takes a digit alone.
 
 ```zig
 pub fn contentLength(value: []const u8) ?u64 {

@@ -495,12 +495,22 @@ pub const Finding = struct {
         text: []const u8,
         /// What the text is, by the name that says so.
         field: Field,
+        /// Whether the call takes a sign, as `parseInt` does: then `+5` and
+        /// `-0` get through as well as `0_5`, which `parseUnsigned` also
+        /// takes.
+        signed: bool,
 
         pub const Field = enum {
             /// Digits alone (RFC 9110).
             content_length,
             /// Hex digits alone, read in base 16 (RFC 9112).
             chunk_size,
+            /// Two hex digits after `%` (RFC 3986).
+            percent_escape,
+            /// Digits alone after `&#` (XML 1.0).
+            char_ref,
+            /// Hex digits alone after `&#x` (XML 1.0).
+            hex_char_ref,
         };
     };
 
@@ -597,6 +607,45 @@ pub fn write(w: *Writer, path: []const u8, loc: Ast.Location, finding: Finding) 
     try w.print("\n    hint: {s}\n", .{finding.hint});
 }
 
+/// What a lenient call takes beyond digits, for its field, unsigned and
+/// signed (`parseUnsigned` takes a `_` between digits, `parseInt` a sign
+/// too), what one of them reads as, and what the message calls them.
+const LenientForms = struct { taken: []const u8, example: []const u8, them: []const u8 };
+
+const lenient_forms = forms: {
+    var table: [@typeInfo(Finding.Lenient.Field).@"enum".field_names.len][2]LenientForms = undefined;
+    table[@backingInt(Finding.Lenient.Field.content_length)] = .{
+        .{ .taken = "`0_5`", .example = "", .them = "it" },
+        .{ .taken = "`+5`, `0_5` and `-0`", .example = "", .them = "them" },
+    };
+    table[@backingInt(Finding.Lenient.Field.chunk_size)] = table[@backingInt(Finding.Lenient.Field.content_length)];
+    table[@backingInt(Finding.Lenient.Field.percent_escape)] = .{
+        .{ .taken = "`+5` and `-0`", .example = "`%+5` reads as byte 5 and `%-0` as a NUL", .them = "them" },
+        .{ .taken = "`+5` and `-0`", .example = "`%+5` reads as byte 5 and `%-0` as a NUL", .them = "them" },
+    };
+    table[@backingInt(Finding.Lenient.Field.char_ref)] = .{
+        .{ .taken = "`0_65`", .example = "`&#0_65;` reads as `A`", .them = "it" },
+        .{ .taken = "`+65`, `0_65` and `-0`", .example = "`&#+65;` reads as `A` and `&#-0;` as a NUL", .them = "them" },
+    };
+    table[@backingInt(Finding.Lenient.Field.hex_char_ref)] = .{
+        .{ .taken = "`4_1`", .example = "`&#x4_1;` reads as `A`", .them = "it" },
+        .{ .taken = "`+41`, `4_1` and `-0`", .example = "`&#x+41;` reads as `A` and `&#x-0;` as a NUL", .them = "them" },
+    };
+    break :forms table;
+};
+
+/// A lenient finding's message.
+fn writeLenient(w: *Writer, l: Finding.Lenient) Writer.Error!void {
+    const f = lenient_forms[@backingInt(l.field)][@intFromBool(l.signed)];
+    switch (l.field) {
+        .content_length => try w.print("`{s}` reads `{s}`, a Content-Length, and takes {s} as well as digits, where it is digits alone (RFC 9110): a reader that refuses {s} or reads {s} otherwise, a proxy in front of an HTTP server, frames the same bytes as another message", .{ l.callee, l.text, f.taken, f.them, f.them }),
+        .chunk_size => try w.print("`{s}` reads `{s}`, a chunk size, and takes {s} as well as hex digits, where it is hex digits alone (RFC 9112): a reader that refuses {s} or reads {s} otherwise, a proxy in front of an HTTP server, frames the same bytes as another message", .{ l.callee, l.text, f.taken, f.them, f.them }),
+        .percent_escape => try w.print("`{s}` reads `{s}`, a percent-escape, and takes {s} as well as two hex digits, where it is two hex digits alone (RFC 3986): {s}, where a URL reader that refuses {s} reads the name, password or path otherwise", .{ l.callee, l.text, f.taken, f.example, f.them }),
+        .char_ref => try w.print("`{s}` reads `{s}`, a character reference, and takes {s} as well as digits, where it is digits alone (XML 1.0): {s}, where a parser that refuses {s}, as XML has it, reads the document otherwise", .{ l.callee, l.text, f.taken, f.example, f.them }),
+        .hex_char_ref => try w.print("`{s}` reads `{s}`, a character reference, and takes {s} as well as hex digits, where it is hex digits alone (XML 1.0): {s}, where a parser that refuses {s}, as XML has it, reads the document otherwise", .{ l.callee, l.text, f.taken, f.example, f.them }),
+    }
+}
+
 /// The message alone: no location, rule name or hint.
 pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
     switch (finding.detail) {
@@ -688,10 +737,7 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .nameless => |n| try writeNameless(w, n),
         .gone => |g| try w.print("`{s}` reads through `{s}` after `{s}` on line {d} released it: Debug's allocator writes over freed memory or unmaps it, and a release build reads whatever was put there since", .{ g.read, g.place, g.release, g.line }),
         .capped => |c| try writeCapped(w, c),
-        .lenient => |l| switch (l.field) {
-            .content_length => try w.print("`{s}` reads `{s}`, a Content-Length, and takes `+5`, `0_5` and `-0` as well as digits, where it is digits alone (RFC 9110): a reader that refuses them or reads them otherwise, a proxy in front of an HTTP server, frames the same bytes as another message", .{ l.callee, l.text }),
-            .chunk_size => try w.print("`{s}` reads `{s}`, a chunk size, and takes `+5`, `0_5` and `-0` as well as hex digits, where it is hex digits alone (RFC 9112): a reader that refuses them or reads them otherwise, a proxy in front of an HTTP server, frames the same bytes as another message", .{ l.callee, l.text }),
-        },
+        .lenient => |l| try writeLenient(w, l),
         .unclosed => |u| try w.print("`{s}` is opened with `{s}` and never closed, returned, stored or handed on: {s} leaks a descriptor, and once enough are open an open fails with `error.ProcessFdQuotaExceeded`, far from here", .{ u.local, u.opener, if (u.looped) "each turn of the loop" else "each call" }),
         .remainder => |r| try w.print("`{s}` is `@mod({s}, {s})` by hand, and its product overflows for `{s}` near its type's minimum, where `@mod` gives the answer: a panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast", .{ r.expression, r.dividend, r.divisor, r.dividend }),
         .allow => |a| switch (a) {
