@@ -5,8 +5,8 @@ parent: Rules
 
 # lenient
 
-A Content-Length read with `parseInt`, which takes more than the digits
-HTTP allows.
+A Content-Length or a chunk size read with `parseInt`, which takes more
+than the digits HTTP allows.
 
 ```zig
 } else if (std.ascii.eqlIgnoreCase(header_name, "content-length")) {
@@ -35,6 +35,15 @@ for (header_value) |c| if (!std.ascii.isDigit(c)) return error.InvalidContentLen
 or `std.mem.findNone(u8, header_value, "0123456789") != null`, with an
 empty value refused too.
 
+A chunk size of a chunked body is the same in base 16: RFC 9112 has it as
+`1*HEXDIG`, and `parseInt(usize, line, 16)` takes `+5`, `0_5` and `-0` as
+5, 5 and 0, so a reader that refuses them ends the body somewhere else.
+Its fix checks for hex digits:
+
+```zig
+for (size_line) |c| if (!std.ascii.isHex(c)) return error.InvalidChunkSize;
+```
+
 ## What lenient reports
 
 A call named `parseInt` or `parseUnsigned`, through any namespace, with
@@ -42,22 +51,38 @@ three arguments, that reads a Content-Length, known by name since nothing
 else in the syntax says what text is:
 
 - its text holds a string literal `"content-length"`, in any case
-  (`res.header("Content-Length").?`), or is a local made from one;
+  (`res.header("Content-Length").?`), or as a head writes it, after a
+  line break and before a colon and spaces (`"\r\nContent-Length: "`); or
+  a name of a local made from one: `v` of
+  `const v = res.header("Content-Length").?`, or `cl` of
+  `head[at + cl.len .. end]`, a value sliced where its name was found
+  ([#332](https://github.com/kmoneil/zigvet/issues/332));
 - it is in the `then` branch of an `if` whose condition holds one
-  (`eqlIgnoreCase(name, "content-length")`), or in a `switch` prong that
-  names it;
+  (`eqlIgnoreCase(name, "content-length")`,
+  `startsWithIgnoreCase(line, "content-length:")`), or in a `switch`
+  prong that names it;
 - its result is stored in a name that says it, in any case and with `_`
   left out (`content_length = ...`, `.contentLength = ...`,
   `const content_length = ...`), or the function it is in is named so
   (`fn parseContentLength(v: []const u8)`).
 
+The same call with base `16` reads a chunk size when it is in the `then`
+branch of an `if` whose condition holds `"transfer-encoding"`
+(`if (res.header("transfer-encoding")) |te| { ... }`), when its result is
+stored in a name that says so (`chunk_size`, `chunk_length`,
+`chunkedLength`), or when the function it is in is named so
+(`fn chunkSize(line: []const u8)`) (#332).
+
 Not reported:
 
 - text the function checks is digits before the call, the same tokens:
-  a `for` over it whose body calls `isDigit` or compares with `'0'` or
-  `'9'`, or a call with it as an argument whose name says digits
-  (`allDigits(v)`) or that is also passed `"0123456789"`
-  (`std.mem.findNone(u8, v, "0123456789")`);
+  a `for` over it whose body calls `isDigit` or `isHex`, or compares with
+  `'0'` or `'9'`, or a call with it as an argument whose name says digits
+  or hex (`allDigits(v)`, `allHex(v)`) or that is also passed a set of
+  digits, every decimal digit and hex digits alone
+  (`std.mem.findNone(u8, v, "0123456789")`, `"0123456789abcdefABCDEF"`);
+- a chunk size's name on a call in another base: base 10 is not a chunk
+  size's;
 - a call in a test block;
 - any other text. A base-10 `parseInt` of an unsigned type is in 700
   places over the corpus below, and most read a command-line flag, a
@@ -74,7 +99,9 @@ path:line:col: lenient: `<callee>` reads `<text>`, a Content-Length, and takes `
 ```
 
 When the text is not a name (`r.header("Content-Length") orelse "0"`),
-the hint says to take it into a local first.
+the hint says to take it into a local first. A chunk size's report says
+"a chunk size" and "hex digits" (RFC 9112), and its hint checks with
+`std.ascii.isHex` and returns `error.InvalidChunkSize`.
 
 ## Found in real code
 
@@ -97,5 +124,14 @@ an S3 client's `HEAD` size and a cloud storage download's total, and
 test proxies, a fake server and a benchmark that read the header the
 same way. The application code's own HTTP server and client already check
 for digits first.
+
+The chunk size and the value sliced where its name was found came from
+fixing those: [#332](https://github.com/kmoneil/zigvet/issues/332) found
+four more of the kind in the same application's tests and benchmark,
+three chunk sizes and one Content-Length read after `cl.len`, all since
+fixed. Over the public projects they add two, both in test code: a
+language server's dummy LSP peer that reads `Content-Length` after
+`"content-length:"`, and an HTTP server library's test helper that
+decodes its own chunked responses. Nothing in Zig's standard library.
 
 [All rules](index.md)
