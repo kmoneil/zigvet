@@ -33,14 +33,14 @@ file src/alias.zig
 -    return tree.tokenTag(main) == .keyword_union and tree.tokenTag(main + 1) == .l_paren;
 +    return tree.tokenTag(main) == .keyword_union;
 
-== an optional the file does not declare is read only by a test of whether it is null
+== an optional or error union the file does not declare is read only by a test of its mark
 -            if (!h.declared) return false;
 +            if (false and !h.declared) return false;
 
-== a field of the place, tested for null, is not the place
--    for (stored) |s| if (s == .header and s.header.field == null and read.eql(s.header.place)) return s;
-+    for (stored) |s| if (s == .header and s.header.field == null and read.inside(s.header.place)) return s;
+== a field of the place, tested for null or an error, is not the place
+-    for (stored) |s| if (s == .header and s.header.field == null and s.header.mark == mark and read.eql(s.header.place)) return s;
++    for (stored) |s| if (s == .header and s.header.field == null and s.header.mark == mark and read.inside(s.header.place)) return s;
 
-== the place a null test reads is reported once
--            if (tested != null and child == tested.?) continue;
-+            if (false and tested != null and child == tested.?) continue;
+== the place a test of a mark reads is reported once
+-            if (tests != null and child == tests.?.operand) continue;
++            if (false and tests != null and child == tests.?.operand) continue;
