@@ -64,8 +64,9 @@ the shape of every std format call (`bufPrint`, `print`, `std.log.info`,
 name (`{1t}`, `{[code]t}`). The file writes the type of `x` as:
 
 - a parameter's type (`code: Code`), a local's annotation
-  (`const c: Code = @enumFromInt(n);`), or a field of a struct the file
-  declares (`f.code` of `f: Frame`);
+  (`const c: Code = @enumFromInt(n);`), a field of a struct the file
+  declares (`f.code` of `f: Frame`), or a local copied from one of these
+  (`const c = f.code;`);
 - `T` of `@as(T, ...)`;
 - `@This()` or the enum's own name, inside its methods
   (`fn label(self: Code) []const u8 { return @tagName(self); }`).
