@@ -72,6 +72,22 @@ place is reported. A struct given one field could be reported there too,
 but of the 3,050 such initializers in Zig 0.17.0's sources and twenty-six
 projects, none was.
 
+A test of whether the place is null, made in its own initializer
+(`label == null`, `label != null`, `label orelse d`, `if (label) |l|`,
+`while (label) |l|`), is reported whatever the file declares, as only an
+optional can be tested so (an error union's `if` needs `else |e|`), and
+the test always finds a value:
+
+```zig
+var label = first;
+if (label == null) label = .{ .text = other, .wrap = if (label) |l| l.wrap else null };
+```
+
+Here `label` is null, so the `if` should give `null`; it takes the other
+branch and reads a `wrap` nothing has written. The parser this came from
+passed its tests in Debug and failed them in ReleaseSafe (#322). Measured
+on 0.17.1, in every build mode.
+
 Not reported: an element reading the slot it is about to store, which is
 fine and common (`lo = .{ .x = @min(lo.x, q.x), .y = @min(lo.y, q.y) }`);
 an index that is not a literal, which could be either; and reads of no
