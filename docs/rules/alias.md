@@ -26,11 +26,11 @@ reported.
 The fix is to copy the old value first and read the copy, or to assign the
 fields one at a time, each read before it is overwritten.
 
-## A union's tag, and an optional's mark
+## A union's tag, and an optional's or error union's mark
 
-A union is given its tag, and an optional is marked not null, before any
-element of the initializer is evaluated. So even the only element can read
-what was stored:
+A union is given its tag, an optional is marked not null, and an error
+union is marked not an error, before any element of the initializer is
+evaluated. So even the only element can read what was stored:
 
 ```zig
 left = .{ .pair = try alloc(arena, .{ .left = left, .right = right }) };
@@ -61,16 +61,16 @@ in the order written, or by position), or reads the whole place, or a part
 of it holding a stored slot (`f(p.*)`), after an element has stored into it.
 Nested anonymous initializers are followed field by field.
 
-For a union or an optional, any element reading the whole place, or a part
-of it holding the place (`h` for `h.e = ...`), is reported, and for a union
-a read of a field other than the one being given a value. That holds when
-the file declares the place a tagged union (`union(enum)` or `union(T)`) or
-an optional, and for an initializer of one field into a place whose type
-the file does not show, such as a type from another file or a local set
-from a call, which is taken for a union. Then only a read of the whole
-place is reported. A struct given one field could be reported there too,
-but of the 3,050 such initializers in Zig 0.17.0's sources and twenty-six
-projects, none was.
+For a union, an optional or an error union, any element reading the whole
+place, or a part of it holding the place (`h` for `h.e = ...`), is
+reported, and for a union a read of a field other than the one being given
+a value. That holds when the file declares the place a tagged union
+(`union(enum)` or `union(T)`), an optional or an error union, and for an
+initializer of one field into a place whose type the file does not show,
+such as a type from another file or a local set from a call, which is
+taken for a union. Then only a read of the whole place is reported. A
+struct given one field could be reported there too, but of the 3,050 such
+initializers in Zig 0.17.0's sources and twenty-six projects, none was.
 
 A test of whether the place is null, made in its own initializer
 (`label == null`, `label != null`, `label orelse d`, `if (label) |l|`,
@@ -87,6 +87,13 @@ Here `label` is null, so the `if` should give `null`; it takes the other
 branch and reads a `wrap` nothing has written. The parser this came from
 passed its tests in Debug and failed them in ReleaseSafe (#322). Measured
 on 0.17.1, in every build mode.
+
+So is a test of whether the place holds an error (`if (reply) |r| ...
+else |e| ...`, its `while`, `reply catch ...`, `try reply`), as only an
+error union can be tested so. It never finds one:
+`reply = .{ .code = 200, .retried = if (reply) |_| true else |_| false }`
+gives `.retried = true` when `reply` held an error, in every build mode
+(#324).
 
 Not reported: an element reading the slot it is about to store, which is
 fine and common (`lo = .{ .x = @min(lo.x, q.x), .y = @min(lo.y, q.y) }`);

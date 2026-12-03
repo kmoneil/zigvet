@@ -49,10 +49,14 @@
 //! always finds a value: `label = .{ .text = t, .wrap = if (label) |l|
 //! l.wrap else null }` with `label` null takes the branch and reads a
 //! `wrap` nothing has written (measured on 0.17.1 for `== null`, `!=
-//! null`, `if` and `while` with a capture, in every build mode). It is
-//! reported whatever the file declares, since only an optional can be
-//! tested so (an error union's `if` needs `else |e|`), and named over any
-//! field stored before it, as what the test reads.
+//! null`, `if` and `while` with a capture, in every build mode). An error
+//! union is marked not an error the same way, so a test of whether it holds
+//! one never finds one (measured for `if` and `while` with `else |e|`,
+//! `catch` and `try`), and a read of a declared one sees no error. A test
+//! is reported whatever the file declares, since only an optional can be
+//! tested for null (an error union's `if` needs `else |e|`) and only an
+//! error union for an error, and named over any field stored before it,
+//! as what the test reads.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -94,7 +98,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
 }
 
 const hint = "copy the old value first and read the copy, or assign the fields one at a time, each read before it is overwritten";
-const header_hint = "build the value in a local first, then assign it: the tag, or that the place is not null, is stored before the initializer's elements are evaluated";
+const header_hint = "build the value in a local first, then assign it: the tag, or that the place is not null or not an error, is stored before the initializer's elements are evaluated";
 
 /// A place named from a variable: `d.rate[0]` is `d`, then `.rate`, then
 /// `[0]`. `.*` and `.?` are left out of the parts, as a field access derefs
@@ -166,21 +170,24 @@ const Path = struct {
 const Stored = union(enum) {
     /// A field or index an earlier element stored.
     slot: Path,
-    /// A union's tag, or an optional's mark that it is not null, stored
-    /// into the place before any element is evaluated.
+    /// A union's tag, an optional's mark that it is not null, or an error
+    /// union's that it is not an error, stored into the place before any
+    /// element is evaluated.
     header: Header,
 
     const Header = struct {
         place: Path,
-        /// The union's field being given a value; null for an optional.
+        /// The union's field being given a value; null for a mark.
         field: ?[]const u8,
+        /// Which mark, when `field` is null.
+        mark: Mark = .optional,
         /// Whether a read of another of the union's fields reads the tag:
         /// only when the file declares the place a tagged union.
         others: bool,
-        /// For an optional, whether the file declares the place one. One
-        /// it does not is an optional only where a read tests whether it is
-        /// null, which nothing else allows, and only that read is matched,
-        /// in `Rule.reads`.
+        /// For a mark, whether the file declares the place an optional, or
+        /// an error union. One it does not is one only where a read tests
+        /// the mark, which nothing else allows, and only that read is
+        /// matched, in `Rule.reads`.
         declared: bool = true,
 
         /// Whether reading `read` reads the header: `read` is the place, or
@@ -211,40 +218,53 @@ const Stored = union(enum) {
             .slot => |slot| try slot.format(w),
             .header => |h| if (h.field) |field|
                 try w.print("{f}'s tag, .{s}", .{ h.place, field })
-            else
-                try w.print("{f} as not null", .{h.place}),
+            else switch (h.mark) {
+                .optional => try w.print("{f} as not null", .{h.place}),
+                .error_union => try w.print("{f} as not an error", .{h.place}),
+            },
         }
     }
 };
 
-/// The mark among `stored` of the optional `read` names.
-fn markOf(read: Path, stored: []const Stored) ?Stored {
-    for (stored) |s| if (s == .header and s.header.field == null and read.eql(s.header.place)) return s;
+/// What a place is marked as before its initializer's elements are
+/// evaluated: an optional not null, an error union not an error.
+const Mark = enum { optional, error_union };
+
+/// The mark `mark` among `stored` of the place `read` names.
+fn markOf(read: Path, mark: Mark, stored: []const Stored) ?Stored {
+    for (stored) |s| if (s == .header and s.header.field == null and s.header.mark == mark and read.eql(s.header.place)) return s;
     return null;
 }
 
-/// What `node` tests for being null: `x` of `x == null`, `x != null`,
-/// `x orelse y`, and of `if (x) |v|` and `while (x) |v|` with no `else |e|`,
-/// which an error union would need. Of the places an anonymous initializer
-/// is assigned to, only an optional allows any of them.
-fn nullTested(tree: *const Ast, node: Node.Index) ?Node.Index {
+/// A read of a mark: what is tested, and for which mark.
+const Test = struct { operand: Node.Index, mark: Mark };
+
+/// What `node` tests a mark of. Whether it is null: `x` of `x == null`,
+/// `x != null`, `x orelse y`, and of `if (x) |v|` and `while (x) |v|` with
+/// no `else |e|`. Whether it is an error: `x` of `if (x) |v| ... else |e|`
+/// and its `while`, `x catch y` and `try x`. Of the places an anonymous
+/// initializer is assigned to, only an optional allows the first, and only
+/// an error union the second.
+fn tested(tree: *const Ast, node: Node.Index) ?Test {
     switch (tree.nodeTag(node)) {
         .equal_equal, .bang_equal => {
             const lhs, const rhs = tree.nodeData(node).node_and_node;
-            if (isNull(tree, rhs)) return lhs;
-            if (isNull(tree, lhs)) return rhs;
+            if (isNull(tree, rhs)) return .{ .operand = lhs, .mark = .optional };
+            if (isNull(tree, lhs)) return .{ .operand = rhs, .mark = .optional };
             return null;
         },
-        .@"orelse" => return tree.nodeData(node).node_and_node[0],
+        .@"orelse" => return .{ .operand = tree.nodeData(node).node_and_node[0], .mark = .optional },
+        .@"catch" => return .{ .operand = tree.nodeData(node).node_and_node[0], .mark = .error_union },
+        .@"try" => return .{ .operand = tree.nodeData(node).node, .mark = .error_union },
         .if_simple, .@"if" => {
             const full = tree.fullIf(node).?;
-            if (full.payload_token == null or full.error_token != null) return null;
-            return full.ast.cond_expr;
+            if (full.payload_token == null) return null;
+            return .{ .operand = full.ast.cond_expr, .mark = if (full.error_token == null) .optional else .error_union };
         },
         .while_simple, .while_cont, .@"while" => {
             const full = tree.fullWhile(node).?;
-            if (full.payload_token == null or full.error_token != null) return null;
-            return full.ast.cond_expr;
+            if (full.payload_token == null) return null;
+            return .{ .operand = full.ast.cond_expr, .mark = if (full.error_token == null) .optional else .error_union };
         },
         else => return null,
     }
@@ -282,13 +302,7 @@ const Rule = struct {
     /// to `stored`. `place_type` is `target`'s type, when the file shows it.
     fn initializer(r: *Rule, target: Path, place_type: ?Node.Index, init: Node.Index, stored: *std.ArrayList(Stored)) Allocator.Error!void {
         const tree = r.tree;
-        var of = place_type;
-        const child = if (of) |t| optionalChild(tree, t) else null;
-        // Taken for an optional, marked not null, whatever the file
-        // declares: an undeclared one is read only by a test of whether it
-        // is null, which proves it one.
-        try stored.append(r.arena, .{ .header = .{ .place = target, .field = null, .others = false, .declared = child != null } });
-        if (child) |c| of = c;
+        const of = try r.marks(target, place_type, stored);
         const container = if (of) |t| r.containerOf(t) else null;
         var buffer: [2]Node.Index = undefined;
         if (tree.fullStructInit(&buffer, init)) |s| {
@@ -313,6 +327,21 @@ const Rule = struct {
                 try r.element(try target.with(r.arena, .{ .index = try r.arena.print("{d}", .{i}) }), element_type, value, stored);
             }
         }
+    }
+
+    /// Adds `target`'s marks to `stored`, and gives what its type holds
+    /// past them, or the type itself. It is taken for an optional marked
+    /// not null, and an error union marked not an error, whatever the file
+    /// declares: one it does not declare is read only by a test of its
+    /// mark, which proves it one.
+    fn marks(r: *Rule, target: Path, place_type: ?Node.Index, stored: *std.ArrayList(Stored)) Allocator.Error!?Node.Index {
+        const optional = if (place_type) |t| optionalChild(r.tree, t) else null;
+        const error_union = if (place_type) |t| errorPayload(r.tree, t) else null;
+        try stored.appendSlice(r.arena, &.{
+            .{ .header = .{ .place = target, .field = null, .mark = .optional, .others = false, .declared = optional != null } },
+            .{ .header = .{ .place = target, .field = null, .mark = .error_union, .others = false, .declared = error_union != null } },
+        });
+        return optional orelse error_union orelse place_type;
     }
 
     fn element(r: *Rule, slot: Path, slot_type: ?Node.Index, value: Node.Index, stored: *std.ArrayList(Stored)) Allocator.Error!void {
@@ -347,8 +376,8 @@ const Rule = struct {
             },
             else => {},
         }
-        const tested = nullTested(tree, node);
-        if (tested) |operand| try r.nullTest(operand, stored);
+        const tests = tested(tree, node);
+        if (tests) |t| try r.markTest(t, stored);
         if (try r.path(node)) |read| {
             const header = hitIn(read, stored, r.target, .header);
             // A tag is never read back on purpose: the read means what the
@@ -365,22 +394,22 @@ const Rule = struct {
         var nodes: std.ArrayList(Node.Index) = .empty;
         try children.append(r.arena, tree, node, &nodes);
         for (nodes.items) |child| {
-            if (tested != null and child == tested.?) continue;
+            if (tests != null and child == tests.?.operand) continue;
             try r.reads(child, stored);
         }
     }
 
-    /// Reads `operand`, which is tested for whether it is null. A place
-    /// being initialized has been marked not null, and the test reads the
-    /// mark, named over any slot stored into the place, as what it reads.
-    fn nullTest(r: *Rule, operand: Node.Index, stored: []const Stored) Allocator.Error!void {
-        if (try r.path(operand)) |read| if (markOf(read, stored)) |mark| {
+    /// Reads the operand of `t`, a test of a mark. A place being
+    /// initialized has been marked, and the test reads the mark, named over
+    /// any slot stored into the place, as what it reads.
+    fn markTest(r: *Rule, t: Test, stored: []const Stored) Allocator.Error!void {
+        if (try r.path(t.operand)) |read| if (markOf(read, t.mark, stored)) |mark| {
             // As for a tag: the test means what the place held.
             r.reads_old = true;
-            try r.report(operand, mark);
-            return r.indexReads(operand, stored);
+            try r.report(t.operand, mark);
+            return r.indexReads(t.operand, stored);
         };
-        try r.reads(operand, stored);
+        try r.reads(t.operand, stored);
     }
 
     /// Adds a finding for `node`, which reads `s`.
@@ -494,6 +523,12 @@ fn endsInUnwrap(tree: *const Ast, node: Node.Index) bool {
 fn optionalChild(tree: *const Ast, type_expr: Node.Index) ?Node.Index {
     if (tree.nodeTag(type_expr) != .optional_type) return null;
     return tree.nodeData(type_expr).node;
+}
+
+/// What `E!T` holds, or null for any other type.
+fn errorPayload(tree: *const Ast, type_expr: Node.Index) ?Node.Index {
+    if (tree.nodeTag(type_expr) != .error_union) return null;
+    return tree.nodeData(type_expr).node_and_node[1];
 }
 
 /// Whether `container` is a union with a tag: `union(enum)` or `union(T)`.
@@ -688,5 +723,38 @@ test "not reported: a null test of what is not being initialized, or outside it"
         \\fn returned(o: *?P) !void { o.* = .{ .x = 1, .y = f() catch return o.* == null }; }
         \\fn pointer(o: *?P) void { o.* = .{ .x = 1, .y = p(o) == null }; }
         \\fn typed(o: *?P) void { o.* = P{ .x = 1, .y = if (o.*) |v| v.y else 0 }; }
+    , "");
+}
+
+test "a test of whether the place is an error, in its own initializer, reads the mark" {
+    try expectAliases(
+        \\const Reply = struct { code: u16, retried: bool };
+        \\fn next(last: anyerror!Reply) anyerror!Reply { var reply = last; reply = .{ .code = 200, .retried = if (reply) |_| true else |_| false }; return reply; }
+        \\fn caught(r: *R) void { r.* = .{ .a = 1, .ok = blk: { _ = r.* catch break :blk false; break :blk true; } }; }
+        \\fn tried(r: *R) !void { r.* = .{ .a = 1, .ok = (try r.*).ok }; }
+        \\fn loop(r: *R) void { r.* = .{ .a = 1, .ok = while (r.*) |_| break true else |_| false }; }
+        \\fn nested(h: *H) void { h.* = .{ .n = 1, .r = .{ .a = 1, .ok = if (h.r) |_| true else |_| false } }; }
+        \\fn whole(first: anyerror!Reply) anyerror!Reply { var r: anyerror!Reply = first; r = .{ .code = 1, .retried = isOk(r) }; return r; }
+        \\fn wholeFirst(first: anyerror!Reply) anyerror!Reply { var r: anyerror!Reply = first; r = .{ .retried = isOk(r), .code = 1 }; return r; }
+    ,
+        \\2:105 reply -> reply, reply as not an error
+        \\3:59 r.* -> r.*, r.* as not an error
+        \\4:53 r.* -> r.*, r.* as not an error
+        \\5:53 r.* -> r.*, r.* as not an error
+        \\6:68 h.r -> h.*, h.r as not an error
+        \\7:115 r -> r, r.code
+        \\8:109 r -> r, r as not an error
+        \\
+    );
+}
+
+test "not reported: an error test of what is not being initialized, or outside it" {
+    try expectAliases(
+        \\fn other(r: *R, q: anyerror!P) void { r.* = .{ .a = 1, .ok = if (q) |_| true else |_| false }; }
+        \\fn call(r: *R) !void { r.* = .{ .a = 1, .ok = try check(r) }; }
+        \\fn caughtCall(r: *R) void { r.* = .{ .a = 1, .ok = check(r) catch false }; }
+        \\fn before(r: *R) void { const ok = if (r.*) |_| true else |_| false; r.* = .{ .a = 1, .ok = ok }; }
+        \\fn typed(r: *(anyerror!P)) void { r.* = P{ .a = 1, .ok = if (r.*) |_| true else |_| false }; }
+        \\fn notError(s: *[2]u32, t: u32) void { s.* = .{ g(s.*) catch t, t }; }
     , "");
 }

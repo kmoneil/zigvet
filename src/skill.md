@@ -813,15 +813,17 @@ Copy the old value first and read the copy, swap with `std.mem.swap`, as
 here, or assign the fields one at a time, each read before it is
 overwritten. A typed initializer, `[2]u32{...}`, is built aside and safe.
 
-A union is given its tag, and an optional is marked not null, before any
-element is evaluated, so even the only element can read what was stored:
+A union is given its tag, an optional is marked not null, and an error
+union not an error, before any element is evaluated, so even the only
+element can read what was stored:
 `left = .{ .pair = try alloc(arena, .{ .left = left, .right = right }) }`
 copies `left` into the new node already tagged `.pair`, its payload not
 yet written. A test of whether the place is null, made in its own
 initializer, always finds a value: `label = .{ .text = t, .wrap = if
 (label) |l| l.wrap else null }` takes the branch with `label` null, and
-reads a `wrap` nothing has written. Build the value in a local first,
-then assign it.
+reads a `wrap` nothing has written, and a test of whether it holds an
+error (`if (r) |v| ... else |e| ...`, `r catch ...`, `try r`) never
+finds one. Build the value in a local first, then assign it.
 
 ```zig
 fn sorted(a: u32, b: u32) [2]u32 {
