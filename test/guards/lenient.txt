@@ -1,11 +1,11 @@
-# lenient's guards (#312, #332): each what keeps a report out, and the edit that
+# lenient's guards (#312, #332, #333): each what keeps a report out, and the edit that
 # takes it away. Run with scripts/guardcheck.sh; with any one of them
 # gone, a test must fail.
 file src/lenient.zig
 
 == a Content-Length or a chunk size only: text, an if, a prong, a name or a function that says it
--        const field = try fieldOf(arena, t.?, node, text, call.ast.params[2], function) orelse continue;
-+        const field = try fieldOf(arena, t.?, node, text, call.ast.params[2], function) orelse Field.content_length;
+-        const field = try fieldOf(arena, t.?, node, text, call.ast.params[2], function, signed) orelse continue;
++        const field = try fieldOf(arena, t.?, node, text, call.ast.params[2], function, signed) orelse Field.content_length;
 
 == a chunk size in base 16 alone
 -    if (base16(t.tree, base) and try reads(arena, t, call, text, function, .chunk_size)) return .chunk_size;
@@ -16,8 +16,64 @@ file src/lenient.zig
 +        if (false and checked(tree, tree.getNodeSource(text), function, tree.firstToken(node))) continue;
 
 == only before the call
--        if (tree.firstToken(node) < tree.firstToken(body) or tree.firstToken(node) >= before) continue;
-+        if (tree.firstToken(node) < tree.firstToken(body) or before == 0) continue;
+-    return tree.firstToken(node) >= tree.firstToken(body) and tree.firstToken(node) < before;
++    return tree.firstToken(node) >= tree.firstToken(body) and before != 0;
+
+== an escape's digits checked one by one
+-        if (escape(field) and bytesChecked(tree, text, function, tree.firstToken(node))) continue;
++        if (false and escape(field) and bytesChecked(tree, text, function, tree.firstToken(node))) continue;
+
+== a byte of the same text checked
+-            if (eqlNoSpace(tree.getNodeSource(tree.nodeData(param).node_and_node[0]), start.sliced)) return true;
++            if (start.sliced.len > 0) return true;
+
+== the escape's own marker
+-        for (chars) |c| if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(char)), c)) return true;
++        for (chars) |_| return true;
+
+== the marker on the same text
+-        if (!eqlNoSpace(tree.getNodeSource(of), sliced) or !placeOf(tree, index).eql(place)) continue;
++        if (!(eqlNoSpace(tree.getNodeSource(of), sliced) or true) or !placeOf(tree, index).eql(place)) continue;
+
+== the marker just before the slice starts
+-        if (!eqlNoSpace(tree.getNodeSource(of), sliced) or !placeOf(tree, index).eql(place)) continue;
++        if (!eqlNoSpace(tree.getNodeSource(of), sliced) or !(placeOf(tree, index).eql(place) or true)) continue;
+
+== a hex reference's '#' before its 'x'
+-        try onTheWay(arena, t, call, function, s, hash, &.{"'#'"})) return .hex_char_ref;
++        (true or try onTheWay(arena, t, call, function, s, hash, &.{"'#'"}))) return .hex_char_ref;
+
+== a percent-escape read with a sign: two bytes leave no room for a '_'
+-    if (signed and try onTheWay(arena, t, call, function, s, mark, &.{"'%'"})) return .percent_escape;
++    if ((signed or true) and try onTheWay(arena, t, call, function, s, mark, &.{"'%'"})) return .percent_escape;
+
+== a decimal reference where its first byte is tested for 'x' too, not an id after '#'
+-    if (!marked(tree, function, tree.firstToken(call), s, start.place, &.{ "'x'", "'X'" })) return null;
++    if (false and !marked(tree, function, tree.firstToken(call), s, start.place, &.{ "'x'", "'X'" })) return null;
+
+== a test in an if around the call, the branch it is in
+-        if (child == full.ast.then_expr) return testedIn(arena, t, full.ast.cond_expr, .equal_equal, sliced, place, chars);
++        if (child == full.ast.then_expr or true) return testedIn(arena, t, full.ast.cond_expr, .equal_equal, sliced, place, chars);
+
+== the then branch on ==
+-        if (child == full.ast.then_expr) return testedIn(arena, t, full.ast.cond_expr, .equal_equal, sliced, place, chars);
++        if (child == full.ast.then_expr) return try testedIn(arena, t, full.ast.cond_expr, .equal_equal, sliced, place, chars) or try testedIn(arena, t, full.ast.cond_expr, .bang_equal, sliced, place, chars);
+
+== the else branch on !=
+-        return child == otherwise and try testedIn(arena, t, full.ast.cond_expr, .bang_equal, sliced, place, chars);
++        return child == otherwise and (try testedIn(arena, t, full.ast.cond_expr, .bang_equal, sliced, place, chars) or try testedIn(arena, t, full.ast.cond_expr, .equal_equal, sliced, place, chars));
+
+== an if statement before the call, not after it
+-        if (statement == child) return false;
++        if (statement == child) continue;
+
+== an if statement before the call on !=
+-        if (try testedIn(arena, t, full.ast.cond_expr, .bang_equal, sliced, place, chars)) return true;
++        if (try testedIn(arena, t, full.ast.cond_expr, .bang_equal, sliced, place, chars) or try testedIn(arena, t, full.ast.cond_expr, .equal_equal, sliced, place, chars)) return true;
+
+== a condition that is a local, through what it was made from
+-    if (t.tree.nodeTag(bare) != .identifier) return false;
++    if (t.tree.nodeTag(bare) != .identifier or true) return false;
 
 == isHex, as well as isDigit
 -        for ([_][]const u8{ "isDigit", "isHex", "'0'", "'9'" }) |word| if (std.mem.eql(u8, s, word)) return true;
@@ -54,3 +110,35 @@ file src/lenient.zig
 == the name alone, or before a colon and spaces
 -    return rest[0] == ':' and std.mem.trimEnd(u8, rest[1..], " ").len == 0;
 +    return true;
+
+== an end found by scanning digits
+-        if (endScanned(t.?, text)) continue;
++        if (false and endScanned(t.?, text)) continue;
+
+== the text's own slice, as well as a local's
+-    if (scannedTo(t, slice)) return true;
++    if (false and scannedTo(t, slice)) return true;
+
+== a scanner passed the same text
+-        if (eqlNoSpace(tree.getNodeSource(param), sliced)) return testsDigits(tree, tree.nodeData(fn_decl).node_and_node[1]);
++        if (eqlNoSpace(tree.getNodeSource(param), sliced) or true) return testsDigits(tree, tree.nodeData(fn_decl).node_and_node[1]);
+
+== a scanner that tests digits
+-        if (eqlNoSpace(tree.getNodeSource(param), sliced)) return testsDigits(tree, tree.nodeData(fn_decl).node_and_node[1]);
++        if (eqlNoSpace(tree.getNodeSource(param), sliced)) return testsDigits(tree, tree.nodeData(fn_decl).node_and_node[1]) or true;
+
+== a searched escape read with a sign
+-    if (signed and twoBytes(tree, text) and found(tree, function, tree.firstToken(call), s, "'%'")) return .percent_escape;
++    if ((signed or true) and twoBytes(tree, text) and found(tree, function, tree.firstToken(call), s, "'%'")) return .percent_escape;
+
+== a searched escape two bytes long
+-    return to.offset == from.offset + 2 and eqlNoSpace(from.base, to.base);
++    return to.offset == to.offset and eqlNoSpace(from.base, to.base);
+
+== the same text searched
+-            if (eqlNoSpace(tree.getNodeSource(param), sliced)) text = true;
++            if (eqlNoSpace(tree.getNodeSource(param), sliced) or true) text = true;
+
+== searched for '%'
+-            if (tree.nodeTag(param) == .char_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(param)), char)) searched = true;
++            if (tree.nodeTag(param) == .char_literal and (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(param)), char) or true)) searched = true;
