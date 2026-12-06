@@ -11,7 +11,7 @@ const Writer = std.Io.Writer;
 
 /// Every rule, by the one lowercase word that names it in reports and in
 /// allow comments.
-pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed };
+pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale };
 
 /// Where a value made on the stack leaves the function that made it, or,
 /// for `outer_local` and `branch_local`, the turn of the loop or the
@@ -85,6 +85,7 @@ pub const Finding = struct {
         capped: Capped,
         lenient: Lenient,
         unclosed: Unclosed,
+        stale: Stale,
         allow: Allow,
     };
 
@@ -523,6 +524,17 @@ pub const Finding = struct {
         looped: bool,
     };
 
+    pub const Stale = struct {
+        /// The allocator local copied: `arena`.
+        local: []const u8,
+        /// What uses the original after the copy, as written: `keysOf(a)`.
+        use: []const u8,
+        /// What it uses it through: `a`, or `arena.allocator()`.
+        through: []const u8,
+        /// An `ArenaAllocator`, not a `FixedBufferAllocator`.
+        arena: bool,
+    };
+
     /// An allow comment that suppresses nothing, and why.
     pub const Allow = union(enum) {
         /// Well formed, but nothing on the line below breaks the rule.
@@ -576,6 +588,7 @@ pub const Finding = struct {
             .capped => .capped,
             .lenient => .lenient,
             .unclosed => .unclosed,
+            .stale => .stale,
             .allow => null,
         };
     }
@@ -739,6 +752,7 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .capped => |c| try writeCapped(w, c),
         .lenient => |l| try writeLenient(w, l),
         .unclosed => |u| try w.print("`{s}` is opened with `{s}` and never closed, returned, stored or handed on: {s} leaks a descriptor, and once enough are open an open fails with `error.ProcessFdQuotaExceeded`, far from here", .{ u.local, u.opener, if (u.looped) "each turn of the loop" else "each call" }),
+        .stale => |s| try writeStale(w, s),
         .remainder => |r| try w.print("`{s}` is `@mod({s}, {s})` by hand, and its product overflows for `{s}` near its type's minimum, where `@mod` gives the answer: a panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast", .{ r.expression, r.dividend, r.divisor, r.dividend }),
         .allow => |a| switch (a) {
             .stale => |r| try w.print("suppresses nothing: no {t} finding on the line below it", .{r}),
@@ -752,6 +766,15 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
 
 /// fit's message: the number, what it can need alone and, when the rest
 /// of the format adds to it, with the rest, against what the buffer holds.
+fn writeStale(w: *Writer, s: Finding.Stale) Writer.Error!void {
+    try w.print("'{s}' is copied here, and `{s}` after it allocates through the original", .{ s.local, s.use });
+    if (!std.mem.eql(u8, s.use, s.through)) try w.print(", by `{s}`", .{s.through});
+    try w.writeAll(if (s.arena)
+        ": a buffer the original adds then is not on the copy's list, so freeing the copy leaks it"
+    else
+        ": the copy's `end_index` stays where it was, so its next allocation hands out the same bytes again");
+}
+
 fn writeFreed(w: *Writer, f: Finding.Freed) Writer.Error!void {
     try w.print("returns `{s}`", .{f.returned});
     if (f.through.len != 0) try w.print(" as `{s}`", .{f.through});

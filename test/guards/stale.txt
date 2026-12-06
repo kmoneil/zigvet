@@ -1,0 +1,34 @@
+# stale's guards: each what keeps a report out, and the edit that takes it
+# away. Run with scripts/guardcheck.sh; with any one of them gone, a test
+# must fail.
+file src/stale.zig
+
+== only an ArenaAllocator or a FixedBufferAllocator
+-    if (std.mem.eql(u8, name, "FixedBufferAllocator")) return .fixed_buffer;
+-    return null;
++    if (std.mem.eql(u8, name, "FixedBufferAllocator")) return .fixed_buffer;
++    return .arena;
+
+== an allocator taken from the local itself, not from the copy
+-        return std.mem.eql(u8, tree.tokenSlice(method), "allocator") and isName(tree, receiver, l.name);
++        return std.mem.eql(u8, tree.tokenSlice(method), "allocator") and (true or isName(tree, receiver, l.name));
+
+== allocator() taken from it, not another method
+-        return std.mem.eql(u8, tree.tokenSlice(method), "allocator") and isName(tree, receiver, l.name);
++        return (true or std.mem.eql(u8, tree.tokenSlice(method), "allocator")) and isName(tree, receiver, l.name);
+
+== a copy kept, not assigned to _
+-            if (isName(tree, target, "_") or isName(tree, target, l.name)) return null;
++            if (isName(tree, target, l.name)) return null;
+
+== a use in a later field of the literal, not an earlier one
+-                if (tree.firstToken(field) <= tree.firstToken(copy.value)) continue;
++                if (tree.firstToken(field) == tree.firstToken(copy.value)) continue;
+
+== a copy made on every path of its statement, not in a branch
+-        if (!madeBy(tree, statement, copy.value)) return null;
++        if (false and !madeBy(tree, statement, copy.value)) return null;
+
+== a local given a new value whole is no longer what was copied
+-            if (l.renews(tree, next)) return null;
++            if (false and l.renews(tree, next)) return null;

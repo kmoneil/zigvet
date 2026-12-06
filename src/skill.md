@@ -76,6 +76,8 @@ first trips its rule, and the fix reports nothing.
 - leak: a local released by hand later, with something that can fail in
   between and no `defer`.
 - unclosed: a file or directory opened, never closed.
+- stale: an `ArenaAllocator` or `FixedBufferAllocator` copied by value,
+  then allocated from through the original.
 - orphan: an allocation made in the arguments of a call that can fail, or
   in an initializer before another, with no name to free it by.
 - cancel: an `Io` call's error dropped in a task's loop, so whoever
@@ -688,6 +690,42 @@ fn totalSize(io: std.Io, dir: std.Io.Dir, names: []const []const u8) !u64 {
         total += try file.length(io);
     }
     return total;
+}
+```
+
+### stale
+
+An `ArenaAllocator` or `FixedBufferAllocator` local copied by value (a
+field of a literal, an assignment, a local's initializer), then
+allocated from through an allocator taken from the original
+(`const a = arena.allocator();`) or `arena.allocator()`. The copy never
+learns of it: an arena's new buffer is on the original's list alone, so
+freeing the copy leaks it, and a fixed buffer allocator's copy hands out
+the same bytes again. A literal's fields run in order, so
+`.{ .arena = arena, .keys = try keysOf(a) }` copies first.
+
+```zig
+const Records = struct { arena: std.heap.ArenaAllocator, keys: []u64 };
+
+fn build(gpa: std.mem.Allocator) !Records {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    return .{ .arena = arena, .keys = try a.alloc(u64, 64) };
+}
+```
+
+Allocate first and copy last.
+
+```zig
+const Records = struct { arena: std.heap.ArenaAllocator, keys: []u64 };
+
+fn build(gpa: std.mem.Allocator) !Records {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    const keys = try a.alloc(u64, 64);
+    return .{ .arena = arena, .keys = keys };
 }
 ```
 
@@ -1488,9 +1526,8 @@ test_step.dependOn(&lint.step);
 ```
 
 `setCwd` makes paths print from the project's root, as an editor and a
-CI annotation want them. zigvet is quiet on a pass, so the step prints
-nothing unless it fails, and a command with no output files runs every
-time rather than being cached.
+CI annotation want them. A command with no output files runs every time
+rather than being cached.
 
 With nothing installed, as a package pinned to a release tag:
 `zig fetch --save git+https://github.com/kmoneil/zigvet#v<version>`, then
@@ -1535,7 +1572,7 @@ what it could read.
   so such a run reports no unrun; a directory is read as all there is, so
   one without its test root can report a file the root reaches.
 - A clean run prints nothing. `--summary` says how many files were
-  checked; a path that holds no .zig file is exit 2, not a clean run.
+  checked.
 - Hidden files and directories, `zig-out` and `zig-pkg` are skipped.
   `--exclude <path>` skips more, named as zigvet prints paths: relative
   to the current directory. A file named outright is checked whatever its
