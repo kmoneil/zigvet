@@ -196,7 +196,11 @@ buffer, `buffered()` called on a local made with one of these, on its
 local counts only for a local held by value, through as many fields as
 the file's types show held by value, and into an element only for a local
 array: a store through a local pointer is a store outward, as one through
-a parameter is.
+a parameter is. A local written without a type that copies a name or a
+field of one has the type the file writes for that, so `var o = base;`
+with `base: Option` is a struct of its own, held by value, and
+`const p = base;` with `base: *Option` a pointer
+([#337](https://github.com/kmoneil/zigvet/issues/337)).
 One of the file's own functions returns part of an argument when it
 returns, directly, a slice of an array that a pointer parameter points at
 or the address of one of its fields, or a slice or a many-item pointer
