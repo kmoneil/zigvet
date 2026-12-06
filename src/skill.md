@@ -639,10 +639,13 @@ fn insert(conn: *Conn, rows: []const Row) !void {
 The same when it is released on one path and returned or stored on
 another (`if (bad) { tree.deinit(gpa); return error.Bad; } return tree;`),
 with something that can fail before both, or in the condition that picks
-between them.
+between them; and when the release is a `defer` or `errdefer` written
+after the step that can fail (`p.* = try T.init(); defer gpa.destroy(p);`),
+which has not run when that step returns the error.
 
 `defer` the release straight after the local is made, in place of the one
-by hand; an `errdefer` if the function returns or stores the local.
+by hand or the one written too late; an `errdefer` if the function returns
+or stores the local.
 
 ```zig
 fn insert(conn: *Conn, rows: []const Row) !void {

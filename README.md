@@ -199,7 +199,7 @@ Two need no failure: twice, for a release written out under a plain
 | [twice](docs/rules/twice.md) | A deferred release also written out by hand: an errdefer's on a path that then fails, a defer's wherever its block is then left | Freed or closed twice |
 | [sweep](docs/rules/sweep.md) | A loop that frees what a list holds, can fail part way, and empties the list only after it | The list still holds what was freed |
 | [unlock](docs/rules/unlock.md) | A lock taken, then something that can fail before the unlock, with no `defer` | The lock stays held, and the next `lock` waits for good |
-| [leak](docs/rules/leak.md) | A local released by hand later in its block, with something that can fail between | The release never runs |
+| [leak](docs/rules/leak.md) | A local released later in its block, by hand or by a `defer` or `errdefer` written there, with something that can fail between | The release never runs |
 | [unclosed](docs/rules/unclosed.md) | A file or directory opened into a local and never closed, returned, stored or handed to a call (`const file = try dir.openFile(io, name, .{});` in a loop) | Each call leaks a descriptor, and once enough are open an open somewhere else fails with `error.ProcessFdQuotaExceeded` |
 | [orphan](docs/rules/orphan.md) | An allocation made in the arguments of a call that can fail (`try list.append(gpa, try gpa.dupe(u8, s))`), or in an initializer with a failure after it (`.{ .a = try gpa.dupe(u8, x), .b = try gpa.dupe(u8, y) }`) | When what follows fails nothing has a name for it, and an `errdefer` after the initializer never runs: the copy leaks, and a thread spawned that way is left neither joined nor detached |
 

@@ -5,8 +5,9 @@ parent: Rules
 
 # leak
 
-A local released by hand later in its block, with something between that
-can fail and no `defer` to release it.
+A local released by hand later in its block, or by a `defer` or
+`errdefer` written there, with something between that can fail and no
+`defer` before it to release it.
 
 ```zig
 var stmt = try r.conn.prepare(sql);
@@ -60,6 +61,31 @@ return tree;
 
 What is not released is handed out, so it is the function's own until
 then; the fix is `errdefer tree.deinit(gpa);` straight after the parse.
+
+The release may also be a `defer` or an `errdefer` written after the step
+that can fail
+([#339](https://github.com/kmoneil/zigvet/issues/339)):
+
+```zig
+const env = try gpa.create(ModuleEnv);
+env.* = try ModuleEnv.init(gpa, source); // fails: the defer below has not run
+defer {
+    env.deinit();
+    gpa.destroy(env);
+}
+```
+
+A `defer` runs only once the function has passed it, so when the step
+before it returns the error, the local is never released. The fix is to
+move the release up to straight after the local is made, and to release
+what the step makes in a `defer` of its own after it:
+
+```zig
+const env = try gpa.create(ModuleEnv);
+defer gpa.destroy(env);
+env.* = try ModuleEnv.init(gpa, source);
+defer env.deinit();
+```
 When the release is in a branch, what comes before it on the way there
 is reported too: the condition that picks the branch, which runs before
 any (`if (try other()) |_| { tree.deinit(gpa); ... }`), and a statement
@@ -70,13 +96,21 @@ Reported at the first statement between that fails with an
 error, a `try`, a `return error.X`, or a `return` of what a `catch` or
 an `else |err|` caught, on a path that does not release it first; for
 an empty value, after the first statement that uses it, since one that
-fails while filling it leaves nothing to release.
+fails while filling it leaves nothing to release. A statement that only
+sets a field of it to a value with no call in it
+(`gen.layouts = module.layouts;`) is not a use: it still holds nothing
+of its own.
 
 Not reported: a local a `defer` or `errdefer` names before the failure,
 whether it releases it or hands it back
 (`errdefer self.defs.restore(&snapshot);`), in its own block or in a
 block around the failure (`{ errdefer close(fd); try write(fd); }`,
-which runs when the error leaves that block); one assigned to between, or
+which runs when the error leaves that block); one released on a path
+before the failure that goes on to it, with no `return`, `break` or
+`continue` (`if (!work.begun) work.destroy(); return error.Stopped;`, a
+path its author settled); a failure in an `if` taken only when the local
+is empty (`if (versions.len == 0) return error.NotFound;`), which holds
+nothing to release; one assigned to between, or
 stored on the failing path (`self.stmt = stmt;`); a failure in a `return`
 that hands the local on (`return try wrap(face);`); one made from
 something else, a name, a field, a call that cannot fail
@@ -113,5 +147,21 @@ on another, and lost when the append on a third path runs out of memory;
 an integration test's poll that gives up without releasing what it last
 read; and, in a terminal's configuration loader, a path that is freed or
 returned on every path but the one where making the other path fails.
+
+Reading a `defer` or `errdefer` written after the step that can fail as a
+release (#339) adds nothing over the standard library or the application
+repos, and fourteen over the public projects, all real: two shaders a
+terminal's OpenGL code leaves behind when compiling one fails; eight in a
+compiler, among them two module environments a test helper creates and
+leaves when initializing them fails (the issue's own shape), two body
+contexts, a type checker, and the builtin source its build tool reads; an
+editor's rank buffer and a graphics library's vertex bindings when the
+next allocation fails; and a terminal UI library's `/dev/tty` handle when
+making it raw fails, and a list in one of its examples. Three shapes are
+kept out, each false where it was found: a failure taken only when a slice
+is empty (`if (versions.len == 0)`, in the standard library's Windows SDK
+finder), a path that releases the local itself when it still owns it
+(`if (!work.begun) work.destroy();`), and a code generator made by an
+`init` that cannot fail, with only its fields set before the failure.
 
 [All rules](index.md)
