@@ -540,15 +540,30 @@ const Rule = struct {
                 .since = from,
             });
         };
+        const type_expr, const storage = r.localType(decl);
         try r.declare(.{
             .name = tree.tokenSlice(decl.ast.mut_token + 1),
             .kind = .local,
             .mutable = tree.tokenTag(decl.ast.mut_token) == .keyword_var,
             .is_comptime = decl.comptime_token != null or (if (decl.ast.type_node.unwrap()) |t| isComptimeType(tree, t) else false),
-            .storage = storageOfLocal(tree, decl.ast.type_node, decl.ast.init_node),
-            .type_expr = typeOfLocal(tree, decl.ast.type_node, decl.ast.init_node),
+            .storage = storage,
+            .type_expr = type_expr,
             .init = decl.ast.init_node,
         });
+    }
+
+    /// The type a local is declared with and how it holds its value: as
+    /// written, or as its initializer writes it (`const o = Option{};`),
+    /// or, with neither, the type of the name or field it copies
+    /// (`var o = base;` with `base: Option`), a copy of its own (#337).
+    fn localType(r: *Rule, decl: Ast.full.VarDecl) struct { Node.OptionalIndex, Storage } {
+        const tree = r.tree;
+        const type_expr = typeOfLocal(tree, decl.ast.type_node, decl.ast.init_node);
+        const storage = storageOfLocal(tree, decl.ast.type_node, decl.ast.init_node);
+        if (type_expr != .none) return .{ type_expr, storage };
+        const init = decl.ast.init_node.unwrap() orelse return .{ type_expr, storage };
+        const copied = r.typeOf(init, 0) orelse return .{ type_expr, storage };
+        return .{ copied.toOptional(), storageOfType(tree, copied) };
     }
 
     /// Records the target of every assignment in a deferred expression,
