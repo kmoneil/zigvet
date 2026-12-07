@@ -108,3 +108,26 @@ file src/cached.zig
 == not by a field's name
 -    if (token > 0 and tree.tokenTag(token - 1) == .period) return null;
 +    if (false and token > 0 and tree.tokenTag(token - 1) == .period) return null;
+
+# A program run while the build configures (#344).
+
+== a run in a function that tells the cache of anything
+-    if (seen.runs.items.len == 0 or seen.told.items.len > 0) return;
++    if (seen.runs.items.len == 0) return;
+
+== not in a file for a Zig before 0.17
+-    if (before) return;
++    if (false and before) return;
+
+== a read of build_root, not another field
+-        if (std.mem.eql(u8, tree.tokenSlice(tree.nodeData(node).node_and_token[1]), "build_root")) return true;
++        return true;
+
+== findProgram, which turns the cache off
+-        .poisonCache, .findProgram => seen.poisoned = true,
++        .poisonCache => seen.poisoned = true,
++        .findProgram => {},
+
+== a run on the build, not on another receiver
+-        .run, .runFallible, .runAllowFail => if (call.ast.params.len > 0 and isName(tree, receiver, b)) try seen.runs.append(arena, node),
++        .run, .runFallible, .runAllowFail => if (call.ast.params.len > 0 and (true or isName(tree, receiver, b))) try seen.runs.append(arena, node),
