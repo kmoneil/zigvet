@@ -48,6 +48,9 @@ for list in "$@"; do
 	[ -f "$list" ] || fail "$list is not a file"
 done
 root=$(git rev-parse --show-toplevel)
+# Each guard is a run of the tests, which fills .zig-cache: start under
+# its cap.
+"$root/scripts/cache_trim.sh" >&2
 
 tmp=$(mktemp -d)
 saved=

@@ -23,6 +23,13 @@ lists, so a file `build.zig` reads has to be listed there too.
 builds it as a dependency of an empty project
 ([#174](https://github.com/kmoneil/zigvet/issues/174)).
 
+Zig keeps every build in `.zig-cache` and lets none go, so a few days of
+test runs can leave tens of GB there. `scripts/cache_trim.sh` empties it
+when it is over 8 GB (an argument or `ZIG_CACHE_CAP_GB` sets another cap,
+`0` empties it now), at the cost of one full build. `guardcheck.sh` and
+`corpus-diff.sh`, which build here many times, run it first; run it by
+hand now and then, and not while a build is running.
+
 ## What a rule has to be
 
 The admission test: the code compiles clean in every build mode and is still
