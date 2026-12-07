@@ -69,6 +69,9 @@ for i in "${!dirs[@]}"; do
 	[ -d "${dirs[$i]}" ] || fail "${dirs[$i]} is not a directory"
 	dirs[$i]=$(cd "${dirs[$i]}" && pwd)
 done
+# The working tree builds in .zig-cache, and a ref's zigvet is kept
+# there: start under its cap. A ref emptied with it is built again.
+"$root/scripts/cache_trim.sh" >&2
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
