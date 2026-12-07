@@ -24,7 +24,9 @@
 //! Times 2 or more, or shifted by 1 or more, that is always past it.
 //!
 //! Not reported: an argument the file shows signed or a float, which
-//! `@min` keeps (`@min` of an `i32` and 11 is an `i32`); a constant past
+//! `@min` keeps (`@min` of an `i32` and 11 is an `i32`), by its type or by
+//! an initializer that can only make a float (`const root = @sqrt(x)`,
+//! #345); a constant past
 //! the narrow type (`@min(cov, 1) * 255`), which Zig rejects for an
 //! integer, so the arguments are floats; `+%`, `*%`, `+|`, `*|` and `<<|`,
 //! which wrap or saturate on purpose; an operand that is not a constant,
@@ -422,6 +424,9 @@ test "not past it: widened, room left, signed, a float, a typed or runtime opera
         \\fn float(cov: f32) f32 { return @round(@min(cov, 1) * 255); }
         \\fn unknownFloat(p: anytype) f32 { return @round(@min(@abs(p.winding), 1) * 255); }
         \\fn floatBound(x: f32) f32 { return @min(x, 1.5) * 2; }
+        \\fn inferred(most: u64, w: f64) f64 { const root = @sqrt(@as(f64, @floatFromInt(most)) / w); return @floor(@min(root, 1000) * 100); }
+        \\fn rounded(x: f64) f64 { const r = @round(x); return @min(r, 11) * 2; }
+        \\fn cast(n: u32) f32 { const f = @floatFromInt(n); return @min(f, 11) * 2; }
         \\fn negative(x: u32) i64 { return @min(x, -1) * 2; }
         \\fn runtime(h: u32, k: u32) u32 { return k * @min(h, 11); }
         \\const scale: u32 = 2;

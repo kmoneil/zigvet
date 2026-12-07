@@ -73,9 +73,9 @@ fn readType(tree: *const Ast, node: Node.Index) ?Node.Index {
 }
 
 /// What the syntax shows of `node`'s sign: its declared type's
-/// (`declaredType`), `.len`'s and `@intFromPtr`'s (`usize`), or its
-/// operands' together for arithmetic. A literal shows nothing, as it takes
-/// the other operand's type.
+/// (`declaredType`), `.len`'s and `@intFromPtr`'s (`usize`), a float
+/// builtin's (`makesFloat`), or its operands' together for arithmetic. A
+/// literal shows nothing, as it takes the other operand's type.
 pub fn signOf(t: Types, node: Node.Index, depth: u8) Sign {
     const tree = t.tree;
     if (depth > 6) return .unknown;
@@ -83,7 +83,11 @@ pub fn signOf(t: Types, node: Node.Index, depth: u8) Sign {
     switch (tree.nodeTag(n)) {
         .number_literal, .char_literal => return .unknown,
         .field_access => if (std.mem.eql(u8, tree.tokenSlice(tree.nodeData(n).node_and_token[1]), "len")) return .unsigned,
-        .builtin_call_two, .builtin_call_two_comma => if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(n)), "@intFromPtr")) return .unsigned,
+        .builtin_call_two, .builtin_call_two_comma => {
+            const name = tree.tokenSlice(tree.nodeMainToken(n));
+            if (std.mem.eql(u8, name, "@intFromPtr")) return .unsigned;
+            if (makesFloat(name)) return .signed;
+        },
         .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor, .add_wrap, .sub_wrap, .mul_wrap, .add_sat, .sub_sat, .mul_sat => {
             const lhs, const rhs = tree.nodeData(n).node_and_node;
             return signOf(t, lhs, depth + 1).with(signOf(t, rhs, depth + 1));
@@ -95,6 +99,16 @@ pub fn signOf(t: Types, node: Node.Index, depth: u8) Sign {
         else => {},
     }
     return signOfType(tree, declaredType(t, n, depth) orelse return .unknown);
+}
+
+/// Whether the builtin `name` makes a float whatever it is given: the math
+/// builtins, which Zig 0.17.1 refuses an integer (`@sqrt` of a `u32` is
+/// "expected vector of floats or float type"), and the casts to a float.
+/// Not `@abs`, whose result for an `i32` is a `u32` (#345).
+fn makesFloat(name: []const u8) bool {
+    const floats = [_][]const u8{ "@sqrt", "@sin", "@cos", "@tan", "@exp", "@exp2", "@log", "@log2", "@log10", "@floor", "@ceil", "@trunc", "@round", "@floatFromInt", "@floatCast" };
+    for (floats) |float| if (std.mem.eql(u8, name, float)) return true;
+    return false;
 }
 
 /// What the type `type_expr` is, by its name: `usize`, `u32` and C's
@@ -169,7 +183,11 @@ test signOf {
         \\    const g = 1 + 2;
         \\    const h = d + 1;
         \\    const i = p.x;
-        \\    _ = .{ a, b, c, e, g, h, i };
+        \\    const j = @sqrt(@as(f64, @floatFromInt(n)));
+        \\    const k = @floor(j) * 2;
+        \\    const l = @floatFromInt(n);
+        \\    const m = @abs(d);
+        \\    _ = .{ a, b, c, e, g, h, i, j, k, l, m };
         \\}
         \\const Point = struct { x: i32 };
     ;
@@ -180,7 +198,8 @@ test signOf {
     const t: Types = try .init(arena.allocator(), &tree);
     const want = [_]struct { []const u8, Sign }{
         .{ "a", .unsigned }, .{ "b", .unsigned }, .{ "c", .unsigned }, .{ "e", .unsigned },
-        .{ "g", .unknown },  .{ "h", .signed },   .{ "i", .signed },
+        .{ "g", .unknown },  .{ "h", .signed },   .{ "i", .signed },   .{ "j", .signed },
+        .{ "k", .signed },   .{ "l", .signed },   .{ "m", .unknown },
     };
     // Each name's last use is in the tuple.
     for (want) |w| {
