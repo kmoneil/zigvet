@@ -260,8 +260,8 @@ pub const Finding = struct {
     };
 
     pub const Cached = struct {
-        /// The directory listed, or the path asked after, as written:
-        /// `"test"`.
+        /// The directory listed, the path asked after, or the program
+        /// run, as written: `"test"`.
         path: []const u8,
         shape: Shape,
 
@@ -272,6 +272,8 @@ pub const Finding = struct {
             walked,
             /// Asked whether it is there (#240).
             probed,
+            /// Run while configuring (#344).
+            ran,
         };
     };
 
@@ -713,6 +715,7 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
             .walked => try w.print("walks `{s}`, and `dependOnDirectoryContents` is not recursive, so a file added to a directory under it is not seen until something else changes the build", .{c.path}),
             .listed => try w.print("lists `{s}` to decide what to build, and nothing here tells Zig's configure cache, so a file added there is not seen until something else changes the build", .{c.path}),
             .probed => try w.print("asks whether `{s}` is there to decide what to build, and nothing here tells Zig's configure cache, so one made or removed later is not seen until something else changes the build", .{c.path}),
+            .ran => try w.print("runs `{s}` while the build configures, and nothing here tells Zig's configure cache, so later builds reuse what it printed and do not run it until something else changes the build", .{c.path}),
         },
         .unrun => |u| if (u.tests == 1)
             try w.writeAll("nothing the tests reach refers to this file, so its test never runs")

@@ -91,7 +91,7 @@ allocator copied while the original goes on allocating.
 
 | Rule | Catches | What goes wrong |
 |---|---|---|
-| [cached](cached.md) | A build script that lists a directory, or asks whether a path is there, to decide what to build, and never tells Zig's configure cache | A file added there, or the path once it is made, is not built until something else changes the build |
+| [cached](cached.md) | A build script that lists a directory, asks whether a path is there, or runs a program, to decide what to build, and never tells Zig's configure cache | A file added there, the path once it is made, or what the program would print now is not built until something else changes the build |
 | [unrun](unrun.md) | A file whose tests never run, because nothing the test build analyses refers to it | `zig build test` passes without them |
 | [hoard](hoard.md) | A fuzz target that keeps memory past one input, from an allocator the test runner does not check | It grows with every input until the run runs out of memory, and the leak check passes |
 

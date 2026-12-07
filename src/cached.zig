@@ -1,6 +1,6 @@
-//! Rule seventeen, cached: a build script that lists a directory, or asks
-//! whether a path is there, to decide what to build, and never tells Zig's
-//! configure cache.
+//! Rule seventeen, cached: a build script that lists a directory, asks
+//! whether a path is there, or runs a program, to decide what to build,
+//! and never tells Zig's configure cache.
 //!
 //!     var dir = try b.root.openDir(b.graph.io, "test", .{ .iterate = true });
 //!     defer dir.close(b.graph.io);
@@ -66,6 +66,22 @@
 //! too, by a call that names what the local is declared from (not `b`):
 //! `dependOnPresence(b, dir)` for `sub` of `const root, const sub = switch
 //! (dir) { ... }`.
+//!
+//! And a script that runs a program while it configures (#344):
+//!
+//!     const commit = b.run(&.{ "git", "rev-parse", "--short", "HEAD" });
+//!     options.addOption([]const u8, "commit", commit);
+//!
+//! `run`, `runFallible` and `runAllowFail` neither poison the cache nor
+//! tell it what the program read (`findProgram` poisons it), so after the
+//! next commit the build still says the old one, and a program run for
+//! what it does is not run at all. What runs is a call to one of the three
+//! on `b`. It is reported when the function makes no `dependOn...` call,
+//! which is how a script says what the program reads (`.git/logs/HEAD`
+//! for a commit), and does not turn the cache off: `poisonCache`, or
+//! `findProgram`, which calls it. Not in a file that reads a `build_root`
+//! field: Zig 0.16 has `run` and `runAllowFail` too, and no configure
+//! cache, and `b.build_root` is its field, gone from 0.17's `std.Build`.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -79,11 +95,14 @@ const kept = @import("kept.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 
-/// Appends a finding for every directory a build function lists, and every
-/// path it asks after, without telling the configure cache. Everything is
-/// allocated with `arena`.
+/// Appends a finding for every directory a build function lists, every
+/// path it asks after, and every program it runs, without telling the
+/// configure cache. Everything is allocated with `arena`.
 pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
     var helpers: Helpers = .{};
+    // Whether the file is for a Zig before 0.17, looked for at the first
+    // program run, which that Zig has too.
+    var before_cache: ?bool = null;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         if (tree.nodeTag(node) != .fn_decl) continue;
@@ -97,6 +116,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         for (seen.probes.items) |call| {
             if (!toldOf(tree, &seen, b, probedPath(tree, call))) try addProbe(arena, tree, findings, call, b);
         }
+        try addRuns(arena, tree, findings, &seen, b, &before_cache);
         // Told of the directory, when a walk goes on into those under it.
         if (seen.depends and (!seen.walks or seen.depends_in_loop)) continue;
         for (seen.lists.items) |call| try add(arena, tree, findings, call, b, seen);
@@ -124,6 +144,8 @@ const Seen = struct {
     /// The calls that ask whether a path of the build root is there, their
     /// failure taken as an answer.
     probes: std.ArrayList(Node.Index) = .empty,
+    /// The calls on `b` that run a program while configuring.
+    runs: std.ArrayList(Node.Index) = .empty,
     /// Every `dependOn...` call, for the paths each names.
     told: std.ArrayList(Node.Index) = .empty,
     /// A `dependOnDirectory...` call.
@@ -206,8 +228,8 @@ fn scan(arena: Allocator, tree: *const Ast, node: Node.Index, b: []const u8, in_
 }
 
 /// Notes in `seen` what `node` does when it is a method call the rule asks
-/// about: a listing, a walk, or something told to the configure cache; or
-/// a call by name to one of `helpers`.
+/// about: a listing, a walk, a program run, or something told to the
+/// configure cache; or a call by name to one of `helpers`.
 fn noteCall(arena: Allocator, tree: *const Ast, node: Node.Index, b: []const u8, in_loop: bool, seen: *Seen, helpers: ?*Helpers) Allocator.Error!void {
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, node) orelse return;
@@ -216,20 +238,85 @@ fn noteCall(arena: Allocator, tree: *const Ast, node: Node.Index, b: []const u8,
         return;
     }
     if (tree.nodeTag(call.ast.fn_expr) != .field_access) return;
-    const method = tree.tokenSlice(tree.nodeData(call.ast.fn_expr).node_and_token[1]);
-    if (std.mem.eql(u8, method, "openDir")) {
-        if (listsFromRoot(tree, node, call, b)) try seen.lists.append(arena, node);
-    } else if (std.mem.eql(u8, method, "dependOnDirectoryContents") or std.mem.eql(u8, method, "dependOnDirectoryMetadata")) {
-        try seen.told.append(arena, node);
-        seen.depends = true;
-        if (in_loop) seen.depends_in_loop = true;
-    } else if (std.mem.eql(u8, method, "dependOnFileContents") or std.mem.eql(u8, method, "dependOnFileMetadata")) {
-        try seen.told.append(arena, node);
-    } else if (std.mem.eql(u8, method, "poisonCache")) {
-        seen.poisoned = true;
-    } else if (std.mem.eql(u8, method, "walk") or std.mem.eql(u8, method, "walkSelectively")) {
-        seen.walks = true;
+    const receiver, const method_token = tree.nodeData(call.ast.fn_expr).node_and_token;
+    const method = std.meta.stringToEnum(Method, tree.tokenSlice(method_token)) orelse return;
+    switch (method) {
+        .openDir => if (listsFromRoot(tree, node, call, b)) try seen.lists.append(arena, node),
+        .dependOnDirectoryContents, .dependOnDirectoryMetadata => {
+            try seen.told.append(arena, node);
+            seen.depends = true;
+            if (in_loop) seen.depends_in_loop = true;
+        },
+        .dependOnFileContents, .dependOnFileMetadata => try seen.told.append(arena, node),
+        // findProgram poisons the cache itself, as it reads PATH.
+        .poisonCache, .findProgram => seen.poisoned = true,
+        .walk, .walkSelectively => seen.walks = true,
+        .run, .runFallible, .runAllowFail => if (call.ast.params.len > 0 and isName(tree, receiver, b)) try seen.runs.append(arena, node),
     }
+}
+
+/// The methods `noteCall` notes a call to.
+const Method = enum {
+    openDir,
+    dependOnDirectoryContents,
+    dependOnDirectoryMetadata,
+    dependOnFileContents,
+    dependOnFileMetadata,
+    poisonCache,
+    findProgram,
+    walk,
+    walkSelectively,
+    run,
+    runFallible,
+    runAllowFail,
+};
+
+/// Whether `node` is the name `name` alone.
+fn isName(tree: *const Ast, node: Node.Index, name: []const u8) bool {
+    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
+}
+
+/// Appends a finding for each program `seen` runs on `b`, when the
+/// function tells the configure cache of nothing, in a file for a Zig with
+/// one. Any dependency counts: a program says nothing of what it reads
+/// (#344). `before_cache` holds whether the file is for an older Zig, once
+/// looked for.
+fn addRuns(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding), seen: *const Seen, b: []const u8, before_cache: *?bool) Allocator.Error!void {
+    if (seen.runs.items.len == 0 or seen.told.items.len > 0) return;
+    const before = before_cache.* orelse readsBuildRoot(tree);
+    before_cache.* = before;
+    if (before) return;
+    for (seen.runs.items) |call| try addRun(arena, tree, findings, call, b);
+}
+
+/// Whether the file reads a field named `build_root`: `b.build_root`, the
+/// `std.Build` field of a Zig before 0.17, whose configure phase always
+/// runs. Zig 0.17's `std.Build` has none.
+fn readsBuildRoot(tree: *const Ast) bool {
+    for (0..tree.nodes.len) |i| {
+        const node: Node.Index = @fromBackingInt(@intCast(i));
+        if (tree.nodeTag(node) != .field_access) continue;
+        if (std.mem.eql(u8, tree.tokenSlice(tree.nodeData(node).node_and_token[1]), "build_root")) return true;
+    }
+    return false;
+}
+
+/// The program a run starts, as written: the first of its arguments when
+/// they are written out (`"git"` of `&.{ "git", "describe" }`), else the
+/// name they are held in, or `...`.
+fn program(tree: *const Ast, node: Node.Index) []const u8 {
+    var buffer: [1]Node.Index = undefined;
+    const argv = tree.fullCall(&buffer, node).?.ast.params[0];
+    const list = if (tree.nodeTag(argv) == .address_of) tree.nodeData(argv).node else argv;
+    var elements: [2]Node.Index = undefined;
+    const shown = if (tree.fullArrayInit(&elements, list)) |init|
+        (if (init.ast.elements.len > 0) init.ast.elements[0] else argv)
+    else
+        argv;
+    return switch (tree.nodeTag(shown)) {
+        .string_literal, .identifier, .field_access => tree.getNodeSource(shown),
+        else => "...",
+    };
 }
 
 /// Notes in `seen` what `call`, by name, tells the configure cache when it
@@ -544,9 +631,20 @@ fn addProbe(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding
     });
 }
 
+fn addRun(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding), node: Node.Index, b: []const u8) Allocator.Error!void {
+    try findings.append(arena, .{
+        .offset = tree.tokenStart(tree.firstToken(node)),
+        .hint = try arena.print("run it as a step instead, `{s}.addSystemCommand(...)` with `has_side_effects = true` and its `captureStdOut()` added as an import for `@embedFile`, which runs on every build; or `{s}.graph.poisonCache()` beside it, which configures anew on every build", .{ b, b }),
+        .detail = .{ .cached = .{
+            .path = program(tree, node),
+            .shape = .ran,
+        } },
+    });
+}
+
 /// Runs the rule over `source` and compares one line per finding,
-/// `line:col path`, and `walked` for a walk or `probed` for a path asked
-/// after, in source order.
+/// `line:col path`, and `walked` for a walk, `probed` for a path asked
+/// after, or `ran` for a program run, in source order.
 fn expectCached(source: [:0]const u8, expected: []const u8) !void {
     const gpa = std.testing.allocator;
     var tree = try Ast.parse(gpa, source, .{});
@@ -570,6 +668,7 @@ fn expectCached(source: [:0]const u8, expected: []const u8) !void {
             .listed => "",
             .walked => " walked",
             .probed => " probed",
+            .ran => " ran",
         } });
     }
     try expect.findings(@src(), expected, out.written());
@@ -699,4 +798,53 @@ test "a function of the file that tells of another path, or nothing, or only by 
         \\12:66 "test" walked
         \\
     );
+}
+
+test "a program run while the build configures (#344)" {
+    try expectCached(
+        \\pub fn build(b: *std.Build) void { const commit = switch (b.runFallible(&.{ "git", "rev-parse", "--short", "HEAD" }, .{})) { .success => |out| out, else => "" }; use(commit); }
+        \\fn version(b: *std.Build) []const u8 { return std.mem.trimEnd(u8, b.run(&.{ "git", "describe", "--tags" }), "\n"); }
+        \\fn old(b: *std.Build) ![]const u8 { var code: u8 = 0; return b.runAllowFail(&[_][]const u8{ "git", "describe" }, &code, .ignore); }
+        \\fn pkg(b: *std.Build, name: []const u8) []const u8 { const pkg_config = b.graph.environ_map.get("PKG_CONFIG") orelse "pkg-config"; return b.run(&.{ pkg_config, "--cflags-only-I", name }); }
+        \\fn held(b: *std.Build, command: []const []const u8) []const u8 { return b.run(command); }
+        \\fn joined(b: *std.Build, args: []const []const u8) ![]const u8 { return b.run(try std.mem.concat(b.allocator, []const u8, &.{ &.{"git"}, args })); }
+        \\fn effect(b: *std.Build) void { _ = b.run(&.{ "rm", "-rf", "snapshot" }); }
+        \\fn entry(b: *std.Build) []const u8 { _ = Entry{ .build_root = "." }; return b.run(&.{ "git", "describe" }); }
+    ,
+        \\1:59 "git" ran
+        \\2:67 "git" ran
+        \\3:62 "git" ran
+        \\4:139 pkg_config ran
+        \\5:73 command ran
+        \\6:73 ... ran
+        \\7:37 "rm" ran
+        \\8:77 "git" ran
+        \\
+    );
+}
+
+test "not reported: a run that is told, turns the cache off, is at make time, or for a Zig before 0.17 (#344)" {
+    try expectCached(
+        \\fn told(b: *std.Build) []const u8 { b.dependOnFileMetadata(b.path(".git/logs/HEAD")); return b.run(&.{ "git", "rev-parse", "HEAD" }); }
+        \\fn poisoned(b: *std.Build) []const u8 { b.graph.poisonCache(); return b.run(&.{ "git", "rev-parse", "HEAD" }); }
+        \\fn found(b: *std.Build) []const u8 { const git = b.findProgram(.{ .names = &.{"git"} }) orelse return ""; return b.run(&.{ git, "describe" }); }
+        \\fn watchGit(b: *std.Build) void { b.dependOnFileMetadata(b.path(".git/logs/HEAD")); }
+        \\fn helped(b: *std.Build) []const u8 { watchGit(b); return b.run(&.{ "git", "rev-parse", "HEAD" }); }
+        \\fn noCache(b: *std.Build) void { b.graph.poisonCache(); }
+        \\fn helperPoisons(b: *std.Build) []const u8 { noCache(b); return b.run(&.{ "git", "rev-parse", "HEAD" }); }
+        \\fn step(b: *std.Build, run: *std.Build.Step.Run) void { _ = b; run.run(); }
+        \\fn package(b: *std.Build, dep: *std.Build.Dependency) []const u8 { _ = b; return dep.builder.run(&.{"git"}); }
+        \\fn make(s: *std.Build.Step, options: std.Build.Step.MakeOptions) !void { _ = options; const b = s.owner; _ = b.run(&.{ "git", "describe" }); }
+    , "");
+    // A file that reads `build_root` anywhere is for a Zig before 0.17,
+    // whose configure phase always runs.
+    try expectCached(
+        \\fn version(b: *std.Build) []const u8 { return b.run(&.{ "git", "describe" }); }
+        \\fn root(b: *std.Build) []const u8 { return b.build_root.path orelse "."; }
+    , "");
+    // findProgram turns the cache off for a listing and a probe too.
+    try expectCached(
+        \\fn foundProbe(b: *std.Build) bool { _ = b.findProgram(.{ .names = &.{"git"} }); b.root.access(b.graph.io, "locales", .{}) catch return false; return true; }
+        \\fn foundList(b: *std.Build) !void { _ = b.findProgram(.{ .names = &.{"git"} }); var dir = try b.root.openDir(b.graph.io, "test", .{ .iterate = true }); _ = &dir; }
+    , "");
 }

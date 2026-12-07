@@ -119,8 +119,9 @@ first trips its rule, and the fix reports nothing.
   synced or given new permissions, which Linux refuses.
 - tail: `@call(.always_tail, ...)` with nothing that tests the backend,
   which every Debug build on x86_64 Linux fails to compile.
-- cached: a build script lists a directory, or asks whether a path is
-  there, to decide what to build, and never tells Zig's configure cache.
+- cached: a build script lists a directory, asks whether a path is
+  there, or runs a program, to decide what to build, and never tells
+  Zig's configure cache.
 - unrun: a file whose tests never run, because nothing the test build
   analyses names it.
 - hoard: a fuzz target keeps memory past one input, from an allocator

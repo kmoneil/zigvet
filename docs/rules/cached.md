@@ -5,8 +5,9 @@ parent: Rules
 
 # cached
 
-A build script that lists a directory, or asks whether a path is there, to
-decide what to build, and never tells Zig's configure cache.
+A build script that lists a directory, asks whether a path is there, or
+runs a program, to decide what to build, and never tells Zig's configure
+cache.
 
 ```zig
 var dir = try b.root.openDir(b.graph.io, "test", .{ .iterate = true });
@@ -46,6 +47,27 @@ A dependency on the path itself does not do it. In Zig 0.17.1 one on a
 path that is not there fails the configure
 (`error: configuration failed: FileSystemFailure`), and one made only when
 the path is there never sees it appear.
+
+And from running a program while the build configures:
+
+```zig
+const commit = b.run(&.{ "git", "rev-parse", "--short", "HEAD" });
+options.addOption([]const u8, "commit", commit);
+```
+
+`run`, `runFallible` and `runAllowFail` neither turn the cache off nor
+tell it what the program read; `findProgram` turns it off. After the next
+commit, `zig build` reuses the graph with the old commit in it, and the
+binary says the old one until something else changes the build. A program
+run for what it does, not what it prints, is not run again at all. The
+fix is to run it when the build runs, as a step:
+`b.addSystemCommand(...)` with `has_side_effects = true`, and its
+`captureStdOut()` added as an import that the code reads with
+`@embedFile`, which asks git on every build and recompiles only when the
+answer changes. Or `b.graph.poisonCache()` beside it, which configures
+anew on every build. For a commit, a dependency on what git writes at
+each one, `b.dependOnFileMetadata(b.path(".git/logs/HEAD"))`, works as
+well, though not for what `git diff` reports.
 
 ## What cached reports
 
@@ -90,6 +112,20 @@ dir)`). One that calls `poisonCache` turns the cache off for the caller.
 It is followed one level, and not by a name two functions of the file
 have.
 
+And a call to `run`, `runFallible` or `runAllowFail` on `b`, in a
+function with a `*std.Build` parameter `b`, when the function makes no
+`dependOn...` call and does not turn the cache off with `poisonCache`, or
+with `findProgram`, which calls it (either one, in the function or in a
+function of the file it calls). Any dependency counts, since the call
+does not say what the program reads. A call to `findProgram` keeps a
+listing or a path asked after in the same function from being reported,
+too. Not reported: a file that reads a `build_root` field anywhere. Zig
+0.16 has `run` and `runAllowFail` as well, and no configure cache, and
+`b.build_root` is its field, which 0.17's `std.Build` does not have. A
+step's make function, which runs on every build, has no `*std.Build`
+parameter, and is not read; a function with one that is called only from
+a make function is reported all the same.
+
 ## Found in real code
 
 Over Zig 0.17.0's standard library and compiler sources and the
@@ -110,5 +146,18 @@ already, by poisoning it where the path is missing or with a dependency on
 the nearest directory that exists, and are not reported. So is the
 framework's fix, a helper that makes the nearest directory above each
 path that is there a dependency, called before each probe.
+
+Of programs run while configuring, it reports none in the standard library
+or the application repos, and twenty in three of the public projects, all
+stale: the terminal emulator's version, asked of git in four calls, and
+two runs of `pkg-config`; a text editor's version text, with its branch
+and its uncommitted diff, in twelve calls; and the static site generator's
+`rm -rf` of each snapshot directory, which a cached configure does not
+run. Four others there run git while configuring and tell the cache
+already, and are not reported: a language server with a dependency on
+`.git/logs/HEAD`, a browser with `poisonCache()` beside the call, and two
+that find git with `findProgram` first, which turns the cache off. Three
+projects that run programs while configuring are for Zig 0.16, and read
+`b.build_root`, and are left out.
 
 [All rules](index.md)
