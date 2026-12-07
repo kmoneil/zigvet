@@ -52,3 +52,10 @@ file src/capped.zig
 == room left in the type
 -            if (apply(steps[0..count], m.largest) > top) {
 +            if (true) {
+
+# A local whose float type is inferred from a float builtin (#345).
+file src/ints.zig
+
+== a float builtin, which makes a float
+-            if (makesFloat(name)) return .signed;
++            if (false and makesFloat(name)) return .signed;

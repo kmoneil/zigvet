@@ -58,7 +58,10 @@ so `@min(n, 100) << 2` is 400 truncated to 7 bits, 16, for `n` of 100.
 Not reported:
 
 - an argument the file shows signed or a float: `@min` keeps an `i32`
-  (`@min(d, 100)` of `d: i32` is an `i32`) and a float;
+  (`@min(d, 100)` of `d: i32` is an `i32`) and a float. A local shows a
+  float by its type, or by an initializer that can only make one:
+  `const root = @sqrt(x)`, or `@floor`, `@round`, the other math builtins,
+  `@floatFromInt` and `@floatCast`;
 - a constant the narrow type cannot hold (`@min(cov, 1) * 255`), which
   Zig rejects for an integer, so the arguments are floats;
 - an operand that is not a constant, or a constant with a type written
