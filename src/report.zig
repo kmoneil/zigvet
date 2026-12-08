@@ -479,6 +479,10 @@ pub const Finding = struct {
         call: []const u8,
         /// Its first argument that is not a constant: `h.*`.
         operand: []const u8,
+        /// The local the arithmetic is on, when it is not straight on the
+        /// call: a `const` set to the call with no type written, which
+        /// takes the call's type (#350).
+        local: ?[]const u8 = null,
         /// The bits of the call's type: 4 for `u4`.
         bits: u16,
         /// The most the call can return: 11.
@@ -895,7 +899,11 @@ fn writeNarrow(w: *Writer, n: Finding.Narrow) Writer.Error!void {
 /// capped's message: a shift drops bits in every build mode, and a sum or
 /// a product overflows.
 fn writeCapped(w: *Writer, c: Finding.Capped) Writer.Error!void {
-    try w.print("`{s}` is computed in u{d}, the narrowest type that holds the {d} `{s}` can return, and ", .{ c.expression, c.bits, c.largest, c.call });
+    if (c.local) |local| {
+        try w.print("`{s}` is computed in u{d}, the type `{s}` takes from `{s}` with none written, the narrowest that holds the {d} the call can return, and ", .{ c.expression, c.bits, local, c.call, c.largest });
+    } else {
+        try w.print("`{s}` is computed in u{d}, the narrowest type that holds the {d} `{s}` can return, and ", .{ c.expression, c.bits, c.largest, c.call });
+    }
     if (c.shifted) {
         try w.print("drops the bits it shifts out when the call returns {d} or more, in every build mode", .{c.from});
     } else {

@@ -240,7 +240,7 @@ allocator copied while the original goes on allocating.
 | [counter](docs/rules/counter.md) | A `u8` or `u16` counter stepped while it is less than the `.len` of the slice it walks (`while (level < line.len and line[level] == '#') level += 1`) | The test still holds at 255, so the step overflows on a longer slice: a panic, or in ReleaseFast a loop that may never end |
 | [remainder](docs/rules/remainder.md) | A remainder taken by hand from a floor division of a signed parameter (`t - @divFloor(t, 86400) * 86400`) | The product overflows for a `t` near the type's minimum, where `@mod` gives the answer: a panic, or undefined behavior in ReleaseFast, one odd timestamp away |
 | [parsed](docs/rules/parsed.md) | An `i64`, `isize` or `i128` from `parseInt` in a plain `-` or `+` with nothing bounding it first (`now_s - at`, `at` parsed from a header) | One of the type's two ends overflows whatever the other operand is, and the text's writer picks it: a remote panic, or a wrapped result in ReleaseFast |
-| [capped](docs/rules/capped.md) | `+`, `*` or `<<` by a constant straight on `@min(x, N)` (`2 * @min(h, 11)`) | `@min` types it as the narrowest unsigned integer that holds N, a `u4` for 11, so `2 *` it overflows from 8: a panic, or a wrong value in ReleaseFast; a shift drops bits in every mode |
+| [capped](docs/rules/capped.md) | `+`, `*` or `<<` by a constant straight on `@min(x, N)` (`2 * @min(h, 11)`), or on a `const` set to it with no type written | `@min` types it as the narrowest unsigned integer that holds N, a `u4` for 11, so `2 *` it overflows from 8: a panic, or a wrong value in ReleaseFast; a shift drops bits in every mode |
 
 ### Portability
 

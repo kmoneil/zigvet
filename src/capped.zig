@@ -23,6 +23,13 @@
 //! the largest values of the arguments declared unsigned (`u4` for 11).
 //! Times 2 or more, or shifted by 1 or more, that is always past it.
 //!
+//! The same arithmetic one step later is reported too (#350): on a use of a
+//! `const` whose whole initializer is such a call, with no type written.
+//! The local has the call's narrow type, so `const chunks = @min(n / 32,
+//! 173);` is a `u8` and `chunks * 32` overflows from 8. Written with its
+//! type, `const chunks: usize = ...`, the local widens the result and is
+//! the fix.
+//!
 //! Not reported: an argument the file shows signed or a float, which
 //! `@min` keeps (`@min` of an `i32` and 11 is an `i32`), by its type or by
 //! an initializer that can only make a float (`const root = @sqrt(x)`,
@@ -64,32 +71,90 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         if (t == null) t = try .init(arena, tree);
         if (atComptime(t.?, node)) continue;
         const min = Min.of(t.?, node) orelse continue;
-        const past = min.overflow(t.?) orelse continue;
-        try findings.append(arena, .{
-            .offset = tree.tokenStart(tree.firstToken(past.node)),
-            .hint = try hint(arena, tree, min),
-            .detail = .{ .capped = .{
-                .expression = tree.getNodeSource(past.node),
-                .call = tree.getNodeSource(node),
-                .operand = tree.getNodeSource(min.operand),
-                .bits = min.bits(),
-                .largest = min.largest,
-                .from = past.from,
-                .shifted = past.shifted,
-            } },
-        });
+        if (min.overflow(t.?, node)) |past| {
+            try findings.append(arena, try found(arena, tree, min, past, null));
+            continue;
+        }
+        try onLocal(arena, t.?, min, findings);
     }
 }
 
+/// Appends a finding for every sum, product or shift of a constant and a
+/// use of the local that `min`'s call is all of with no type written: the
+/// local has the call's narrow type, so the arithmetic on it is computed
+/// there as it is straight on the call (#350).
+fn onLocal(arena: Allocator, t: Types, min: Min, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
+    const local = inferredLocal(t, min.call) orelse return;
+    const name = tree.tokenSlice(local.ast.mut_token + 1);
+    for (0..tree.nodes.len) |i| {
+        const use: Node.Index = @fromBackingInt(@intCast(i));
+        if (tree.nodeTag(use) != .identifier) continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(use)), name)) continue;
+        const decl = constDecl(t, use) orelse continue;
+        if (decl.ast.mut_token != local.ast.mut_token) continue;
+        if (atComptime(t, use)) continue;
+        const past = min.overflow(t, use) orelse continue;
+        try findings.append(arena, try found(arena, tree, min, past, name));
+    }
+}
+
+/// The finding for the arithmetic `past` on `min`'s call, or on `local`,
+/// the name of the local that takes the call's type.
+fn found(arena: Allocator, tree: *const Ast, min: Min, past: Past, local: ?[]const u8) Allocator.Error!Finding {
+    return .{
+        .offset = tree.tokenStart(tree.firstToken(past.node)),
+        .hint = try hint(arena, tree, min, local),
+        .detail = .{ .capped = .{
+            .expression = tree.getNodeSource(past.node),
+            .call = tree.getNodeSource(min.call),
+            .operand = tree.getNodeSource(min.operand),
+            .local = local,
+            .bits = min.bits(),
+            .largest = min.largest,
+            .from = past.from,
+            .shifted = past.shifted,
+        } },
+    };
+}
+
 /// The fix, written out: `@as(u32, @min(h.*, 11))`, with the operand's
-/// type when the file shows it, and `usize` for a `.len`.
-fn hint(arena: Allocator, tree: *const Ast, min: Min) Allocator.Error![]const u8 {
+/// type when the file shows it, and `usize` for a `.len`; for a `local`
+/// that takes the call's type, its declaration with that type written.
+fn hint(arena: Allocator, tree: *const Ast, min: Min, local: ?[]const u8) Allocator.Error![]const u8 {
     const call = tree.getNodeSource(min.call);
     const wide: ?[]const u8 = if (min.declared) |declared| tree.getNodeSource(declared) else if (isLen(tree, min.operand)) "usize" else null;
+    if (local) |name| {
+        if (wide) |type_name| {
+            return arena.print("write the local's type, which widens the call's result before the arithmetic: `const {s}: {s} = {s};`", .{ name, type_name, call });
+        }
+        return arena.print("write the local's type, which widens the call's result before the arithmetic: `const {s}: T = {s};` with `T` the type of `{s}`", .{ name, call, tree.getNodeSource(min.operand) });
+    }
     if (wide) |name| {
         return arena.print("widen it before the arithmetic, `@as({s}, {s})`, or give it a local declared `{s}`", .{ name, call, name });
     }
     return arena.print("widen it before the arithmetic, `@as(T, {s})` with `T` the type of `{s}`, or give it a local declared so", .{ call, tree.getNodeSource(min.operand) });
+}
+
+/// The declaration `call` is the whole initializer of, through
+/// parentheses, when it writes no type: the local then has the call's
+/// narrow type. A typed one widens. Its uses are found by `constDecl`,
+/// which leaves a `var` out.
+fn inferredLocal(t: Types, call: Node.Index) ?Ast.full.VarDecl {
+    const tree = t.tree;
+    var child = call;
+    var up = t.parents[@backingInt(call)].unwrap();
+    while (up) |parent| : ({
+        child = parent;
+        up = t.parents[@backingInt(parent)].unwrap();
+    }) {
+        if (tree.nodeTag(parent) == .grouped_expression) continue;
+        const decl = tree.fullVarDecl(parent) orelse return null;
+        if (decl.ast.init_node.unwrap() != child) return null;
+        if (decl.ast.type_node != .none) return null;
+        return decl;
+    }
+    return null;
 }
 
 /// A `@min` call with a constant bound, and what it can return.
@@ -153,14 +218,15 @@ const Min = struct {
         return 64 - @clz(m.largest);
     }
 
-    /// Where the arithmetic around the call first passes its type, through
-    /// parentheses and `+`, `*` or `<<` by a constant, and the least value
-    /// of the call from which it does.
-    fn overflow(m: Min, t: Types) ?Past {
+    /// Where the arithmetic around `start`, the call or a use of a local
+    /// that has its type, first passes that type, through parentheses and
+    /// `+`, `*` or `<<` by a constant, and the least value of the call
+    /// from which it does.
+    fn overflow(m: Min, t: Types, start: Node.Index) ?Past {
         const top = (@as(u64, 1) << @intCast(m.bits())) - 1;
         var steps: [8]Step = undefined;
         var count: usize = 0;
-        var child = m.call;
+        var child = start;
         var up = t.parents[@backingInt(child)].unwrap();
         while (up) |parent| : ({
             child = parent;
@@ -234,10 +300,18 @@ fn first(steps: []const Step, largest: u64, top: u64) u64 {
     return lo;
 }
 
-/// Whether `node` is `x.len`.
+/// Whether `node` is `x.len`, or that over a number literal (`x.len / 32`),
+/// a `usize` too.
 fn isLen(tree: *const Ast, node: Node.Index) bool {
     const n = ints.unparen(tree, node);
-    return tree.nodeTag(n) == .field_access and std.mem.eql(u8, tree.tokenSlice(tree.nodeData(n).node_and_token[1]), "len");
+    switch (tree.nodeTag(n)) {
+        .field_access => return std.mem.eql(u8, tree.tokenSlice(tree.nodeData(n).node_and_token[1]), "len"),
+        .div => {
+            const lhs, const rhs = tree.nodeData(n).node_and_node;
+            return tree.nodeTag(ints.unparen(tree, rhs)) == .number_literal and isLen(tree, lhs);
+        },
+        else => return false,
+    }
 }
 
 /// Whether Zig evaluates `node` at comptime, or never, as the syntax
@@ -440,6 +514,50 @@ test "not past it: widened, room left, signed, a float, a typed or runtime opera
         \\fn minus(h: u32) u32 { return (@min(h, 11) - 1) * 2; }
         \\fn notMin(h: u32) u32 { return @max(h, 11) * 2; }
         \\fn varBound(h: u32) u32 { var b: u32 = 11; b += 0; return @min(h, b) * 2; }
+    , "");
+}
+
+test "arithmetic on a const set to @min with no type written, which has the narrow type (#350)" {
+    try expectCapped(
+        \\fn walk(data: []const u8) usize {
+        \\    var rest = data;
+        \\    var steps: usize = 0;
+        \\    while (rest.len >= 32) {
+        \\        const chunks = @min(rest.len / 32, 173);
+        \\        rest = rest[chunks * 32 ..];
+        \\        steps += 1;
+        \\    }
+        \\    return steps;
+        \\}
+        \\fn grouped(n: u32) u32 { const c = (@min(n, 11)); return (c + 1) * 2; }
+        \\fn shifted(n: usize) usize { const c = @min(n, 100); return c << 2; }
+        \\fn inner(n: u32, deep: bool) u32 { const c = @min(n, 11); if (deep) { return 2 * c; } return c; }
+        \\fn named(n: u32) u32 { const cap = 7; const k = 2; const c = @min(n, cap); return k * c; }
+    ,
+        \\6:21 chunks * 32 (u8 of 173, past from 8)
+        \\11:58 (c + 1) * 2 (u4 of 11, past from 7)
+        \\12:61 c << 2 (u7 of 100, past from 32, shifted)
+        \\13:78 2 * c (u4 of 11, past from 8)
+        \\14:83 k * c (u3 of 7, past from 4)
+        \\
+    );
+}
+
+test "not past it on a local: typed, a var, room left, widened, another of the name, comptime, a float" {
+    try expectCapped(
+        \\fn typed(n: u32) u32 { const c: u32 = @min(n, 11); return c * 2; }
+        \\fn variable(n: u32) u32 { var c = @min(n, 11); c -= 1; return c * 2; }
+        \\fn room(n: u32) u32 { const c = @min(n, 11); return c + 4; }
+        \\fn widened(n: u32) u32 { const c = @min(n, 11); return @as(u32, c) * 2; }
+        \\fn runtime(n: u32, k: u32) u32 { const c = @min(n, 11); return c * k; }
+        \\fn wrapping(n: u32) u4 { const c = @min(n, 11); return c *% 2; }
+        \\fn unused(n: u32) u4 { const c = @min(n, 11); return c; }
+        \\fn other(n: u32) u32 { const c = 3; return c * 2 + n; }
+        \\fn parameter(c: u32) u32 { return c * 2; }
+        \\fn typeOf(n: u32) type { const c = @min(n, 11); return @TypeOf(c * 2); }
+        \\fn aligned(n: u32) u32 { const c align(@min(n, 4)) = n; return c * 2; }
+        \\fn float(x: f64) f64 { const r = @round(x); const c = @min(r, 11); return c * 2; }
+        \\fn signed(d: i32) i32 { const c = @min(d, 100); return c * 2; }
     , "");
 }
 
