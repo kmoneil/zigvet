@@ -53,6 +53,24 @@ file src/capped.zig
 -            if (apply(steps[0..count], m.largest) > top) {
 +            if (true) {
 
+# A local set to the call with no type written (#350).
+
+== a local with its type written, which widens
+-        if (decl.ast.type_node != .none) return null;
++        if (false and decl.ast.type_node != .none) return null;
+
+== a local the call is all of, not one it is the alignment of
+-        if (decl.ast.init_node.unwrap() != child) return null;
++        if (false and decl.ast.init_node.unwrap() != child) return null;
+
+== a use of that local, not of another of its name
+-        if (decl.ast.mut_token != local.ast.mut_token) continue;
++        if (false and decl.ast.mut_token != local.ast.mut_token) continue;
+
+== a use not at comptime, nor in @TypeOf
+-        if (atComptime(t, use)) continue;
++        if (false and atComptime(t, use)) continue;
+
 # A local whose float type is inferred from a float builtin (#345).
 file src/ints.zig
 

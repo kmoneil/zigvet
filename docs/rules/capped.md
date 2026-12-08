@@ -38,6 +38,27 @@ const capped: u32 = @min(h.*, 11);
 const adjust = 2 * capped;
 ```
 
+The local has to write its type. One that does not takes the narrow type
+from the call, and arithmetic on it overflows the same, one line later:
+
+```zig
+pub fn walk(data: []const u8) usize {
+    var rest = data;
+    var steps: usize = 0;
+    while (rest.len >= 32) {
+        const chunks = @min(rest.len / 32, 173);
+        rest = rest[chunks * 32 ..];
+        steps += 1;
+    }
+    return steps;
+}
+```
+
+`chunks` is a `u8`, the narrowest type that holds 173, so `chunks * 32`
+overflows from 8 chunks: a panic in Debug, and in ReleaseFast a slice
+start of `chunks * 32` modulo 256, which for 8 chunks is 0, and the loop
+never ends. `const chunks: usize = @min(rest.len / 32, 173);` is the fix.
+
 ## What capped reports
 
 A `@min` call with one argument a bound, a number literal or a `const` the
@@ -52,6 +73,12 @@ type is the narrowest that holds its largest value; a sum passes it when
 the constant is more than the room left (`@min(x, 11) + 4` reaches 15 and
 fits, `+ 5` does not).
 
+The same arithmetic on a use of a `const` whose whole initializer is such
+a call, with no type written
+([#350](https://github.com/kmoneil/zigvet/issues/350)): the local has the
+call's type. Each use is judged alone. Only the local set straight to the
+call is followed, not a second local set to the first, nor a `var`.
+
 `<<` does not panic: the bits shifted out are dropped in every build mode,
 so `@min(n, 100) << 2` is 400 truncated to 7 bits, 16, for `n` of 100.
 
@@ -64,6 +91,9 @@ Not reported:
   `@floatFromInt` and `@floatCast`;
 - a constant the narrow type cannot hold (`@min(cov, 1) * 255`), which
   Zig rejects for an integer, so the arguments are floats;
+- a local set to the call with its type written
+  (`const capped: u32 = @min(h, 11);`), which widens the result, and a use
+  of an untyped one that is widened first (`@as(u32, capped) * 2`);
 - an operand that is not a constant, or a constant with a type written
   (`const scale: u32 = 2;`), whose type the arithmetic takes when it is
   wider;
@@ -87,6 +117,14 @@ path:line:col: capped: `<expression>` is computed in u<bits>, the narrowest type
 
 For a shift, "drops the bits it shifts out when the call returns <from>
 or more, in every build mode". The line and column are the arithmetic's.
+
+For arithmetic on a local, the report names it and the hint is its
+declaration with the type written:
+
+```
+path:line:col: capped: `<expression>` is computed in u<bits>, the type `<local>` takes from `<call>` with none written, the narrowest that holds the <largest> the call can return, and overflows when the call returns <from> or more: a panic in Debug and ReleaseSafe, a wrong value in ReleaseFast
+    hint: write the local's type, which widens the call's result before the arithmetic: `const <local>: <type> = <call>;`
+```
 
 An argument whose type the file does not show (a pointer capture's
 `h.*`, a field of a type from another file) is taken as unsigned: a
