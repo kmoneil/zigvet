@@ -1,0 +1,78 @@
+# GitHub sometimes finds no runner for a job. After about 15 minutes it gives
+# up, and the job ends cancelled, no step run, under the annotation "The job
+# was not acquired by Runner of type hosted even after multiple attempts".
+# macOS arm64 is where it happens: from 2026-10-28 to 2026-12-09, 32 ci runs
+# failed for that alone: 16 re-run by hand, three of which went without a
+# runner a second time, and 16 left red. Nothing in a workflow makes a
+# runner appear (timeout-minutes counts only from when a job starts), so
+# this does what was done by hand: re-runs the failed jobs of a ci run whose
+# every failure is a job no runner took, or a step that only failed because
+# one such job did not finish.
+#
+# A run is re-run at most twice; a third wait for a runner is left to a
+# person. A run with any other failure is left alone, starved jobs and all:
+# re-running it would run that failure again too. release runs only on
+# ubuntu-latest, where no runner has been missing, so it is not watched.
+name: rerun
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  rerun:
+    name: re-run jobs no runner took
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # actions: write to re-run; checks: read for each job's annotations.
+    permissions:
+      actions: write
+      checks: read
+    steps:
+      - name: re-run if every failure is a job no runner took
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          # Steps that fail only because a job they need did not finish, one
+          # per line: ci.yml's `reproducible` job, by its step's name.
+          WAITED: |
+            both builds finished
+        run: |
+          set -euo pipefail
+          failed=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out")
+                  | [(.id | tostring), .name, ([.steps[] | select(.conclusion == "failure") | .name] | join(","))]
+                  | @tsv')
+          if [ -z "$failed" ]; then
+            echo "Run $RUN attempt $ATTEMPT has no failed job: nothing to re-run"
+            exit 0
+          fi
+          starved=0
+          while IFS=$'\t' read -r job name step; do
+            if [ -n "$step" ] && grep -Fxq -- "$step" <<< "$WAITED"; then
+              echo "$name: failed at \"$step\", waiting on another job"
+              continue
+            fi
+            notes=$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$job/annotations" --jq '.[].message')
+            case $notes in
+              *"was not acquired by Runner"*)
+                echo "$name: no runner took it"
+                starved=$((starved + 1))
+                ;;
+              *)
+                echo "$name failed for another reason, so run $RUN is left alone"
+                exit 0
+                ;;
+            esac
+          done <<< "$failed"
+          if [ "$starved" -eq 0 ]; then
+            echo "No job in run $RUN went without a runner, so it is left alone"
+            exit 0
+          fi
+          echo "Run $RUN attempt $ATTEMPT failed only for want of a runner: re-running its failed jobs"
+          gh run rerun "$RUN" --repo "$GITHUB_REPOSITORY" --failed
