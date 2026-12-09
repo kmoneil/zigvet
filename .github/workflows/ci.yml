@@ -137,7 +137,8 @@ jobs:
           path: zig-out/release/SHA256SUMS
 
   # Runs when a build failed too, and fails then: a required check that is
-  # skipped would pass.
+  # skipped would pass. rerun.yml knows the step that fails then by its name,
+  # so renaming it means updating rerun.yml's WAITED in the same change.
   reproducible:
     name: reproducible
     needs: reproducible-build
