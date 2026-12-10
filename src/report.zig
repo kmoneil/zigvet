@@ -225,6 +225,12 @@ pub const Finding = struct {
         /// For a method's result, what ties it to what is freed, as the
         /// message reads: "`finish`'s doc comment ties to `call`".
         owner: []const u8 = "",
+        /// For a reset in a loop (#356), the arena reset, as written:
+        /// `arena`. Then `release` is the reset, `arena.reset(.free_all)`,
+        /// and `returned` what the loop walks, `try words(a)`.
+        arena: []const u8 = "",
+        /// For a reset in a loop, the line of what the loop walks, from 1.
+        line: usize = 0,
     };
 
     pub const Grow = struct {
@@ -783,6 +789,7 @@ fn writeStale(w: *Writer, s: Finding.Stale) Writer.Error!void {
 }
 
 fn writeFreed(w: *Writer, f: Finding.Freed) Writer.Error!void {
+    if (f.arena.len != 0) return w.print("`{s}` frees what the loop on line {d} still walks: `{s}` is memory of `{s}`, so every turn after this one reads freed memory", .{ f.release, f.line, f.returned, f.arena });
     try w.print("returns `{s}`", .{f.returned});
     if (f.through.len != 0) try w.print(" as `{s}`", .{f.through});
     if (f.borrowed.len != 0) {

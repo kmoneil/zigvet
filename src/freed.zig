@@ -50,6 +50,27 @@
 //! over (`toOwnedSlice`); a length or an element read out of it; an
 //! `errdefer`, or a `defer` behind an `if`, which may not free on this path;
 //! and a `return` after an assignment to `x`.
+//!
+//! The same memory read on a loop's next turn (#356): `x.reset(mode)`, an
+//! arena's reset, in the body of a `for` or a `while` that walks memory of
+//! `x`:
+//!
+//!     const a = arena.allocator();
+//!     for (try words(a)) |w| {
+//!         use(w);
+//!         _ = arena.reset(.retain_capacity);
+//!     }
+//!
+//! The reset frees the slice the loop walks, so every turn after it reads
+//! freed memory. What the loop walks is a `for` input, or a local a
+//! `while`'s condition reads through (`it.next()`, `all.len`), that is a
+//! call handed `x`'s allocator (`x.allocator()`, or a local declared with
+//! it), a local made by one or built with one before the loop
+//! (`try list.append(a, w)`), or a slice, field or view method of one.
+//! Not reported: a reset of another arena; a loop over memory nothing here
+//! ties to the arena; a reset followed in a block around it by a `return`
+//! or a `break` out of the loop; one in the loop's `else`, or under an
+//! `errdefer`; and a `reset` of no argument or several.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -67,11 +88,20 @@ const Finding = report.Finding;
 const types = @import("types.zig");
 
 /// Appends a finding for every `return` of what a `defer` before it in its
-/// block frees. Everything is allocated with `arena`.
+/// block frees, and for every reset of an arena in a loop over its memory.
+/// Everything is allocated with `arena`.
 pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
     // What the file shows of its types, made the first time a method's
-    // result is asked about.
+    // result, or a reset, is asked about.
     var file_types: ?types.Types = null;
+    try checkReturns(arena, tree, &file_types, findings);
+    // Most files reset nothing: look before reading a node.
+    if (std.mem.find(u8, tree.source, ".reset(") != null) try checkResets(arena, tree, &file_types, findings);
+}
+
+/// Appends a finding for every `return` of what a `defer` before it in its
+/// block frees.
+fn checkReturns(arena: Allocator, tree: *const Ast, file_types: *?types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
     for (0..tree.nodes.len) |i| {
         const block: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [2]Node.Index = undefined;
@@ -103,7 +133,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
                 if (tree.nodeMainToken(node) > until) continue;
                 const value = tree.nodeData(node).opt_node.unwrap() orelse continue;
                 var views: std.ArrayList(View) = .empty;
-                const scope: Scope = .{ .nodes = nodes.items, .at = tree.nodeMainToken(node), .types = &file_types };
+                const scope: Scope = .{ .nodes = nodes.items, .at = tree.nodeMainToken(node), .types = file_types };
                 try viewsOf(arena, tree, value, name, scope, "", &views);
                 for (views.items) |view| try findings.append(arena, try findingOf(arena, tree, view, name, call, operand));
             }
@@ -111,6 +141,215 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
     }
 }
 
+/// Appends a finding for every `x.reset(mode)` in the body of a loop that
+/// walks memory allocated from `x` (#356).
+fn checkResets(arena: Allocator, tree: *const Ast, file_types: *?types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    for (0..tree.nodes.len) |i| {
+        const call: Node.Index = @fromBackingInt(@intCast(i));
+        const place = resetOf(tree, call) orelse continue;
+        if (file_types.* == null) file_types.* = try .init(arena, tree);
+        const resets: Resets = .{ .tree = tree, .t = file_types.*.?, .place = tree.getNodeSource(place) };
+        const operand = resets.walked(call) orelse continue;
+        const at = report.location(tree.source, tree.tokenStart(tree.firstToken(operand)));
+        try findings.append(arena, .{
+            .offset = tree.tokenStart(tree.firstToken(resets.statementOf(call))),
+            .hint = hint_reset,
+            .detail = .{ .freed = .{
+                .returned = tree.getNodeSource(operand),
+                .release = tree.getNodeSource(call),
+                .arena = resets.place,
+                .line = at.line + 1,
+            } },
+        });
+    }
+}
+
+/// The arena `node` resets, when it is `x.reset(mode)` with `x` a name or
+/// a field of one: `ArenaAllocator.reset` takes the one argument.
+fn resetOf(tree: *const Ast, node: Node.Index) ?Node.Index {
+    var buffer: [1]Node.Index = undefined;
+    const call = tree.fullCall(&buffer, node) orelse return null;
+    if (call.ast.params.len != 1 or tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
+    const receiver, const method = tree.nodeData(call.ast.fn_expr).node_and_token;
+    if (!std.mem.eql(u8, tree.tokenSlice(method), "reset") or !isPlace(tree, receiver)) return null;
+    return receiver;
+}
+
+/// A reset of the arena `place`, as written, and what ties a loop around
+/// it to that arena's memory (#356).
+const Resets = struct {
+    tree: *const Ast,
+    t: types.Types,
+    place: []const u8,
+
+    /// What the innermost loop around `call` walks that is memory of the
+    /// arena, when `call` is in its body and a path leads from it to the
+    /// loop's next turn.
+    fn walked(r: Resets, call: Node.Index) ?Node.Index {
+        const tree = r.tree;
+        var child = call;
+        var up = r.t.parents[@backingInt(call)].unwrap();
+        while (up) |parent| : ({
+            child = parent;
+            up = r.t.parents[@backingInt(parent)].unwrap();
+        }) {
+            if (kept.isNested(tree.nodeTag(parent))) return null;
+            switch (tree.nodeTag(parent)) {
+                // An `errdefer` runs as the function leaves.
+                .test_decl, .@"errdefer" => return null,
+                .while_simple, .while_cont, .@"while", .for_simple, .@"for" => {
+                    if (!grow.isBody(tree, parent, child)) continue;
+                    const operand = r.operandOf(parent) orelse continue;
+                    if (!r.leaves(call, parent)) return operand;
+                },
+                else => {},
+            }
+        }
+        return null;
+    }
+
+    /// The statement to report `call` at: `_ = arena.reset(...)` whole.
+    fn statementOf(r: Resets, call: Node.Index) Node.Index {
+        const parent = r.t.parents[@backingInt(call)].unwrap() orelse return call;
+        return if (r.tree.nodeTag(parent) == .assign) parent else call;
+    }
+
+    /// Whether every path from `call` leaves `loop` before its next turn:
+    /// a `return`, or a `break` out of the loop, is a later statement of a
+    /// block around the call.
+    fn leaves(r: Resets, call: Node.Index, loop: Node.Index) bool {
+        const tree = r.tree;
+        var child = call;
+        var up = r.t.parents[@backingInt(call)].unwrap();
+        while (up) |parent| : ({
+            child = parent;
+            up = r.t.parents[@backingInt(parent)].unwrap();
+        }) {
+            if (parent == loop) return false;
+            var buffer: [2]Node.Index = undefined;
+            const statements = tree.blockStatements(&buffer, parent) orelse continue;
+            const at = std.mem.findScalar(Node.Index, statements, child) orelse continue;
+            for (statements[at + 1 ..]) |later| switch (tree.nodeTag(later)) {
+                .@"return" => return true,
+                .@"break" => {
+                    const target = grow.jumpTarget(tree, r.t.parents, later) orelse continue;
+                    if (grow.inside(r.t.parents, loop, target)) return true;
+                },
+                else => {},
+            };
+        }
+        return false;
+    }
+
+    /// What `loop` walks that is memory of the arena: an input of a `for`,
+    /// or a local a `while`'s condition reads through (`it.next()`,
+    /// `words.len`, `words[i]`).
+    fn operandOf(r: Resets, loop: Node.Index) ?Node.Index {
+        const tree = r.tree;
+        if (tree.fullFor(loop)) |full| {
+            for (full.ast.inputs) |input| {
+                if (r.fromArena(input, 0)) return input;
+            }
+            return null;
+        }
+        const condition = tree.fullWhile(loop).?.ast.cond_expr;
+        const first = tree.firstToken(condition);
+        const last = tree.lastToken(condition);
+        for (0..tree.nodes.len) |i| {
+            const node: Node.Index = @fromBackingInt(@intCast(i));
+            if (tree.nodeTag(node) != .identifier) continue;
+            const token = tree.nodeMainToken(node);
+            if (token < first or token > last or !r.readThrough(node)) continue;
+            if (r.fromArena(node, 0)) return node;
+        }
+        return null;
+    }
+
+    /// Whether `name`, an identifier, is what a field or an element is
+    /// read from, or a method called on: `name.len`, `name[i]`.
+    fn readThrough(r: Resets, name: Node.Index) bool {
+        const tree = r.tree;
+        const parent = r.t.parents[@backingInt(name)].unwrap() orelse return false;
+        return switch (tree.nodeTag(parent)) {
+            .field_access => true,
+            .array_access => tree.nodeData(parent).node_and_node[0] == name,
+            else => false,
+        };
+    }
+
+    /// Whether `node` is memory allocated from the arena, or a view of
+    /// some: a call handed the arena's allocator (`try words(a)`,
+    /// `a.alloc(u8, n)`), a local made by one or built with one before the
+    /// loop (`try list.append(a, x)`), or a slice, a field or a view
+    /// method (`map.keys()`) of one.
+    fn fromArena(r: Resets, node: Node.Index, depth: u8) bool {
+        const tree = r.tree;
+        if (depth > 6) return false;
+        switch (tree.nodeTag(node)) {
+            .grouped_expression, .field_access => return r.fromArena(tree.nodeData(node).node_and_token[0], depth + 1),
+            .@"try", .address_of => return r.fromArena(tree.nodeData(node).node, depth + 1),
+            .@"catch", .@"orelse", .array_access => return r.fromArena(tree.nodeData(node).node_and_node[0], depth + 1),
+            .slice_open, .slice, .slice_sentinel => return r.fromArena(tree.fullSlice(node).?.ast.sliced, depth + 1),
+            .identifier => {
+                const init = r.t.localInit(node) orelse return false;
+                return r.fromArena(init, depth + 1) or r.builtWith(node, init);
+            },
+            else => {},
+        }
+        var buffer: [1]Node.Index = undefined;
+        const call = tree.fullCall(&buffer, node) orelse return false;
+        if (r.takesAllocator(call)) return true;
+        if (call.ast.params.len != 0 or tree.nodeTag(call.ast.fn_expr) != .field_access) return false;
+        return r.fromArena(tree.nodeData(call.ast.fn_expr).node_and_token[0], depth + 1);
+    }
+
+    /// Whether a method called on the local `use` names, between its
+    /// declaration (with `init`) and `use`, is handed the arena's
+    /// allocator: `try list.append(a, x)`.
+    fn builtWith(r: Resets, use: Node.Index, init: Node.Index) bool {
+        const tree = r.tree;
+        const name = tree.tokenSlice(tree.nodeMainToken(use));
+        const from = tree.firstToken(init);
+        const to = tree.nodeMainToken(use);
+        for (0..tree.nodes.len) |i| {
+            var buffer: [1]Node.Index = undefined;
+            const call = tree.fullCall(&buffer, @fromBackingInt(@intCast(i))) orelse continue;
+            if (tree.nodeTag(call.ast.fn_expr) != .field_access) continue;
+            const receiver, const method = tree.nodeData(call.ast.fn_expr).node_and_token;
+            if (method <= from or method >= to or !isPlaceNamed(tree, receiver, name)) continue;
+            if (r.takesAllocator(call)) return true;
+        }
+        return false;
+    }
+
+    /// Whether `call` is a method of the arena's allocator (`a.dupe(...)`)
+    /// or has it as an argument (`words(a)`).
+    fn takesAllocator(r: Resets, call: Ast.full.Call) bool {
+        const tree = r.tree;
+        if (tree.nodeTag(call.ast.fn_expr) == .field_access and r.allocatorOf(tree.nodeData(call.ast.fn_expr).node_and_token[0], 0)) return true;
+        for (call.ast.params) |param| {
+            if (r.allocatorOf(param, 0)) return true;
+        }
+        return false;
+    }
+
+    /// Whether `node` is the arena's allocator: `arena.allocator()`, or a
+    /// local declared with it (`const a = arena.allocator();`).
+    fn allocatorOf(r: Resets, node: Node.Index, depth: u8) bool {
+        const tree = r.tree;
+        if (tree.nodeTag(node) == .identifier) {
+            if (depth > 0) return false;
+            return r.allocatorOf(r.t.localInit(node) orelse return false, depth + 1);
+        }
+        var buffer: [1]Node.Index = undefined;
+        const call = tree.fullCall(&buffer, node) orelse return false;
+        if (call.ast.params.len != 0 or tree.nodeTag(call.ast.fn_expr) != .field_access) return false;
+        const receiver, const method = tree.nodeData(call.ast.fn_expr).node_and_token;
+        return std.mem.eql(u8, tree.tokenSlice(method), "allocator") and isName(tree, receiver, r.place);
+    }
+};
+
+const hint_reset = "allocate what the loop walks from another arena, one that lives as long as the loop, and reset only the arena that holds what each turn makes";
 const hint_deinit = "hand the memory over instead: return what `toOwnedSlice` gives, which empties it so the defer frees nothing, or make the defer an errdefer";
 const hint_free = "make the defer an errdefer, so it frees only when the function fails and the caller owns what it returns";
 const hint_borrow = "pass `.allocate = .alloc_always`, so every string is copied into the parsed value's own memory, or keep the input alive as long as the value";
@@ -497,6 +736,10 @@ fn expectFreed(source: [:0]const u8, expected: []const u8) !void {
     for (findings.items) |finding| {
         const loc = report.location(source, finding.offset);
         const f = finding.detail.freed;
+        if (f.arena.len != 0) {
+            try out.writer.print("{d}:{d} {s} in a loop over {s} (line {d})\n", .{ loc.line + 1, loc.column + 1, f.release, f.returned, f.line });
+            continue;
+        }
         const errdefer_only = std.mem.eql(u8, finding.hint, hint_free);
         try out.writer.print("{d}:{d} {s}", .{ loc.line + 1, loc.column + 1, f.returned });
         if (f.through.len != 0) try out.writer.print(" as {s}", .{f.through});
@@ -650,5 +893,49 @@ test "not reported: a method's result copied, said nothing of, an errdefer, a re
         \\fn unknown(gpa: Allocator, s: *Session) []const u8 { defer s.deinit(); return s.name(); }
         \\const Result = struct { status: []const u8, code: u32 = 0 };
         \\fn another(gpa: Allocator) !Result { var call: Call = .{ .arena = .init(gpa), .pool = .init(gpa) }; defer call.deinit(); var out: Result = .{ .status = "" }; var scratch: Result = .{ .status = "" }; scratch.status = call.finish(); _ = scratch; return out; }
+    , "");
+}
+
+test "an arena reset in a loop over memory allocated from it (#356)" {
+    try expectFreed(
+        \\fn call(gpa: Allocator) !void { var arena: Arena = .init(gpa); defer arena.deinit(); const a = arena.allocator(); for (try words(a)) |w| { use(w); _ = arena.reset(.retain_capacity); } }
+        \\fn local(gpa: Allocator) !void { var arena: Arena = .init(gpa); defer arena.deinit(); const a = arena.allocator(); const ws = try a.alloc(u32, 4); for (ws[1..]) |w| { use(w); _ = arena.reset(.free_all); } }
+        \\fn built(gpa: Allocator) !void { var arena: Arena = .init(gpa); defer arena.deinit(); const a = arena.allocator(); var list: List = .empty; try list.append(a, 1); for (list.items) |x| { use(x); _ = arena.reset(.retain_capacity); } }
+        \\fn iterator(gpa: Allocator) !void { var arena: Arena = .init(gpa); defer arena.deinit(); var it = try Iter.init(arena.allocator()); while (it.next()) |x| { use(x); _ = arena.reset(.retain_capacity); } }
+        \\fn indexed(gpa: Allocator) !void { var arena: Arena = .init(gpa); defer arena.deinit(); const a = arena.allocator(); const ws = try words(a); var i: usize = 0; while (i < ws.len) : (i += 1) { use(ws[i]); _ = arena.reset(.free_all); } }
+        \\fn deferred(gpa: Allocator) !void { var arena: Arena = .init(gpa); defer arena.deinit(); const a = arena.allocator(); for (try words(a)) |w| { defer _ = arena.reset(.retain_capacity); use(w); } }
+        \\fn field(self: *Self) !void { for (try words(self.arena.allocator())) |w| { use(w); if (!self.arena.reset(.{ .retain_with_limit = 64 })) return error.Reset; } }
+        \\fn inner(gpa: Allocator, rows: []const Row) !void { var arena: Arena = .init(gpa); defer arena.deinit(); const a = arena.allocator(); for (try words(a)) |w| { for (rows) |row| { if (row.skip) continue; use(w); _ = arena.reset(.retain_capacity); } } }
+        \\fn keys(gpa: Allocator) !void { var arena: Arena = .init(gpa); defer arena.deinit(); const a = arena.allocator(); var map: Map = .empty; try map.put(a, 1, 2); for (map.keys()) |k| { use(k); _ = arena.reset(.retain_capacity); } }
+        \\fn outer(gpa: Allocator) !void { var arena: Arena = .init(gpa); defer arena.deinit(); const a = arena.allocator(); for (try words(a)) |w| { for (w) |c| { if (c == 0) { _ = arena.reset(.free_all); break; } } } }
+    ,
+        \\1:148 arena.reset(.retain_capacity) in a loop over try words(a) (line 1)
+        \\2:176 arena.reset(.free_all) in a loop over ws[1..] (line 2)
+        \\3:195 arena.reset(.retain_capacity) in a loop over list.items (line 3)
+        \\4:165 arena.reset(.retain_capacity) in a loop over it (line 4)
+        \\5:205 arena.reset(.free_all) in a loop over ws (line 5)
+        \\6:150 arena.reset(.retain_capacity) in a loop over try words(a) (line 6)
+        \\7:90 self.arena.reset(.{ .retain_with_limit = 64 }) in a loop over try words(self.arena.allocator()) (line 7)
+        \\8:211 arena.reset(.retain_capacity) in a loop over try words(a) (line 8)
+        \\9:191 arena.reset(.retain_capacity) in a loop over map.keys() (line 9)
+        \\10:169 arena.reset(.free_all) in a loop over try words(a) (line 10)
+        \\
+    );
+}
+
+test "not reported: another arena reset, memory of another allocator, a reset that leaves the loop, or one outside its body" {
+    try expectFreed(
+        \\fn scratch(gpa: Allocator) !void { var arena: Arena = .init(gpa); defer arena.deinit(); var turn: Arena = .init(gpa); defer turn.deinit(); const a = arena.allocator(); for (try words(a)) |w| { try use(turn.allocator(), w); _ = turn.reset(.retain_capacity); } }
+        \\fn elsewhere(gpa: Allocator) !void { var arena: Arena = .init(gpa); defer arena.deinit(); const ws = try words(gpa); defer gpa.free(ws); for (ws) |w| { try use(arena.allocator(), w); _ = arena.reset(.retain_capacity); } }
+        \\fn given(gpa: Allocator, ws: []const []const u8) !void { var arena: Arena = .init(gpa); defer arena.deinit(); for (ws) |w| { try use(arena.allocator(), w); _ = arena.reset(.retain_capacity); } }
+        \\fn breaks(gpa: Allocator) !void { var arena: Arena = .init(gpa); defer arena.deinit(); const a = arena.allocator(); for (try words(a)) |w| { if (w.len == 0) { _ = arena.reset(.free_all); break; } use(w); } }
+        \\fn returns(gpa: Allocator) !void { var arena: Arena = .init(gpa); defer arena.deinit(); const a = arena.allocator(); for (try words(a)) |w| { if (w.len == 0) { _ = arena.reset(.free_all); return; } use(w); } }
+        \\fn after(gpa: Allocator) !void { var arena: Arena = .init(gpa); defer arena.deinit(); const a = arena.allocator(); for (try words(a)) |w| use(w); _ = arena.reset(.retain_capacity); }
+        \\fn each(gpa: Allocator, names: []const []const u8) !void { var arena: Arena = .init(gpa); defer arena.deinit(); const a = arena.allocator(); for (names) |name| { const ws = try split(a, name); for (ws) |w| use(w); _ = arena.reset(.retain_capacity); } }
+        \\fn counted(gpa: Allocator) !void { var arena: Arena = .init(gpa); defer arena.deinit(); const a = arena.allocator(); const n = try count(a); var i: usize = 0; while (i < n) : (i += 1) { _ = arena.reset(.retain_capacity); } }
+        \\fn fixed(buf: []u8) !void { var fba: Fixed = .init(buf); const a = fba.allocator(); for (try words(a)) |w| { use(w); fba.reset(); } }
+        \\fn failing(gpa: Allocator) !void { var arena: Arena = .init(gpa); defer arena.deinit(); const a = arena.allocator(); for (try words(a)) |w| { errdefer _ = arena.reset(.free_all); try use(a, w); } }
+        \\fn other(gpa: Allocator, parser: *Parser) !void { var arena: Arena = .init(gpa); defer arena.deinit(); const a = arena.allocator(); for (try words(a)) |w| { use(w); parser.reset(w); } }
+        \\fn orElse(gpa: Allocator) !void { var arena: Arena = .init(gpa); defer arena.deinit(); const a = arena.allocator(); var it = try Iter.init(a); while (it.next()) |x| use(x) else { _ = arena.reset(.free_all); } }
     , "");
 }
