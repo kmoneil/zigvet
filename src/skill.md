@@ -49,8 +49,8 @@ first trips its rule, and the fix reports nothing.
 
 - escape: a pointer or slice into stack memory leaves the function that
   made it.
-- freed: a function returns what its own `defer` frees, or a method's
-  result that what it frees holds.
+- freed: a function returns what its own `defer` frees, or resets an
+  arena in a loop over its memory.
 - grow: a pointer into a list's items or a map's values, kept across a
   call that can move them.
 - copy: a `std.Io.Writer` or `Reader` interface copied out of the struct
@@ -180,6 +180,12 @@ fn joined(gpa: Allocator, a: []const u8, b: []const u8) ![]u8 {
     return list.toOwnedSlice(gpa);
 }
 ```
+
+An arena reset inside a loop over memory allocated from it
+(`for (try words(a)) |w| { ...; _ = arena.reset(.retain_capacity); }`) is
+reported too: the reset frees what the loop walks, and its next turn
+reads it. Give what the loop walks an arena that lives as long as the
+loop, and reset another each turn.
 
 ### grow
 

@@ -1017,7 +1017,7 @@ fn isPlace(tree: *const Ast, node: Node.Index) bool {
 
 /// Whether `child` is the body of `loop`, or its continue expression,
 /// both of which run again on the next turn.
-fn isBody(tree: *const Ast, loop: Node.Index, child: Node.Index) bool {
+pub fn isBody(tree: *const Ast, loop: Node.Index, child: Node.Index) bool {
     if (tree.fullWhile(loop)) |full| return child == full.ast.then_expr or child == full.ast.cont_expr.unwrap();
     return child == tree.fullFor(loop).?.ast.then_expr;
 }
@@ -1084,7 +1084,7 @@ pub fn jumpTarget(tree: *const Ast, parents: []const Node.OptionalIndex, node: N
 }
 
 /// Whether `node` is `scope` or inside it.
-fn inside(parents: []const Node.OptionalIndex, node: Node.Index, scope: Node.Index) bool {
+pub fn inside(parents: []const Node.OptionalIndex, node: Node.Index, scope: Node.Index) bool {
     var at: ?Node.Index = node;
     while (at) |n| : (at = parents[@backingInt(n)].unwrap()) {
         if (n == scope) return true;

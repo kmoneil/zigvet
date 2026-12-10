@@ -22,3 +22,37 @@ file src/freed.zig
 == a store before the return
 -        if (tree.nodeTag(node) != .assign or tree.nodeMainToken(node) > scope.at) continue;
 +        if (tree.nodeTag(node) != .assign) continue;
+
+# The guards of a reset in a loop (#356).
+
+== a reset in the loop's body, not its else
+-                    if (!grow.isBody(tree, parent, child)) continue;
++                    if (false and !grow.isBody(tree, parent, child)) continue;
+
+== a reset that leaves the loop
+-                    if (!r.leaves(call, parent)) return operand;
++                    return operand;
+
+== a break out of the loop walked, not of one inside it
+-                    if (grow.inside(r.t.parents, loop, target)) return true;
++                    if (grow.inside(r.t.parents, loop, target) or true) return true;
+
+== an errdefer's reset, which runs as the function leaves
+-                .test_decl, .@"errdefer" => return null,
++                .test_decl => return null,
+
+== a reset of one argument, an arena's
+-    if (call.ast.params.len != 1 or tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
++    if (call.ast.params.len > 1 or tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
+
+== the allocator of the arena reset, not of another
+-        return std.mem.eql(u8, tree.tokenSlice(method), "allocator") and isName(tree, receiver, r.place);
++        return std.mem.eql(u8, tree.tokenSlice(method), "allocator") and (true or isName(tree, receiver, r.place));
+
+== a while's local read through, not compared
+-            if (token < first or token > last or !r.readThrough(node)) continue;
++            if (token < first or token > last) continue;
+
+== a local built with the arena's allocator, not any local
+-                return r.fromArena(init, depth + 1) or r.builtWith(node, init);
++                return r.fromArena(init, depth + 1) or true;

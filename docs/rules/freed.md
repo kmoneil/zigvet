@@ -5,7 +5,8 @@ parent: Rules
 
 # freed
 
-A function returns what its own `defer` frees.
+A function returns what its own `defer` frees, or resets an arena inside a
+loop over memory allocated from it.
 
 ```zig
 var list: std.ArrayList(u8) = .empty;
@@ -80,6 +81,29 @@ Copy it with the caller's allocator before the `defer` runs
 (`return gpa.dupe(u8, try call.finish());`), or make the `defer` an
 `errdefer` and hand the call over.
 
+## An arena reset in a loop over its memory
+
+```zig
+var arena: std.heap.ArenaAllocator = .init(gpa);
+defer arena.deinit();
+const a = arena.allocator();
+for (try words(a)) |w| {
+    std.debug.print("{s}\n", .{w});
+    _ = arena.reset(.retain_capacity); // frees what the loop walks
+}
+```
+
+The slice `words` returns is the arena's, and so is each string in it. The
+reset frees them all, and the loop goes on: every turn after the first
+reads freed memory, `0xaa` bytes in Debug and, in a release build,
+whatever the arena hands the block out for next
+([#356](https://github.com/kmoneil/zigvet/issues/356)). It was met in a
+test that built its inputs with one arena and reset it each turn to keep
+memory flat.
+
+The fix is a second arena: one that lives as long as the loop for what the
+loop walks, and one reset each turn for what a turn makes.
+
 ## What freed reports
 
 `defer x.deinit(...)`, `defer a.free(x)`, `defer a.destroy(x)` or
@@ -116,6 +140,24 @@ a `defer` behind an `if`, which may not free on this path; a `return`
 after an assignment to `x`; and a method whose doc comment says nothing of
 where its result lives and that allocates from nothing `deinit` frees.
 
+A reset is `x.reset(mode)`, with the one argument an arena's takes, in the
+body of a `for` or a `while` (or in a `defer` there), reported when the
+loop walks memory of `x`. That is a `for` input, or a local a `while`'s
+condition reads through (`it.next()`, `all.len`, `all[i]`), which is: a
+call handed `x`'s allocator, `x.allocator()` or a local declared with it
+(`try words(a)`, `a.alloc(u8, n)`); a local made by such a call, or one a
+method called on it before the loop was handed the allocator
+(`try list.append(a, w)`); or a slice, a field or a view method of one
+(`all[1..]`, `list.items`, `map.keys()`). With loops inside loops, it is
+the innermost one that walks the arena's memory.
+
+Not reported, for a reset: one of another arena; a loop over memory no
+call here ties to the arena (a parameter, another allocator's); one
+followed in its block, or a block around it, by a `return` or a `break`
+out of the loop, which never takes the next turn; one in the loop's
+`else` or after it; one under an `errdefer`; and a `reset` of no argument
+or several (a `FixedBufferAllocator`'s, a parser's).
+
 ## Found in real code
 
 Over Zig 0.17.0's standard library and compiler sources, the application
@@ -133,5 +175,9 @@ parsed out of what their `defer` frees, in ZLS and Roc, both pass
 A method's result is reported nowhere in the corpus either: Zig 0.17.1's
 standard library and compiler, the eleven application repos and the
 fourteen public projects give nothing new.
+
+A reset in a loop over the arena's memory is reported nowhere in the
+corpus: Zig 0.17.1's standard library and compiler, the eleven application
+repos and the fourteen public projects give nothing new.
 
 [All rules](index.md)
