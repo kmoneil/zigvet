@@ -25,19 +25,15 @@ file src/capped.zig
 +
 +/// Whether the argument `param` is known at comptime as the syntax shows:
 
-== an argument the file shows signed or a float
--                    if (ints.signOf(t, param, 0) == .signed) return false;
-+                    if (false and ints.signOf(t, param, 0) == .signed) return false;
+== an argument the file does not show unsigned: signed, a float, or unknown (#359)
+-                    if (ints.signOf(t, param, 0) != .unsigned) return false;
++                    if (false and ints.signOf(t, param, 0) != .unsigned) return false;
 
-== an argument known at comptime: a comptime parameter, comptime_int
+== an argument known at comptime: a comptime parameter
 -                    if (comptimeKnown(t, param)) return false;
 +                    if (false and comptimeKnown(t, param)) return false;
 
-== a comptime_int by its declared type
--        if (std.mem.eql(u8, tree.getNodeSource(declared), "comptime_int")) return true;
-+        if (false and std.mem.eql(u8, tree.getNodeSource(declared), "comptime_int")) return true;
-
-== a constant the narrow type cannot hold: a float's
+== a constant the narrow type cannot hold, which Zig rejects
 -        if (k > (@as(u64, 1) << @intCast(m.bits())) - 1 or (tag == .shl and k >= m.bits())) return null;
 +        if (tag == .shl and k >= m.bits()) return null;
 

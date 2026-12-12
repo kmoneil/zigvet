@@ -230,6 +230,35 @@ pub const Types = struct {
         return null;
     }
 
+    /// The type of what `use`, an identifier, points at when it names a
+    /// `for` loop's capture by pointer: `u32` for `h` of
+    /// `for (histogram) |*h|` with `histogram: *[256]u32`, an element of
+    /// the loop's input. `bindingType` leaves such a capture out, as no
+    /// type the file writes is the pointer's.
+    pub fn pointedElement(t: Types, use: Node.Index, depth: u8) ?Node.Index {
+        const tree = t.tree;
+        const name = tree.tokenSlice(tree.nodeMainToken(use));
+        var child = use;
+        var up = t.parents[@backingInt(use)].unwrap();
+        while (up) |parent| : ({
+            child = parent;
+            up = t.parents[@backingInt(parent)].unwrap();
+        }) {
+            switch (tree.nodeTag(parent)) {
+                .for_simple, .@"for" => {
+                    const full = tree.fullFor(parent).?;
+                    if (child != full.ast.then_expr) continue;
+                    const capture = captureAt(tree, full.payload_token, name) orelse continue;
+                    if (!capture.by_pointer or capture.index >= full.ast.inputs.len) return null;
+                    return t.elementType(full.ast.inputs[capture.index], depth);
+                },
+                .fn_decl, .test_decl => return null,
+                else => {},
+            }
+        }
+        return null;
+    }
+
     /// The initializer of the local `use`, an identifier, names, when it
     /// has one: found by walking out from it, as `bindingType` does.
     pub fn localInit(t: Types, use: Node.Index) ?Node.Index {
@@ -381,13 +410,20 @@ pub fn elementOf(tree: *const Ast, type_expr: Node.Index) ?Node.Index {
 
 /// Which of `|a, *b|`, starting at `first`, is `name` and held by value.
 pub fn captureIndex(tree: *const Ast, first: Ast.TokenIndex, name: []const u8) ?usize {
+    const capture = captureAt(tree, first, name) orelse return null;
+    return if (capture.by_pointer) null else capture.index;
+}
+
+/// Which of `|a, *b|`, starting at `first`, is `name`, and whether it is
+/// held by pointer.
+fn captureAt(tree: *const Ast, first: Ast.TokenIndex, name: []const u8) ?struct { index: usize, by_pointer: bool } {
     var token = first;
     var index: usize = 0;
     while (true) : (index += 1) {
         const by_pointer = tree.tokenTag(token) == .asterisk;
         if (by_pointer) token += 1;
         if (tree.tokenTag(token) != .identifier) return null;
-        if (std.mem.eql(u8, tree.tokenSlice(token), name)) return if (by_pointer) null else index;
+        if (std.mem.eql(u8, tree.tokenSlice(token), name)) return .{ .index = index, .by_pointer = by_pointer };
         token += 1;
         if (tree.tokenTag(token) != .comma) return null;
         token += 1;

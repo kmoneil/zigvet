@@ -1,8 +1,8 @@
 //! What one file's syntax shows of an integer expression's type, for the
 //! rules about arithmetic: the type a name or a place is declared with (a
 //! parameter, a local's annotation, a capture of a slice whose type the
-//! function writes, a field of a struct the file declares, through a
-//! pointer), what `@as(T, x)` and `std.mem.readInt(T, ...)` make, a local's
+//! function writes, by value or by pointer (`h.*` of `|*h|`), a field of a
+//! struct the file declares, through a pointer), what `@as(T, x)` and `std.mem.readInt(T, ...)` make, a local's
 //! initializer when it writes no type, and whether that is signed. Never
 //! across files, nor through a call's result otherwise.
 
@@ -32,7 +32,8 @@ pub const Sign = enum {
 /// The type `node` is declared or made with, as written, when the syntax
 /// shows it: a name's (`Types.bindingType`, else what a local is
 /// initialized with), a field's of a struct the file declares, what a
-/// pointer it is read through points at (`off.*` of `off: *usize`), `T` of
+/// pointer it is read through points at (`off.*` of `off: *usize`, `h.*`
+/// of a `for` loop's `|*h|`: `Types.pointedElement`), `T` of
 /// `@as(T, x)` and of `std.mem.readInt(T, ...)`.
 pub fn declaredType(t: Types, node: Node.Index, depth: u8) ?Node.Index {
     const tree = t.tree;
@@ -44,7 +45,13 @@ pub fn declaredType(t: Types, node: Node.Index, depth: u8) ?Node.Index {
             return declaredType(t, t.localInit(n) orelse return null, depth + 1);
         },
         .field_access => return t.typeOf(n, 0),
-        .deref => return types.pointee(tree, declaredType(t, tree.nodeData(n).node, depth + 1) orelse return null),
+        .deref => {
+            const pointer = unparen(tree, tree.nodeData(n).node);
+            if (tree.nodeTag(pointer) == .identifier) {
+                if (t.pointedElement(pointer, 0)) |element| return element;
+            }
+            return types.pointee(tree, declaredType(t, pointer, depth + 1) orelse return null);
+        },
         .builtin_call_two, .builtin_call_two_comma => {
             if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(n)), "@as")) return null;
             var buffer: [2]Node.Index = undefined;
@@ -210,5 +217,37 @@ test signOf {
         }
         errdefer std.debug.print("{s}\n", .{w[0]});
         try std.testing.expectEqual(w[1], signOf(t, last.?, 0));
+    }
+}
+
+test "signOf what a pointer points at: a parameter's, a for loop's capture by pointer" {
+    const source =
+        \\fn f(s: []u8, fs: []f32, p: *usize, any: anytype) void {
+        \\    for (s) |*a| _ = a.*;
+        \\    for (fs, s) |*b, *c| _ = .{ b.*, c.* };
+        \\    for (fs, s) |_, *d| _ = d.*;
+        \\    _ = p.*;
+        \\    for (any) |*e| _ = e.*;
+        \\}
+    ;
+    var tree = try Ast.parse(std.testing.allocator, source, .{});
+    defer tree.deinit(std.testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const t: Types = try .init(arena.allocator(), &tree);
+    const want = [_]struct { []const u8, Sign }{
+        .{ "a", .unsigned }, .{ "b", .signed },   .{ "c", .unsigned },
+        .{ "d", .unsigned }, .{ "p", .unsigned }, .{ "e", .unknown },
+    };
+    for (want) |w| {
+        var found: ?Node.Index = null;
+        for (0..tree.nodes.len) |i| {
+            const node: Node.Index = @fromBackingInt(@intCast(i));
+            if (tree.nodeTag(node) != .deref) continue;
+            const pointer = tree.nodeData(node).node;
+            if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(pointer)), w[0])) found = node;
+        }
+        errdefer std.debug.print("{s}.*\n", .{w[0]});
+        try std.testing.expectEqual(w[1], signOf(t, found.?, 0));
     }
 }

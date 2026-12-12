@@ -1246,7 +1246,9 @@ narrowest unsigned integer that holds the most it returns: `@min(h, 11)`
 of a `u32` is a `u4`, so `2 * @min(h, 11)` overflows from 8, a panic in
 Debug and ReleaseSafe and a wrong value in ReleaseFast. A shift drops
 bits in every build mode. The type the result is stored in does not
-widen it.
+widen it. Only an argument the file shows unsigned is reported: `@min`
+keeps a float's type, and a field of another file's struct, a call's
+result or an `anytype` may be one.
 
 ```zig
 pub fn weigh(histogram: *[256]u32) void {
