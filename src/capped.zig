@@ -15,13 +15,15 @@
 //!
 //! What is reported is a `@min` call with an argument that is a number
 //! literal or a constant the file sets to one (a bound), and one that is
-//! not, under `+`, `*` or `<<` by a number literal or a constant the file
-//! sets to one with no type written (which takes the narrow type as a
-//! literal does), through parentheses and more such arithmetic, when the
-//! most it can reach passes the narrow type's largest value. That type is
-//! the narrowest unsigned integer that holds the least of the bounds and of
-//! the largest values of the arguments declared unsigned (`u4` for 11).
-//! Times 2 or more, or shifted by 1 or more, that is always past it.
+//! not and that the file shows unsigned (by its type, a `.len`, a capture
+//! of a slice whose type it writes, `h.*` of `|*h|`), under `+`, `*` or
+//! `<<` by a number literal or a constant the file sets to one with no
+//! type written (which takes the narrow type as a literal does), through
+//! parentheses and more such arithmetic, when the most it can reach passes
+//! the narrow type's largest value. That type is the narrowest unsigned
+//! integer that holds the least of the bounds and of the largest values of
+//! the arguments declared unsigned (`u4` for 11). Times 2 or more, or
+//! shifted by 1 or more, that is always past it.
 //!
 //! The same arithmetic one step later is reported too (#350): on a use of a
 //! `const` whose whole initializer is such a call, with no type written.
@@ -33,16 +35,17 @@
 //! Not reported: an argument the file shows signed or a float, which
 //! `@min` keeps (`@min` of an `i32` and 11 is an `i32`), by its type or by
 //! an initializer that can only make a float (`const root = @sqrt(x)`,
-//! #345); a constant past
-//! the narrow type (`@min(cov, 1) * 255`), which Zig rejects for an
-//! integer, so the arguments are floats; `+%`, `*%`, `+|`, `*|` and `<<|`,
-//! which wrap or saturate on purpose; an operand that is not a constant,
-//! whose type the arithmetic takes when it is wider; and arithmetic Zig
-//! does at comptime, where an overflow is a compile error: under
-//! `comptime`, in a type `@Int`, `@Type` or `@Vector` makes, an array
-//! type's length, a container-level declaration, or with an argument that
-//! is a `comptime` parameter or names `comptime_int`; and in `@TypeOf`,
-//! which is never run.
+//! #345); one whose type the file does not show, which may be a float
+//! too: a field of a struct from another file (`one.ratio` of `one:
+//! other.Low`, #359), a call's result, an `anytype`; a constant past the
+//! narrow type (`@min(n, 1) * 255`), which Zig rejects for an integer, so
+//! the code is never compiled; `+%`, `*%`, `+|`, `*|` and `<<|`, which wrap
+//! or saturate on purpose; an operand that is not a constant, whose type
+//! the arithmetic takes when it is wider; and arithmetic Zig does at
+//! comptime, where an overflow is a compile error: under `comptime`, in a
+//! type `@Int`, `@Type` or `@Vector` makes, an array type's length, a
+//! container-level declaration, or with an argument that is a `comptime`
+//! parameter; and in `@TypeOf`, which is never run.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -169,7 +172,7 @@ const Min = struct {
     largest: u64,
 
     /// `call`, a `@min`, when one of its arguments is a constant and one
-    /// is not, and none is shown signed or a float.
+    /// is not, and each that is not is shown unsigned.
     fn of(t: Types, call: Node.Index) ?Min {
         var buffer: [2]Node.Index = undefined;
         var args: Args = .{};
@@ -193,14 +196,15 @@ const Min = struct {
         largest: u64 = std.math.maxInt(u64),
 
         /// Takes `param` in; false when it keeps the call from narrowing
-        /// to an unsigned type: a float, a negative number or one past 64
-        /// bits, or an argument the file shows signed or a float.
+        /// to an unsigned type, or may: a float, a negative number or one
+        /// past 64 bits, or an argument the file does not show unsigned,
+        /// which may be signed or a float (#359).
         fn add(a: *Args, t: Types, param: Node.Index) bool {
             switch (constant(t, param, true, 0)) {
                 .value => |value| a.bound = @min(a.bound orelse value, value),
                 .other => return false,
                 .none => {
-                    if (ints.signOf(t, param, 0) == .signed) return false;
+                    if (ints.signOf(t, param, 0) != .unsigned) return false;
                     if (comptimeKnown(t, param)) return false;
                     if (ints.declaredType(t, param, 0)) |declared| if (ints.unsignedBits(t.tree, declared)) |n| {
                         if (n < 64) a.largest = @min(a.largest, (@as(u64, 1) << @intCast(n)) - 1);
@@ -342,16 +346,11 @@ fn atComptime(t: Types, node: Node.Index) bool {
 }
 
 /// Whether the argument `param` is known at comptime as the syntax shows:
-/// it names `comptime_int` or is declared one, or it is a `comptime`
-/// parameter of the function around it.
+/// it is a `comptime` parameter of the function around it. One that names
+/// `comptime_int` (`math.divCeil(comptime_int, 64, 8)`, `n: comptime_int`)
+/// is not shown unsigned, and `Args.add` leaves it out before this.
 fn comptimeKnown(t: Types, param: Node.Index) bool {
     const tree = t.tree;
-    for (tree.firstToken(param)..tree.lastToken(param) + 1) |token| {
-        if (std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "comptime_int")) return true;
-    }
-    if (ints.declaredType(t, param, 0)) |declared| {
-        if (std.mem.eql(u8, tree.getNodeSource(declared), "comptime_int")) return true;
-    }
     const n = ints.unparen(tree, param);
     if (tree.nodeTag(n) != .identifier) return false;
     const name = tree.tokenSlice(tree.nodeMainToken(n));
@@ -509,12 +508,38 @@ test "not past it: widened, room left, signed, a float, a typed or runtime opera
         \\fn saturating(h: u32) u4 { return @min(h, 11) +| 9; }
         \\fn constant() u32 { return @min(20, 11) * 2; }
         \\fn byOne(h: u32) u32 { return @min(h, 11) * 1; }
+        \\fn pastType(n: u32) u32 { return @min(n, 1) * 255; }
         \\fn zero(h: u32) u32 { return @min(h, 0) + 0; }
         \\fn shifted(h: u32) u32 { return 1 << @min(h, 3); }
         \\fn minus(h: u32) u32 { return (@min(h, 11) - 1) * 2; }
         \\fn notMin(h: u32) u32 { return @max(h, 11) * 2; }
         \\fn varBound(h: u32) u32 { var b: u32 = 11; b += 0; return @min(h, b) * 2; }
     , "");
+}
+
+test "not past it: an argument whose type the file does not show, which may be a float (#359)" {
+    try expectCapped(
+        \\const other = @import("other.zig");
+        \\fn imported(one: other.Low) f64 { return @min(one.ratio, 21) * 10; }
+        \\fn fromCall(buf: []other.Low) u32 { var sum: u32 = 0; for (other.low(buf)) |one| sum += @as(u32, @trunc(@min(one.ratio, 21) * 10)); return sum; }
+        \\fn result(s: other.Stats) f64 { return @min(s.mean(), 21) * 10; }
+        \\fn any(x: anytype) @TypeOf(x) { return @min(x, 21) * 10; }
+        \\fn local(one: other.Low) f64 { const c = @min(one.ratio, 21); return c * 10; }
+    , "");
+}
+
+test "an argument the file shows unsigned: a capture, by value or by pointer" {
+    try expectCapped(
+        \\fn byValue(xs: []const u32) u32 { var sum: u32 = 0; for (xs) |x| sum += 2 * @min(x, 11); return sum; }
+        \\fn byPointer(xs: []u32) void { for (xs) |*x| x.* = 2 * @min(x.*, 11); }
+        \\fn second(xs: []const f64, ys: []u32) void { for (xs, ys) |_, *y| y.* = 2 * @min(y.*, 11); }
+        \\fn firstFloat(xs: []f64, ys: []const u32) void { for (xs, ys) |*x, _| x.* = 2 * @min(x.*, 11); }
+    ,
+        \\1:73 2 * @min(x, 11) (u4 of 11, past from 8)
+        \\2:52 2 * @min(x.*, 11) (u4 of 11, past from 8)
+        \\3:73 2 * @min(y.*, 11) (u4 of 11, past from 8)
+        \\
+    );
 }
 
 test "arithmetic on a const set to @min with no type written, which has the narrow type (#350)" {
@@ -567,7 +592,7 @@ test "not at comptime, nor in @TypeOf: an overflow there is a compile error, or 
         \\fn typeOf(a: u32) void { _ = @TypeOf(2 * @min(a, 11)); }
         \\fn inComptime(a: u32) void { _ = comptime 2 * @min(a, 11); }
         \\fn arrayLength(a: u32) void { const buf: [2 * @min(a, 11)]u8 = undefined; _ = buf; }
-        \\const container = 2 * @min(width, 11);
+        \\const container = 2 * @min(names.len, 11);
         \\fn param(comptime n: usize) usize { return 2 * @min(n, 11); }
         \\fn named(n: comptime_int) usize { return 2 * @min(n, 11); }
         \\fn runtimeParam(n: usize) usize { return 2 * @min(n, 11); }

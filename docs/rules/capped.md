@@ -62,10 +62,13 @@ never ends. `const chunks: usize = @min(rest.len / 32, 173);` is the fix.
 ## What capped reports
 
 A `@min` call with one argument a bound, a number literal or a `const` the
-file sets to one, and one that is not, under `+`, `*` or `<<` by a number
-literal or a `const` the file sets to one without a type, through
-parentheses and more such arithmetic, where the most it can reach is past
-the narrow type's largest value. That type is the narrowest unsigned
+file sets to one, and one that is not and that the file shows unsigned
+(by the type it is declared with, as a `.len`, or as a capture of a slice
+or array whose type the function writes, by value or by pointer: `h.*`
+of `|*h|`), under `+`, `*` or `<<` by a number literal or a `const` the
+file sets to one without a type, through parentheses and more such
+arithmetic, where the most it can reach is past the narrow type's largest
+value. That type is the narrowest unsigned
 integer that holds the least of the bounds and of the largest values of
 the arguments the file declares unsigned (`u4` for 11, `u2` for 3). Times
 2 or more, or shifted by 1 or more, any such call passes it, since the
@@ -89,8 +92,14 @@ Not reported:
   float by its type, or by an initializer that can only make one:
   `const root = @sqrt(x)`, or `@floor`, `@round`, the other math builtins,
   `@floatFromInt` and `@floatCast`;
-- a constant the narrow type cannot hold (`@min(cov, 1) * 255`), which
-  Zig rejects for an integer, so the arguments are floats;
+- an argument whose type the file does not show, which may be a float
+  just as well ([#359](https://github.com/kmoneil/zigvet/issues/359)): a
+  field of a struct from another file (`@min(one.ratio, 21) * 10` with
+  `one: other.Low` and `ratio: f64` there), a call's result, an
+  `anytype`. zigvet reads one file at a time, so an integer field of
+  another file's struct is left out too;
+- a constant the narrow type cannot hold (`@min(n, 1) * 255`), which Zig
+  rejects for an integer, so the code is never compiled;
 - a local set to the call with its type written
   (`const capped: u32 = @min(h, 11);`), which widens the result, and a use
   of an untyped one that is widened first (`@as(u32, capped) * 2`);
@@ -125,11 +134,6 @@ declaration with the type written:
 path:line:col: capped: `<expression>` is computed in u<bits>, the type `<local>` takes from `<call>` with none written, the narrowest that holds the <largest> the call can return, and overflows when the call returns <from> or more: a panic in Debug and ReleaseSafe, a wrong value in ReleaseFast
     hint: write the local's type, which widens the call's result before the arithmetic: `const <local>: <type> = <call>;`
 ```
-
-An argument whose type the file does not show (a pointer capture's
-`h.*`, a field of a type from another file) is taken as unsigned: a
-signed or float one rarely meets an integer bound and a constant the
-narrow type holds, and none does in the corpus below.
 
 ## Found in real code
 
