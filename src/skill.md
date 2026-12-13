@@ -1249,7 +1249,9 @@ bits in every build mode. The type the result is stored in does not
 widen it. Only an argument the file shows unsigned is reported: `@min`
 keeps a float's type, and a field of another file's struct, a call's
 result or an `anytype` may be one. An array's `.len` is a bound too:
-`@min(in.len, buf.len)` with `buf: [256]u64` is a `u9`.
+`@min(in.len, buf.len)` with `buf: [256]u64` is a `u9`. And
+`@sizeOf(T)` is a constant as a literal is: `n * @sizeOf(u64)` on that
+`u9` overflows from 64.
 
 ```zig
 pub fn weigh(histogram: *[256]u32) void {

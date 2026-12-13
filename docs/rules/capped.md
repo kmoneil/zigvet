@@ -69,8 +69,10 @@ or of a field `buf: [N]u8`), which Zig knows at comptime
 not and that the file shows unsigned
 (by the type it is declared with, as a `.len`, or as a capture of a slice
 or array whose type the function writes, by value or by pointer: `h.*`
-of `|*h|`), under `+`, `*` or `<<` by a number literal or a `const` the
-file sets to one without a type, through parentheses and more such
+of `|*h|`), under `+`, `*` or `<<` by a number literal, a `const` the
+file sets to one without a type, or `@sizeOf(T)` or `@bitSizeOf(T)`, a
+`comptime_int` as a literal is
+([#365](https://github.com/kmoneil/zigvet/issues/365)), through parentheses and more such
 arithmetic, where the most it can reach is past the narrow type's largest
 value. That type is the narrowest unsigned
 integer that holds the least of the bounds and of the largest values of
@@ -79,6 +81,18 @@ the arguments the file declares unsigned (`u4` for 11, `u2` for 3). Times
 type is the narrowest that holds its largest value; a sum passes it when
 the constant is more than the room left (`@min(x, 11) + 4` reaches 15 and
 fits, `+ 5` does not).
+
+`@sizeOf(T)` is sized as the file shows `T`. Exactly, for an integer of a
+fixed width (the bytes that hold it, rounded up to a power of two: `u24`
+is 4), a float, `bool`, and an array of them (`[3]u16` is 6, a sentinel
+counted). At its least, for a type whose size the target decides
+(`usize` and a pointer at least 2, a slice 4, `c_int` 2, `c_long` 4) and
+for a struct the file declares, through a name set to it: its fields'
+sizes added, as fields do not overlap, with padding left out
+(`extern struct { id: u32, flags: u16 }` is at least 6, and is 8). A
+least is enough to say that a product passes the type, and the report
+then says the call may overflow from less than the value it gives.
+`@bitSizeOf(T)` is sized for an integer, `bool` and a float.
 
 The same arithmetic on a use of a `const` whose whole initializer is such
 a call, with no type written
@@ -113,6 +127,11 @@ Not reported:
   narrows `@min` as a bound and widens the arithmetic as an operand
   (`n * buf.len`);
 - a slice's `.len` as a bound, known only when the code runs;
+- `@sizeOf` of a type the file does not size: one from another file
+  (`other.Info`), a packed struct, a union, an enum, an opaque, a
+  `comptime` type parameter; `@alignOf`, whose value is the target's; and
+  a size known only at its least as a bound (`@min(n, @sizeOf(usize))`),
+  which cannot give the narrow type;
 - `+%`, `*%`, `+|`, `*|` and `<<|`, which wrap or saturate on purpose;
 - arithmetic Zig does at comptime, where an overflow is a compile error:
   under `comptime`, in a type `@Int`, `@Type` or `@Vector` makes, an
@@ -133,6 +152,9 @@ path:line:col: capped: `<expression>` is computed in u<bits>, the narrowest type
 
 For a shift, "drops the bits it shifts out when the call returns <from>
 or more, in every build mode". The line and column are the arithmetic's.
+When a size was taken at its least, `<from>` is the most the overflow can
+wait for, and the report adds "(from less, where padding or the target
+makes `@sizeOf(Info)` more than 6)".
 
 For arithmetic on a local, the report names it and the hint is its
 declaration with the type written:
@@ -157,5 +179,14 @@ the first template given three labels panics. Before the comptime cases
 were left out it also reported the standard library's DEFLATE
 compressor, which sizes a type with `@Int(.unsigned, @min(..., 256) * 8)`
 at comptime, where the compiler would have refused an overflow.
+
+The bound written as an array's `.len` and the product with `@sizeOf(T)`
+came from one function
+([#364](https://github.com/kmoneil/zigvet/issues/364),
+[#365](https://github.com/kmoneil/zigvet/issues/365)), which read a list
+into a stack buffer of 256 entries as
+`@min(list.len, buf.len)` and passed a C call `n * @sizeOf(Info)` bytes:
+every call asked for a whole buffer, and every call panicked. Over the
+corpus above they add no report.
 
 [All rules](index.md)

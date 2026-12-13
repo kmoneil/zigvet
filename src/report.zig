@@ -499,6 +499,17 @@ pub const Finding = struct {
         /// Whether that arithmetic is a shift, which drops bits in every
         /// build mode rather than overflowing.
         shifted: bool,
+        /// An operand taken at the least it can be, when one is: `from` is
+        /// then the most the overflow can wait for (#365).
+        least: ?Least = null,
+
+        pub const Least = struct {
+            /// The operand, as written: `@sizeOf(Info)`.
+            operand: []const u8,
+            /// The least it can be, where the target or padding can make
+            /// it more: 6.
+            value: u64,
+        };
     };
 
     pub const Lenient = struct {
@@ -929,10 +940,20 @@ fn writeCapped(w: *Writer, c: Finding.Capped) Writer.Error!void {
         try w.print("`{s}` is computed in u{d}, the narrowest type that holds the {d} `{s}` can return, and ", .{ c.expression, c.bits, c.largest, c.call });
     }
     if (c.shifted) {
-        try w.print("drops the bits it shifts out when the call returns {d} or more, in every build mode", .{c.from});
+        try w.print("drops the bits it shifts out when the call returns {d} or more", .{c.from});
+        try writeLeast(w, c.least);
+        try w.writeAll(", in every build mode");
     } else {
-        try w.print("overflows when the call returns {d} or more: a panic in Debug and ReleaseSafe, a wrong value in ReleaseFast", .{c.from});
+        try w.print("overflows when the call returns {d} or more", .{c.from});
+        try writeLeast(w, c.least);
+        try w.writeAll(": a panic in Debug and ReleaseSafe, a wrong value in ReleaseFast");
     }
+}
+
+/// What a capped finding adds when an operand was taken at its least.
+fn writeLeast(w: *Writer, least: ?Finding.Capped.Least) Writer.Error!void {
+    const l = least orelse return;
+    try w.print(" (from less, where padding or the target makes `{s}` more than {d})", .{ l.operand, l.value });
 }
 
 fn writeFit(w: *Writer, f: Finding.Fit) Writer.Error!void {
