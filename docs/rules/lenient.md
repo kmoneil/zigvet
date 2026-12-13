@@ -5,9 +5,9 @@ parent: Rules
 
 # lenient
 
-A Content-Length, a chunk size, a percent-escape or an XML character
-reference read with `parseInt`, which takes more than the digits its
-standard allows.
+A Content-Length, a chunk size, a percent-escape, an XML character
+reference or a field of a date or a time read with `parseInt`, which
+takes more than the digits its standard allows.
 
 ```zig
 } else if (std.ascii.eqlIgnoreCase(header_name, "content-length")) {
@@ -60,6 +60,24 @@ const hi = std.fmt.charToDigit(s[i + 1], 16) catch return error.InvalidEscape;
 const lo = std.fmt.charToDigit(s[i + 2], 16) catch return error.InvalidEscape;
 ```
 
+A field of a date or a time is the same. RFC 3339 has each as digits
+alone (`date-fullyear = 4DIGIT`, `date-month = 2DIGIT`,
+`time-hour = 2DIGIT`), and `parseInt(i64, text[5..7], 10)` after
+`text[4] != '-'` takes `2026-+1-05` as January 5 and `T-0:00` as
+midnight, and in a four-digit year `2_26` as 226, where a reader that
+refuses them, as RFC 3339 has it, finds no time in the same text. Its fix
+checks every byte of the timestamp but its separators before reading the
+fields:
+
+```zig
+for (text[0..19], 0..) |c, i| switch (i) {
+    4, 7 => if (c != '-') return null,
+    10 => if (c != 'T') return null,
+    13, 16 => if (c != ':') return null,
+    else => if (!std.ascii.isDigit(c)) return null,
+};
+```
+
 ## What lenient reports
 
 A call named `parseInt` or `parseUnsigned`, through any namespace, with
@@ -105,6 +123,15 @@ or one with `!=` whose `else` holds it, or an `if` before it with `!=`
   the function also tests the slice's first byte for `'x'` or `'X'`, as a
   reader of both forms does: a character reference (`name[1..]`).
 
+A field of a date or a time is known the same way, by the separators
+tested around it on the way to the call
+([#362](https://github.com/kmoneil/zigvet/issues/362)). In base 10, a
+slice of two bytes at a fixed place (`text[5..7]`, `s[i + 5 ..][0..2]`)
+whose byte just before or just after is tested against `'-'`, `':'`,
+`'T'` or `'t'` is a month, a day, an hour, a minute or a second; one of
+four bytes beside a `'-'` is a year (`text[0..4]` after
+`text[4] != '-'`).
+
 Not reported:
 
 - text the function checks is digits before the call, the same tokens:
@@ -117,8 +144,20 @@ Not reported:
   size's;
 - a percent-escape read with `parseUnsigned`: with no sign, two bytes
   leave no room for a `_` between digits, so it takes hex digits alone;
-- an escape whose bytes the function checks one by one before the call,
-  on the same text (`std.ascii.isHex(s[i + 1])`);
+- an escape or a field of a date whose bytes the function checks one by
+  one before the call, on the same text (`std.ascii.isHex(s[i + 1])`);
+- a field of a date whose whole text the function checks, before the
+  call or after it, since the reader refuses the same text either way: a
+  `for` over the text the field is a slice of, or over a slice of it that
+  spans the field (`text[0..19]`, `text[0..n]`), whose body calls
+  `isDigit`
+  (`for (text, 0..) |c, i| if (i != 4 and i != 7 and !std.ascii.isDigit(c)) return false;`);
+- two bytes of a date read with `parseUnsigned`: with no sign, two bytes
+  leave no room for a `_`;
+- a field of another width, or beside other separators: a file name's
+  13-digit time and 5-digit count between `'-'`s, a bcrypt cost between
+  `'$'`s, four bytes before a `':'`; and a separator tested after the
+  call;
 - a slice up to an end that a function of the file, passed the same text,
   finds by scanning digits: `reference[2..]` of
   `const reference = text[amp + 1 .. end]`, with `end` from
@@ -154,6 +193,16 @@ path:line:col: lenient: `<callee>` reads `<text>`, a percent-escape, and takes `
 path:line:col: lenient: `<callee>` reads `<text>`, a character reference, and takes `+65`, `0_65` and `-0` as well as digits, where it is digits alone (XML 1.0): `&#+65;` reads as `A` and `&#-0;` as a NUL, where a parser that refuses them, as XML has it, reads the document otherwise
     hint: take it into a local, `v`, and check that it is digits alone first: `for (v) |c| if (!std.ascii.isDigit(c)) return error.InvalidCharacterReference;`, with an empty one refused too
 ```
+
+A field of a date's or a time's:
+
+```
+path:line:col: lenient: `<callee>` reads `<text>`, two digits of a date or a time, and takes `+1` and `-0` as well as digits, where it is two digits alone (RFC 3339): `2026-+1-05` reads as January 5 and `T-0:00` as midnight, where a reader that refuses them, as RFC 3339 has it, finds no time in the same text
+    hint: check that it is digits alone first: `for (<text>) |c| if (!std.ascii.isDigit(c)) return error.InvalidTimestamp;`, or every byte of the timestamp but its separators at once
+path:line:col: lenient: `<callee>` reads `<text>`, a year, and takes `+226` and `2_26` as well as digits, where it is four digits alone (RFC 3339): `+226-01-01` and `2_26-01-01` read as the year 226, where a reader that refuses them, as RFC 3339 has it, finds no time in the same text
+```
+
+A year read with `parseUnsigned` names `2_26` alone.
 
 ## Found in real code
 
@@ -201,5 +250,16 @@ Over the public projects, none: two terminal programs decode a
 percent-escape with `parseUnsigned`, which takes hex digits alone in two
 bytes, and a compiler's debug printer reads `list#26` as an id, not a
 reference.
+
+The field of a date or a time came from
+[#362](https://github.com/kmoneil/zigvet/issues/362), which found two
+hand-written RFC 3339 readers, a log store's and a metrics client's,
+each reading six fields with `parseInt`. Over the application repos it
+reports the six of a desktop client's reader of its monitoring service's
+timestamps. A fake object store's date check, which reads its fields with
+`parseUnsigned` and then checks the whole text, a password hash's cost
+between `'$'`s and a log's file names of a 13-digit time and a 5-digit
+count are not reported. Over Zig 0.17.1's standard library and the public
+projects, none.
 
 [All rules](index.md)

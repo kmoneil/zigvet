@@ -38,6 +38,15 @@
 //! `name[0] == '#'`), or in base 16 after `'#'` and `'x'` (`name[2..]`).
 //! A check of each digit counts there too (`std.ascii.isHex(s[i + 1])`).
 //!
+//! A field of a date or a time (RFC 3339 5.6) is known the same way, by
+//! the separators around it: in base 10, two or four bytes at a fixed
+//! place (`text[5..7]`) whose byte just before or just after is tested
+//! against `'-'`, `':'` or `'T'` (`text[4] != '-'`). Two bytes take a
+//! sign (`+1`, `-0`); four, a year, take `2_26` as 226 too. A check of
+//! the whole text, or of a slice of it that spans the field, counts there,
+//! before the call or after it
+//! (`for (text, 0..) |c, i| if (i != 4 and !std.ascii.isDigit(c))`).
+//!
 //! Not reported: text the function checks is digits before the call, the
 //! same tokens: a `for` over it whose body calls `isDigit` or `isHex`, or
 //! compares with `'0'` or `'9'`, or a call with it as an argument whose
@@ -78,9 +87,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         const function = enclosingFn(t.?, node) orelse continue;
         const signed = std.mem.eql(u8, name, "parseInt");
         const field = try fieldOf(arena, t.?, node, text, call.ast.params[2], function, signed) orelse continue;
-        if (checked(tree, tree.getNodeSource(text), function, tree.firstToken(node))) continue;
-        if (escape(field) and bytesChecked(tree, text, function, tree.firstToken(node))) continue;
-        if (endScanned(t.?, text)) continue;
+        if (shownDigits(t.?, text, field, function, tree.firstToken(node))) continue;
         try findings.append(arena, .{
             .offset = tree.tokenStart(tree.firstToken(node)),
             .hint = try hint(arena, tree, text, field),
@@ -94,6 +101,19 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
     }
 }
 
+/// Whether `function` shows that `text`, read as `field` by the call that
+/// starts at the token `call`, is digits: a check of the same tokens
+/// before the call (`checked`), an escape's or a date's bytes checked one
+/// by one (`bytesChecked`), a date's whole text checked (`wholeChecked`),
+/// or a slice up to an end found by scanning digits (`endScanned`).
+fn shownDigits(t: Types, text: Node.Index, field: Field, function: Node.Index, call: Ast.TokenIndex) bool {
+    const tree = t.tree;
+    if (checked(tree, tree.getNodeSource(text), function, call)) return true;
+    if (byBytes(field) and bytesChecked(tree, text, function, call)) return true;
+    if (dated(field) and wholeChecked(tree, text, function)) return true;
+    return endScanned(t, text);
+}
+
 /// The fix, written out: a digits check of the text, or of a local made
 /// from it when it is not a name.
 fn hint(arena: Allocator, tree: *const Ast, text: Node.Index, field: Field) Allocator.Error![]const u8 {
@@ -103,6 +123,7 @@ fn hint(arena: Allocator, tree: *const Ast, text: Node.Index, field: Field) Allo
         .percent_escape => return "decode the two digits one at a time with `std.fmt.charToDigit(c, 16)`, which takes a hex digit alone, or check both with `std.ascii.isHex` first",
         .char_ref => .{ "digits", "if (!std.ascii.isDigit(c)) return error.InvalidCharacterReference;" },
         .hex_char_ref => .{ "hex digits", "if (!std.ascii.isHex(c)) return error.InvalidCharacterReference;" },
+        .date_time, .year => return arena.print("check that it is digits alone first: `for ({s}) |c| if (!std.ascii.isDigit(c)) return error.InvalidTimestamp;`, or every byte of the timestamp but its separators at once", .{tree.getNodeSource(text)}),
     };
     if (tree.nodeTag(ints.unparen(tree, text)) == .identifier) {
         return arena.print("check that it is {s} alone first: `for ({s}) |c| {s}`, with an empty one refused too", .{ digits, tree.getNodeSource(text), check_digits });
@@ -143,21 +164,27 @@ fn fieldOf(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, base:
     return escaped(arena, t, call, text, base, function, signed);
 }
 
-/// Whether `field` is an escape's digits, known by the character before
-/// them rather than by a name.
-fn escape(field: Field) bool {
+/// Whether `field` is known by the bytes tested around it rather than by
+/// a name: an escape's digits, or a field of a date or a time.
+fn byBytes(field: Field) bool {
     return switch (field) {
         .content_length, .chunk_size => false,
-        .percent_escape, .char_ref, .hex_char_ref => true,
+        .percent_escape, .char_ref, .hex_char_ref, .date_time, .year => true,
     };
 }
 
-/// What `text` is when it is a slice of an escape's digits, by the bytes
-/// tested on the way to the call `call` (`onTheWay`) just before where it
-/// starts. In base 16, `hexEscaped`. In base 10: a character reference
-/// after `'#'` (`name[1..]`) where `function` also tests its first byte
-/// for `'x'`, as a reader of both forms does, since a `'#'` and digits
-/// alone are as often an id (`list#26`).
+/// Whether `field` is a field of a date or a time.
+fn dated(field: Field) bool {
+    return field == .date_time or field == .year;
+}
+
+/// What `text` is when it is a slice of an escape's digits, or a field of
+/// a date or a time, by the bytes tested on the way to the call `call`
+/// (`onTheWay`) around where it starts. In base 16, `hexEscaped`. In base
+/// 10, `dateTime`, or a character reference after `'#'` (`name[1..]`)
+/// where `function` also tests its first byte for `'x'`, as a reader of
+/// both forms does, since a `'#'` and digits alone are as often an id
+/// (`list#26`).
 fn escaped(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, base: Node.Index, function: Node.Index, signed: bool) Allocator.Error!?Field {
     const tree = t.tree;
     const bare = ints.unparen(tree, base);
@@ -165,6 +192,7 @@ fn escaped(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, base:
     const radix = tree.tokenSlice(tree.nodeMainToken(bare));
     if (std.mem.eql(u8, radix, "16")) return hexEscaped(arena, t, call, text, function, signed);
     if (!std.mem.eql(u8, radix, "10")) return null;
+    if (try dateTime(arena, t, call, text, function, signed)) |field| return field;
     const start = sliceStart(tree, text) orelse return null;
     const s = start.sliced;
     const mark = start.place.before() orelse return null;
@@ -183,13 +211,80 @@ fn hexEscaped(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, fu
     const tree = t.tree;
     const start = sliceStart(tree, text) orelse return null;
     const s = start.sliced;
-    if (signed and twoBytes(tree, text) and found(tree, function, tree.firstToken(call), s, "'%'")) return .percent_escape;
+    if (signed and width(tree, text) == 2 and found(tree, function, tree.firstToken(call), s, "'%'")) return .percent_escape;
     const mark = start.place.before() orelse return null;
     if (signed and try onTheWay(arena, t, call, function, s, mark, &.{"'%'"})) return .percent_escape;
     const hash = mark.before() orelse return null;
     if (try onTheWay(arena, t, call, function, s, mark, &.{ "'x'", "'X'" }) and
         try onTheWay(arena, t, call, function, s, hash, &.{"'#'"})) return .hex_char_ref;
     return null;
+}
+
+/// What `text`, read in base 10, is when it is a field of a date or a
+/// time at a fixed place: two or four bytes (`text[5..7]`,
+/// `s[i + 5 ..][0..2]`) whose byte just before or just after is tested
+/// against a separator on the way to the call `call`
+/// (`if (text[4] != '-' or text[7] != '-') return null;`). Two bytes
+/// beside `'-'`, `':'` or `'T'` are a month, a day, an hour, a minute or
+/// a second, read with a sign, since two bytes leave no room for a `_`
+/// between digits; four beside `'-'`, a year. Any other width is not a
+/// field of RFC 3339's (a file name's 13-digit time and 5-digit count
+/// between `'-'`s).
+fn dateTime(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, function: Node.Index, signed: bool) Allocator.Error!?Field {
+    const tree = t.tree;
+    const bytes = width(tree, text) orelse return null;
+    const field: Field, const separators: []const []const u8 = switch (bytes) {
+        2 => if (signed) .{ .date_time, &.{ "'-'", "':'", "'T'", "'t'" } } else return null,
+        4 => .{ .year, &.{"'-'"} },
+        else => return null,
+    };
+    const start = sliceStart(tree, text) orelse return null;
+    const after: Place = .{ .base = start.place.base, .offset = start.place.offset + bytes };
+    if (try onTheWay(arena, t, call, function, start.sliced, after, separators)) return field;
+    const before = start.place.before() orelse return null;
+    if (try onTheWay(arena, t, call, function, start.sliced, before, separators)) return field;
+    return null;
+}
+
+/// Whether `function`, anywhere, checks that the text `text` is a slice
+/// of is digits: a `for` over the whole of it that leaves the separators
+/// out (`for (text, 0..) |c, i| if (i != 4 and !std.ascii.isDigit(c))`),
+/// or over a slice of it that spans `text` (`for (text[0..19], 0..)`), or
+/// a call passed it whose name says digits. A reader of a date checks it
+/// whole as often after reading its fields as before, and either refuses
+/// the same text.
+fn wholeChecked(tree: *const Ast, text: Node.Index, function: Node.Index) bool {
+    const start = sliceStart(tree, text) orelse return false;
+    const end: Place = .{ .base = start.place.base, .offset = start.place.offset + (width(tree, text) orelse return false) };
+    const body = tree.nodeData(function).node_and_node[1];
+    for (0..tree.nodes.len) |n| {
+        const node: Node.Index = @fromBackingInt(@intCast(n));
+        if (!within(tree, node, body)) continue;
+        if (checksDigits(tree, node, start.sliced)) return true;
+        const loop = tree.fullFor(node) orelse continue;
+        for (loop.ast.inputs) |input| {
+            if (spans(tree, input, start.sliced, start.place, end) and testsDigits(tree, loop.ast.then_expr)) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether `node` is in `body`, a function's.
+fn within(tree: *const Ast, node: Node.Index, body: Node.Index) bool {
+    return tree.firstToken(node) >= tree.firstToken(body) and tree.lastToken(node) <= tree.lastToken(body);
+}
+
+/// Whether `input`, a `for`'s, is a slice of `sliced` from `from` or
+/// before it to `to` or after it: `text[0..19]` spans `text[5..7]`. An
+/// end of another base (`text[0..n]`), or none, is taken as the text's
+/// end.
+fn spans(tree: *const Ast, input: Node.Index, sliced: []const u8, from: Place, to: Place) bool {
+    const slice = tree.fullSlice(ints.unparen(tree, input)) orelse return false;
+    if (!eqlNoSpace(tree.getNodeSource(slice.ast.sliced), sliced)) return false;
+    const start = placeOf(tree, slice.ast.start);
+    if (!eqlNoSpace(start.base, from.base) or start.offset > from.offset) return false;
+    const end = placeOf(tree, slice.ast.end.unwrap() orelse return true);
+    return !eqlNoSpace(end.base, to.base) or end.offset >= to.offset;
 }
 
 /// Whether the byte of `sliced` at `place` is tested against one of
@@ -325,13 +420,15 @@ fn sliceStart(tree: *const Ast, text: Node.Index) ?struct { sliced: []const u8, 
     }
 }
 
-/// Whether `text` is a slice two bytes long: `s[i..][0..2]`,
-/// `s[i + 1 .. i + 3]`.
-fn twoBytes(tree: *const Ast, text: Node.Index) bool {
-    const slice = tree.fullSlice(ints.unparen(tree, text)) orelse return false;
+/// How many bytes `text` is when it is a slice between two places of the
+/// same base: 2 for `s[i..][0..2]` and `s[i + 1 .. i + 3]`, 4 for
+/// `text[0..4]`.
+fn width(tree: *const Ast, text: Node.Index) ?u64 {
+    const slice = tree.fullSlice(ints.unparen(tree, text)) orelse return null;
     const from = placeOf(tree, slice.ast.start);
-    const to = placeOf(tree, slice.ast.end.unwrap() orelse return false);
-    return to.offset == from.offset + 2 and eqlNoSpace(from.base, to.base);
+    const to = placeOf(tree, slice.ast.end.unwrap() orelse return null);
+    if (to.offset <= from.offset or !eqlNoSpace(from.base, to.base)) return null;
+    return to.offset - from.offset;
 }
 
 /// Whether `function`, before the token `before`, passes `sliced` and the
@@ -843,6 +940,66 @@ test "not a lenient escape: checked digits, another marker or place, a number's 
         \\fn searchedUnsigned(s: []const u8, at: usize) !u8 { const p = std.mem.findScalarPos(u8, s, at, '%') orelse return 0; return std.fmt.parseUnsigned(u8, s[p + 1 .. p + 3], 16); }
     ,
         \\10:117 std.fmt.parseInt(s[i + 1 .. i + 3])
+        \\
+    );
+}
+
+test "a field of a date or a time read with parseInt (#362)" {
+    try expectLenient(
+        \\fn stamp(text: []const u8) ?i64 { if (text.len < 19 or text[4] != '-' or text[7] != '-' or text[10] != 'T' or text[13] != ':' or text[16] != ':') return null; const year = std.fmt.parseInt(i64, text[0..4], 10) catch return null; const second = std.fmt.parseInt(i64, text[17..19], 10) catch return null; return year + second; }
+        \\fn hours(s: []const u8) ?u8 { if (s[2] == ':') return std.fmt.parseInt(u8, s[0..2], 10) catch null; return null; }
+        \\fn minutes(s: []const u8) ?u8 { if (s[2] == ':') return std.fmt.parseInt(u8, s[3..5], 10) catch null; return null; }
+        \\fn lower(s: []const u8) ?u8 { if (s[10] != 't') return null; return std.fmt.parseInt(u8, s[11..13], 10) catch null; }
+        \\fn offset(s: []const u8, i: usize) ?u8 { if (s[i] != '-') return null; return std.fmt.parseInt(u8, s[i + 1 .. i + 3], 10) catch null; }
+        \\fn sub(s: []const u8) ?u8 { if (s[7] != '-') return null; return std.fmt.parseInt(u8, s[8..][0..2], 10) catch null; }
+        \\fn unsignedYear(s: []const u8) ?u16 { if (s[4] != '-') return null; return std.fmt.parseUnsigned(u16, s[0..4], 10) catch null; }
+        \\fn yearLast(s: []const u8) ?u16 { if (s[5] != '-') return null; return std.fmt.parseInt(u16, s[6..10], 10) catch null; }
+        \\fn otherWhole(s: []const u8, t: []const u8) ?u8 { if (s[4] != '-') return null; const m = std.fmt.parseInt(u8, s[5..7], 10) catch return null; for (t) |c| if (!std.ascii.isDigit(c)) return null; return m; }
+        \\fn elsewhere(text: []const u8) ?u8 { if (text[4] != '-') return null; return std.fmt.parseInt(u8, text[5..7], 10) catch null; }
+        \\fn digitsOnly(text: []const u8) bool { for (text) |c| if (!std.ascii.isDigit(c)) return false; return true; }
+        \\fn yearOnly(text: []const u8) ?u8 { if (text[4] != '-') return null; for (text[0..4]) |c| if (!std.ascii.isDigit(c)) return null; return std.fmt.parseInt(u8, text[5..7], 10) catch null; }
+        \\fn dayOnly(text: []const u8) ?u8 { if (text[4] != '-') return null; for (text[8..10]) |c| if (!std.ascii.isDigit(c)) return null; return std.fmt.parseInt(u8, text[5..7], 10) catch null; }
+        \\fn otherSlice(s: []const u8, t: []const u8) ?u8 { if (s[4] != '-') return null; for (t[0..10]) |c| if (!std.ascii.isDigit(c)) return null; return std.fmt.parseInt(u8, s[5..7], 10) catch null; }
+        \\fn loopOnly(text: []const u8) ?u8 { if (text[4] != '-') return null; var sum: u32 = 0; for (text[0..10]) |c| sum += c; _ = sum; return std.fmt.parseInt(u8, text[5..7], 10) catch null; }
+    ,
+        \\1:173 std.fmt.parseInt(text[0..4])
+        \\1:245 std.fmt.parseInt(text[17..19])
+        \\2:55 std.fmt.parseInt(s[0..2])
+        \\3:57 std.fmt.parseInt(s[3..5])
+        \\4:69 std.fmt.parseInt(s[11..13])
+        \\5:79 std.fmt.parseInt(s[i + 1 .. i + 3])
+        \\6:66 std.fmt.parseInt(s[8..][0..2])
+        \\7:76 std.fmt.parseUnsigned(s[0..4])
+        \\8:72 std.fmt.parseInt(s[6..10])
+        \\9:91 std.fmt.parseInt(s[5..7])
+        \\10:78 std.fmt.parseInt(text[5..7])
+        \\12:138 std.fmt.parseInt(text[5..7])
+        \\13:138 std.fmt.parseInt(text[5..7])
+        \\14:147 std.fmt.parseInt(s[5..7])
+        \\15:136 std.fmt.parseInt(text[5..7])
+        \\
+    );
+}
+
+test "not a lenient date or time: checked, another width, separator or base, tested after, two bytes unsigned" {
+    try expectLenient(
+        \\fn whole(text: []const u8) bool { if (text.len != 10 or text[4] != '-' or text[7] != '-') return false; const year = std.fmt.parseUnsigned(u16, text[0..4], 10) catch return false; for (text, 0..) |c, i| if (i != 4 and i != 7 and !std.ascii.isDigit(c)) return false; return year > 0; }
+        \\fn field(text: []const u8) ?i64 { if (text[4] != '-') return null; for (text[0..4]) |c| if (!std.ascii.isDigit(c)) return null; return std.fmt.parseInt(i64, text[0..4], 10) catch null; }
+        \\fn sliceWhole(text: []const u8) ?u8 { if (text[4] != '-') return null; for (text[0..10], 0..) |c, i| if (i != 4 and i != 7 and !std.ascii.isDigit(c)) return null; return std.fmt.parseInt(u8, text[5..7], 10) catch null; }
+        \\fn toLen(text: []const u8, n: usize) ?u8 { if (text[4] != '-') return null; const m = std.fmt.parseInt(u8, text[5..7], 10) catch return null; for (text[0..n], 0..) |c, i| if (i != 4 and !std.ascii.isDigit(c)) return null; return m; }
+        \\fn bytes(text: []const u8) ?i64 { if (text[4] != '-' or !std.ascii.isDigit(text[5]) or !std.ascii.isDigit(text[6])) return null; return std.fmt.parseInt(i64, text[5..7], 10) catch null; }
+        \\fn runName(name: []const u8) ?i64 { if (name[13] != '-') return null; return std.fmt.parseInt(i64, name[0..13], 10) catch null; }
+        \\fn count(name: []const u8) ?u16 { if (name[13] != '-') return null; return std.fmt.parseInt(u16, name[14..19], 10) catch null; }
+        \\fn bcrypt(hash: []const u8) ?u8 { if (hash[3] != '$') return null; return std.fmt.parseInt(u8, hash[4..6], 10) catch null; }
+        \\fn colon(s: []const u8) ?u16 { if (s[4] != ':') return null; return std.fmt.parseInt(u16, s[0..4], 10) catch null; }
+        \\fn mac(s: []const u8) ?u8 { if (s[2] != ':') return null; return std.fmt.parseInt(u8, s[0..2], 16) catch null; }
+        \\fn month(s: []const u8) ?u8 { if (s[4] != '-') return null; return std.fmt.parseUnsigned(u8, s[5..7], 10) catch null; }
+        \\fn after(s: []const u8) ?i64 { const y = std.fmt.parseInt(i64, s[0..4], 10) catch return null; if (s[4] != '-') return null; return y; }
+        \\fn farther(s: []const u8) ?u8 { if (s[3] != '-') return null; return std.fmt.parseInt(u8, s[5..7], 10) catch null; }
+        \\fn otherText(s: []const u8, t: []const u8) ?u8 { if (t[4] != '-') return null; return std.fmt.parseInt(u8, s[5..7], 10) catch null; }
+        \\fn bounds(s: []const u8, a: usize, b: usize) ?u8 { if (s[a + 4] != '-') return null; return std.fmt.parseInt(u8, s[a + 5 .. b + 7], 10) catch null; }
+        \\test "a test's" { if (s[4] != '-') return; _ = try std.fmt.parseInt(u8, s[5..7], 10); }
+    ,
         \\
     );
 }
