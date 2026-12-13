@@ -1,4 +1,4 @@
-# capped's guards (#314, #350, #359, #364): each what keeps a report out, and the edit that
+# capped's guards (#314, #350, #359, #364, #365): each what keeps a report out, and the edit that
 # takes it away. Run with scripts/guardcheck.sh; with any one of them
 # gone, a test must fail.
 file src/capped.zig
@@ -83,3 +83,23 @@ file src/capped.zig
 == an array's .len, not another field of it
 -    if (!std.mem.eql(u8, tree.tokenSlice(field), "len")) return .none;
 +    if (false and !std.mem.eql(u8, tree.tokenSlice(field), "len")) return .none;
+
+== a size known at its least an operand alone, not a bound (#365)
+-                .other, .at_least => return false,
++                .other => return false, .at_least => |least| a.bound = @min(a.bound orelse least, least),
+
+== @sizeOf and @bitSizeOf, not @alignOf, whose value is the target's
+-    else if (std.mem.eql(u8, name, "@bitSizeOf"))
++    else if (std.mem.eql(u8, name, "@bitSizeOf") or std.mem.eql(u8, name, "@alignOf"))
+
+== a struct, not a union, an enum or an opaque
+-    if (tree.tokenTag(container.ast.main_token) != .keyword_struct) return null;
++    if (false and tree.tokenTag(container.ast.main_token) != .keyword_struct) return null;
+
+== not a packed struct, sized by its backing integer
+-    if (container.layout_token) |layout| if (tree.tokenTag(layout) == .keyword_packed) return null;
++    if (container.layout_token) |layout| if (tree.tokenTag(layout) == .keyword_packed and false) return null;
+
+== a comptime field takes no space
+-        if (field.comptime_token != null) continue;
++        if (false and field.comptime_token != null) continue;

@@ -18,8 +18,9 @@
 //! (a bound), and one that is
 //! not and that the file shows unsigned (by its type, a `.len`, a capture
 //! of a slice whose type it writes, `h.*` of `|*h|`), under `+`, `*` or
-//! `<<` by a number literal or a constant the file sets to one with no
-//! type written (which takes the narrow type as a literal does), through
+//! `<<` by a number literal, a constant the file sets to one with no
+//! type written (which takes the narrow type as a literal does), or
+//! `@sizeOf(T)` or `@bitSizeOf(T)` of a type it can size (#365), through
 //! parentheses and more such arithmetic, when the most it can reach passes
 //! the narrow type's largest value. That type is the narrowest unsigned
 //! integer that holds the least of the bounds and of the largest values of
@@ -118,6 +119,7 @@ fn found(arena: Allocator, tree: *const Ast, min: Min, past: Past, local: ?[]con
             .largest = min.largest,
             .from = past.from,
             .shifted = past.shifted,
+            .least = if (past.least) |step| .{ .operand = tree.getNodeSource(step.least.?), .value = step.k } else null,
         } },
     };
 }
@@ -203,7 +205,7 @@ const Min = struct {
         fn add(a: *Args, t: Types, param: Node.Index) bool {
             switch (constant(t, param, true, 0)) {
                 .value => |value| a.bound = @min(a.bound orelse value, value),
-                .other => return false,
+                .other, .at_least => return false,
                 .none => {
                     if (ints.signOf(t, param, 0) != .unsigned) return false;
                     if (comptimeKnown(t, param)) return false;
@@ -242,7 +244,7 @@ const Min = struct {
             steps[count] = m.step(t, parent, child) orelse return null;
             count += 1;
             if (apply(steps[0..count], m.largest) > top) {
-                return .{ .node = parent, .from = first(steps[0..count], m.largest, top), .shifted = steps[count - 1].tag == .shl };
+                return .{ .node = parent, .from = first(steps[0..count], m.largest, top), .shifted = steps[count - 1].tag == .shl, .least = leastStep(steps[0..count]) };
             }
         }
         return null;
@@ -258,17 +260,21 @@ const Min = struct {
         const lhs, const rhs = tree.nodeData(parent).node_and_node;
         // `k << @min(...)` shifts the constant, a comptime_int.
         if (tag == .shl and lhs != child) return null;
-        const k = switch (constant(t, if (lhs == child) rhs else lhs, false, 0)) {
-            .value => |value| value,
+        const operand = if (lhs == child) rhs else lhs;
+        const k: u64, const least = switch (constant(t, operand, false, 0)) {
+            .value => |value| .{ value, false },
+            .at_least => |value| .{ value, true },
             else => return null,
         };
         // Past the type, Zig rejects the constant for an integer.
         if (k > (@as(u64, 1) << @intCast(m.bits())) - 1 or (tag == .shl and k >= m.bits())) return null;
-        return .{ .tag = tag, .k = k };
+        return .{ .tag = tag, .k = k, .least = if (least) operand else null };
     }
 };
 
-const Step = struct { tag: Node.Tag, k: u64 };
+/// A step of the arithmetic: `+`, `*` or `<<` by `k`, and the operand
+/// when `k` is only the least it can be (`@sizeOf(Info)`).
+const Step = struct { tag: Node.Tag, k: u64, least: ?Node.Index = null };
 
 /// Where `Min.overflow` found the arithmetic past the type.
 const Past = struct {
@@ -278,7 +284,16 @@ const Past = struct {
     /// Whether the last step is a shift, which drops bits rather than
     /// overflowing.
     shifted: bool,
+    /// The first step taken at its least, which may pass the type from a
+    /// smaller value of the call than `from`.
+    least: ?Step = null,
 };
+
+/// The first of `steps` whose constant is only its least.
+fn leastStep(steps: []const Step) ?Step {
+    for (steps) |step| if (step.least != null) return step;
+    return null;
+}
 
 /// `steps` applied to `value`, in a type wide enough for any of them.
 fn apply(steps: []const Step, value: u64) u128 {
@@ -377,6 +392,11 @@ const Constant = union(enum) {
     none,
     /// A whole number that fits 64 bits.
     value: u64,
+    /// At least this whole number: `@sizeOf(T)` of a type whose size the
+    /// target or a struct's padding may make more (`usize`, a struct the
+    /// file declares). Good as an operand, whose least already passes the
+    /// type or not; not as a bound, which has to be exact to give it.
+    at_least: u64,
     /// A float, a negative number or one past 64 bits.
     other,
 };
@@ -404,8 +424,124 @@ fn constant(t: Types, node: Node.Index, typed: bool, depth: u8) Constant {
         },
         // Typed `usize`, so a bound alone: as an operand it widens.
         .field_access => return if (typed) arrayLen(t, n, depth) else .none,
+        .builtin_call_two, .builtin_call_two_comma => return sizeConstant(t, n, depth),
         else => return .none,
     }
+}
+
+/// `@sizeOf(T)` or `@bitSizeOf(T)` as a constant, a `comptime_int` as a
+/// literal is (#365): its value for a type whose size is the same on
+/// every target, at least so much for one the target or padding may make
+/// more. None for another builtin, or a type the file does not size.
+fn sizeConstant(t: Types, node: Node.Index, depth: u8) Constant {
+    const tree = t.tree;
+    const name = tree.tokenSlice(tree.nodeMainToken(node));
+    var buffer: [2]Node.Index = undefined;
+    const params = tree.builtinCallParams(&buffer, node).?;
+    if (params.len != 1) return .none;
+    const size = if (std.mem.eql(u8, name, "@sizeOf"))
+        typeSize(t, params[0], depth)
+    else if (std.mem.eql(u8, name, "@bitSizeOf"))
+        typeBits(tree, params[0])
+    else
+        return .none;
+    const s = size orelse return .none;
+    return if (s.exact) .{ .value = s.bytes } else .{ .at_least = s.bytes };
+}
+
+/// A type's size, as the syntax shows it: `bytes` on every target when
+/// `exact`, else at least `bytes`.
+const Size = struct { bytes: u64, exact: bool };
+
+/// What `@sizeOf` gives for the type `type_expr`: a scalar's
+/// (`scalarSize`), an array's (its length, and one more for a sentinel,
+/// times its element's), a pointer's (at least 2 bytes, a slice's 4), or
+/// a struct's the file declares, through a name set to it.
+fn typeSize(t: Types, type_expr: Node.Index, depth: u8) ?Size {
+    const tree = t.tree;
+    if (depth > 4) return null;
+    const n = ints.unparen(tree, type_expr);
+    if (tree.fullArrayType(n)) |array| {
+        const len = switch (constant(t, array.ast.elem_count, true, depth + 1)) {
+            .value => |value| value,
+            else => return null,
+        };
+        const element = typeSize(t, array.ast.elem_type, depth + 1) orelse return null;
+        const count = len + @intFromBool(array.ast.sentinel != .none);
+        return .{ .bytes = std.math.mul(u64, count, element.bytes) catch return null, .exact = element.exact };
+    }
+    const pointer = if (tree.nodeTag(n) == .optional_type) ints.unparen(tree, tree.nodeData(n).node) else n;
+    if (tree.fullPtrType(pointer)) |ptr| return .{ .bytes = if (ptr.size == .slice) 4 else 2, .exact = false };
+    var buffer: [2]Node.Index = undefined;
+    if (tree.fullContainerDecl(&buffer, n)) |container| return structSize(t, container, depth);
+    if (tree.nodeTag(n) != .identifier) return null;
+    if (scalarSize(tree.tokenSlice(tree.nodeMainToken(n)))) |size| return size;
+    const decl = constDecl(t, n) orelse return null;
+    return typeSize(t, decl.ast.init_node.unwrap() orelse return null, depth + 1);
+}
+
+/// The least size of a struct the file declares: its fields' sizes added,
+/// those it can size, since fields do not overlap. Padding may add more.
+/// None for a packed struct, a union, an enum or an opaque, sized by
+/// other rules.
+fn structSize(t: Types, container: Ast.full.ContainerDecl, depth: u8) ?Size {
+    const tree = t.tree;
+    if (tree.tokenTag(container.ast.main_token) != .keyword_struct) return null;
+    if (container.layout_token) |layout| if (tree.tokenTag(layout) == .keyword_packed) return null;
+    var bytes: u64 = 0;
+    for (container.ast.members) |member| {
+        const field = tree.fullContainerField(member) orelse continue;
+        if (field.comptime_token != null) continue;
+        const size = typeSize(t, field.ast.type_expr.unwrap() orelse continue, depth + 1) orelse continue;
+        bytes +|= size.bytes;
+    }
+    return .{ .bytes = bytes, .exact = false };
+}
+
+/// What `@sizeOf` gives for the scalar type `name`: exact for an integer
+/// of a fixed width up to 128 bits (the bytes that hold it, rounded up to
+/// a power of two), a float but `f80`, `bool` and `c_char`; at least so
+/// much for the rest, whose size the target decides (`usize`, `c_int`).
+fn scalarSize(name: []const u8) ?Size {
+    if (intBits(name)) |bits| {
+        if (bits == 0) return .{ .bytes = 0, .exact = true };
+        if (bits > 128) return .{ .bytes = (@as(u64, bits) + 7) / 8, .exact = false };
+        return .{ .bytes = std.math.ceilPowerOfTwoAssert(u64, (@as(u64, bits) + 7) / 8), .exact = true };
+    }
+    const sizes = [_]struct { []const u8, u64, bool }{
+        .{ "bool", 1, true },        .{ "c_char", 1, true },       .{ "f16", 2, true },
+        .{ "f32", 4, true },         .{ "f64", 8, true },          .{ "f128", 16, true },
+        .{ "f80", 10, false },       .{ "usize", 2, false },       .{ "isize", 2, false },
+        .{ "c_short", 2, false },    .{ "c_ushort", 2, false },    .{ "c_int", 2, false },
+        .{ "c_uint", 2, false },     .{ "c_long", 4, false },      .{ "c_ulong", 4, false },
+        .{ "c_longlong", 8, false }, .{ "c_ulonglong", 8, false },
+    };
+    for (sizes) |entry| if (std.mem.eql(u8, name, entry[0])) return .{ .bytes = entry[1], .exact = entry[2] };
+    return null;
+}
+
+/// What `@bitSizeOf` gives for the scalar type `type_expr`: an integer's
+/// width, `bool`'s 1, a float's bits, and at least 16 for `usize` and
+/// `isize`. Not an aggregate's, which Zig refuses for an extern struct.
+fn typeBits(tree: *const Ast, type_expr: Node.Index) ?Size {
+    const n = ints.unparen(tree, type_expr);
+    if (tree.nodeTag(n) != .identifier) return null;
+    const name = tree.tokenSlice(tree.nodeMainToken(n));
+    if (intBits(name)) |bits| return .{ .bytes = bits, .exact = true };
+    if (std.mem.eql(u8, name, "bool")) return .{ .bytes = 1, .exact = true };
+    if (std.mem.eql(u8, name, "usize") or std.mem.eql(u8, name, "isize")) return .{ .bytes = 16, .exact = false };
+    if (name.len > 1 and name[0] == 'f') {
+        const bits = std.fmt.parseInt(u16, name[1..], 10) catch return null;
+        for ([_]u16{ 16, 32, 64, 80, 128 }) |float| if (bits == float) return .{ .bytes = bits, .exact = true };
+    }
+    return null;
+}
+
+/// The width of the integer type `name` (`u24`, `i7`), when it names one.
+fn intBits(name: []const u8) ?u16 {
+    if (name.len < 2 or (name[0] != 'u' and name[0] != 'i')) return null;
+    for (name[1..]) |c| if (!std.ascii.isDigit(c)) return null;
+    return std.fmt.parseInt(u16, name[1..], 10) catch null;
 }
 
 /// `x.len` as a constant when `x` is an array, or a pointer to one, of a
@@ -473,7 +609,9 @@ fn expectCapped(source: [:0]const u8, expected: []const u8) !void {
     for (findings.items) |finding| {
         const loc = report.location(source, finding.offset);
         const c = finding.detail.capped;
-        try out.writer.print("{d}:{d} {s} (u{d} of {d}, past from {d}{s})\n", .{ loc.line + 1, loc.column + 1, c.expression, c.bits, c.largest, c.from, if (c.shifted) ", shifted" else "" });
+        try out.writer.print("{d}:{d} {s} (u{d} of {d}, past from {d}{s}", .{ loc.line + 1, loc.column + 1, c.expression, c.bits, c.largest, c.from, if (c.shifted) ", shifted" else "" });
+        if (c.least) |least| try out.writer.print(", {s} at least {d}", .{ least.operand, least.value });
+        try out.writer.writeAll(")\n");
     }
     try expect.findings(@src(), expected, out.written());
 }
@@ -610,6 +748,60 @@ test "a bound that is an array's length, known at comptime (#364)" {
         \\11:56 @min(in.len, (buf).len) * 2 (u5 of 16, past from 16)
         \\
     );
+}
+
+test "a product with @sizeOf or @bitSizeOf, a comptime_int (#365)" {
+    try expectCapped(
+        \\fn filled(in: []const u64) usize { const n = @min(in.len, 256); const bytes = n * @sizeOf(u64); return bytes; }
+        \\fn straight(n: usize) usize { return @min(n, 100) * @sizeOf(u32); }
+        \\fn bits(n: usize) usize { return @bitSizeOf(u8) * @min(n, 11); }
+        \\fn array(n: usize) usize { return @min(n, 11) * @sizeOf([3]u16); }
+        \\fn sentinel(n: usize) usize { return @min(n, 11) * @sizeOf([1:0]u8); }
+        \\const Word = u32;
+        \\fn alias(n: usize) usize { return @min(n, 11) * @sizeOf(Word); }
+        \\const sz = @sizeOf(u64);
+        \\fn named(n: usize) usize { return @min(n, 11) * sz; }
+        \\fn sum(n: usize) usize { return @min(n, 11) + @sizeOf(u64); }
+        \\const Info = extern struct { a: u32, b: u16 };
+        \\fn padded(n: usize) usize { return @min(n, 256) * @sizeOf(Info); }
+        \\fn pointer(n: usize) usize { return @min(n, 100) * @sizeOf(*u8); }
+        \\fn word(n: usize) usize { return @min(n, 100) * @sizeOf(usize); }
+        \\fn bound(n: usize) usize { return @min(n, @sizeOf(u64)) * 2; }
+    ,
+        \\1:79 n * @sizeOf(u64) (u9 of 256, past from 64)
+        \\2:38 @min(n, 100) * @sizeOf(u32) (u7 of 100, past from 32)
+        \\3:34 @bitSizeOf(u8) * @min(n, 11) (u4 of 11, past from 2)
+        \\4:35 @min(n, 11) * @sizeOf([3]u16) (u4 of 11, past from 3)
+        \\5:38 @min(n, 11) * @sizeOf([1:0]u8) (u4 of 11, past from 8)
+        \\7:35 @min(n, 11) * @sizeOf(Word) (u4 of 11, past from 4)
+        \\9:35 @min(n, 11) * sz (u4 of 11, past from 2)
+        \\10:33 @min(n, 11) + @sizeOf(u64) (u4 of 11, past from 8)
+        \\12:36 @min(n, 256) * @sizeOf(Info) (u9 of 256, past from 86, @sizeOf(Info) at least 6)
+        \\13:37 @min(n, 100) * @sizeOf(*u8) (u7 of 100, past from 64, @sizeOf(*u8) at least 2)
+        \\14:34 @min(n, 100) * @sizeOf(usize) (u7 of 100, past from 64, @sizeOf(usize) at least 2)
+        \\15:35 @min(n, @sizeOf(u64)) * 2 (u4 of 8, past from 8)
+        \\
+    );
+}
+
+test "not past it: a size of one or none, a size the file does not show, a packed struct, @alignOf, a size typed" {
+    try expectCapped(
+        \\fn byte(n: usize) usize { return @min(n, 100) * @sizeOf(u8); }
+        \\fn empty(n: usize) usize { return @min(n, 100) * @sizeOf(u0); }
+        \\const other = @import("other.zig");
+        \\fn imported(n: usize) usize { return @min(n, 100) * @sizeOf(other.Info); }
+        \\const P = packed struct { a: u4, b: u4 };
+        \\fn packedStruct(n: usize) usize { return @min(n, 100) * @sizeOf(P); }
+        \\const U = union { a: u32, b: u64 };
+        \\fn unionType(n: usize) usize { return @min(n, 100) * @sizeOf(U); }
+        \\fn aligned(n: usize) usize { return @min(n, 100) * @alignOf(u64); }
+        \\const typed: usize = @sizeOf(u64);
+        \\fn typedSize(n: usize) usize { return @min(n, 100) * typed; }
+        \\fn leastBound(n: usize) usize { return @min(n, @sizeOf(usize)) * 2; }
+        \\fn pastType(n: usize) usize { return @min(n, 1) * @sizeOf(u64); }
+        \\const Fields = struct { comptime a: u64 = 1, b: u8 };
+        \\fn comptimeField(n: usize) usize { return @min(n, 100) * @sizeOf(Fields); }
+    , "");
 }
 
 test "not past it: a slice's length, a length as the operand, room left" {
