@@ -1279,7 +1279,11 @@ an `if` on `"transfer-encoding"`), checked with `std.ascii.isHex`. And a
 percent-escape (`s[i + 1 .. i + 3]`, base 16, after `s[i] == '%'` or a
 search for `'%'`) or an XML character reference (`name[1..]` after `'#'`,
 `name[2..]` after `'#'` and `'x'`): decode each digit with
-`std.fmt.charToDigit`, which takes a digit alone.
+`std.fmt.charToDigit`, which takes a digit alone. And a field of a date
+or a time (RFC 3339): two bytes at a fixed place in base 10
+(`text[5..7]`) beside a `'-'`, `':'` or `'T'` the function tests, or
+four beside a `'-'`, a year: check every byte of the timestamp but its
+separators first.
 
 ```zig
 pub fn contentLength(value: []const u8) ?u64 {

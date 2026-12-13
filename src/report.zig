@@ -524,6 +524,11 @@ pub const Finding = struct {
             char_ref,
             /// Hex digits alone after `&#x` (XML 1.0).
             hex_char_ref,
+            /// Two digits of a date or a time between separators: a month,
+            /// a day, an hour, a minute or a second (RFC 3339).
+            date_time,
+            /// Four digits of a date beside a `-`: a year (RFC 3339).
+            year,
         };
     };
 
@@ -656,6 +661,16 @@ const lenient_forms = forms: {
         .{ .taken = "`4_1`", .example = "`&#x4_1;` reads as `A`", .them = "it" },
         .{ .taken = "`+41`, `4_1` and `-0`", .example = "`&#x+41;` reads as `A` and `&#x-0;` as a NUL", .them = "them" },
     };
+    // Two digits read with `parseUnsigned` are not reported: no room for
+    // a `_` between digits.
+    table[@backingInt(Finding.Lenient.Field.date_time)] = .{
+        .{ .taken = "`+1` and `-0`", .example = "`2026-+1-05` reads as January 5 and `T-0:00` as midnight", .them = "them" },
+        .{ .taken = "`+1` and `-0`", .example = "`2026-+1-05` reads as January 5 and `T-0:00` as midnight", .them = "them" },
+    };
+    table[@backingInt(Finding.Lenient.Field.year)] = .{
+        .{ .taken = "`2_26`", .example = "`2_26-01-01` reads as the year 226", .them = "it" },
+        .{ .taken = "`+226` and `2_26`", .example = "`+226-01-01` and `2_26-01-01` read as the year 226", .them = "them" },
+    };
     break :forms table;
 };
 
@@ -668,6 +683,8 @@ fn writeLenient(w: *Writer, l: Finding.Lenient) Writer.Error!void {
         .percent_escape => try w.print("`{s}` reads `{s}`, a percent-escape, and takes {s} as well as two hex digits, where it is two hex digits alone (RFC 3986): {s}, where a URL reader that refuses {s} reads the name, password or path otherwise", .{ l.callee, l.text, f.taken, f.example, f.them }),
         .char_ref => try w.print("`{s}` reads `{s}`, a character reference, and takes {s} as well as digits, where it is digits alone (XML 1.0): {s}, where a parser that refuses {s}, as XML has it, reads the document otherwise", .{ l.callee, l.text, f.taken, f.example, f.them }),
         .hex_char_ref => try w.print("`{s}` reads `{s}`, a character reference, and takes {s} as well as hex digits, where it is hex digits alone (XML 1.0): {s}, where a parser that refuses {s}, as XML has it, reads the document otherwise", .{ l.callee, l.text, f.taken, f.example, f.them }),
+        .date_time => try w.print("`{s}` reads `{s}`, two digits of a date or a time, and takes {s} as well as digits, where it is two digits alone (RFC 3339): {s}, where a reader that refuses {s}, as RFC 3339 has it, finds no time in the same text", .{ l.callee, l.text, f.taken, f.example, f.them }),
+        .year => try w.print("`{s}` reads `{s}`, a year, and takes {s} as well as digits, where it is four digits alone (RFC 3339): {s}, where a reader that refuses {s}, as RFC 3339 has it, finds no time in the same text", .{ l.callee, l.text, f.taken, f.example, f.them }),
     }
 }
 

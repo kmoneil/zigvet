@@ -1,4 +1,4 @@
-# lenient's guards (#312, #332, #333): each what keeps a report out, and the edit that
+# lenient's guards (#312, #332, #333, #362): each what keeps a report out, and the edit that
 # takes it away. Run with scripts/guardcheck.sh; with any one of them
 # gone, a test must fail.
 file src/lenient.zig
@@ -12,16 +12,16 @@ file src/lenient.zig
 +    if ((base16(t.tree, base) or true) and try reads(arena, t, call, text, function, .chunk_size)) return .chunk_size;
 
 == digits checked before the call
--        if (checked(tree, tree.getNodeSource(text), function, tree.firstToken(node))) continue;
-+        if (false and checked(tree, tree.getNodeSource(text), function, tree.firstToken(node))) continue;
+-    if (checked(tree, tree.getNodeSource(text), function, call)) return true;
++    if (false and checked(tree, tree.getNodeSource(text), function, call)) return true;
 
 == only before the call
 -    return tree.firstToken(node) >= tree.firstToken(body) and tree.firstToken(node) < before;
 +    return tree.firstToken(node) >= tree.firstToken(body) and before != 0;
 
-== an escape's digits checked one by one
--        if (escape(field) and bytesChecked(tree, text, function, tree.firstToken(node))) continue;
-+        if (false and escape(field) and bytesChecked(tree, text, function, tree.firstToken(node))) continue;
+== an escape's or a date's digits checked one by one
+-    if (byBytes(field) and bytesChecked(tree, text, function, call)) return true;
++    if (false and byBytes(field) and bytesChecked(tree, text, function, call)) return true;
 
 == a byte of the same text checked
 -            if (eqlNoSpace(tree.getNodeSource(tree.nodeData(param).node_and_node[0]), start.sliced)) return true;
@@ -112,8 +112,8 @@ file src/lenient.zig
 +    return true;
 
 == an end found by scanning digits
--        if (endScanned(t.?, text)) continue;
-+        if (false and endScanned(t.?, text)) continue;
+-    return endScanned(t, text);
++    return false and endScanned(t, text);
 
 == the text's own slice, as well as a local's
 -    if (scannedTo(t, slice)) return true;
@@ -128,12 +128,60 @@ file src/lenient.zig
 +        if (eqlNoSpace(tree.getNodeSource(param), sliced)) return testsDigits(tree, tree.nodeData(fn_decl).node_and_node[1]) or true;
 
 == a searched escape read with a sign
--    if (signed and twoBytes(tree, text) and found(tree, function, tree.firstToken(call), s, "'%'")) return .percent_escape;
-+    if ((signed or true) and twoBytes(tree, text) and found(tree, function, tree.firstToken(call), s, "'%'")) return .percent_escape;
+-    if (signed and width(tree, text) == 2 and found(tree, function, tree.firstToken(call), s, "'%'")) return .percent_escape;
++    if ((signed or true) and width(tree, text) == 2 and found(tree, function, tree.firstToken(call), s, "'%'")) return .percent_escape;
 
 == a searched escape two bytes long
--    return to.offset == from.offset + 2 and eqlNoSpace(from.base, to.base);
-+    return to.offset == to.offset and eqlNoSpace(from.base, to.base);
+-    if (signed and width(tree, text) == 2 and found(tree, function, tree.firstToken(call), s, "'%'")) return .percent_escape;
++    if (signed and width(tree, text) != 0 and found(tree, function, tree.firstToken(call), s, "'%'")) return .percent_escape;
+
+== a slice between two places of the same base
+-    if (to.offset <= from.offset or !eqlNoSpace(from.base, to.base)) return null;
++    if (to.offset <= from.offset) return null;
+
+== a date's field two bytes or four
+-    const bytes = width(tree, text) orelse return null;
++    const bytes = @min(width(tree, text) orelse return null, 4);
+
+== two bytes of a date read with a sign
+-        2 => if (signed) .{ .date_time, &.{ "'-'", "':'", "'T'", "'t'" } } else return null,
++        2 => if (signed or true) .{ .date_time, &.{ "'-'", "':'", "'T'", "'t'" } } else return null,
+
+== two bytes beside a date's or a time's separators alone
+-        2 => if (signed) .{ .date_time, &.{ "'-'", "':'", "'T'", "'t'" } } else return null,
++        2 => if (signed) .{ .date_time, &.{ "'-'", "':'", "'T'", "'t'", "'$'" } } else return null,
+
+== a year beside '-' alone
+-        4 => .{ .year, &.{"'-'"} },
++        4 => .{ .year, &.{ "'-'", "':'" } },
+
+== a date's whole text checked, before the call or after it
+-    if (dated(field) and wholeChecked(tree, text, function)) return true;
++    if (false and dated(field) and wholeChecked(tree, text, function)) return true;
+
+== the whole of the same text
+-        if (checksDigits(tree, node, start.sliced)) return true;
++        if (checksDigits(tree, node, start.sliced) or tree.fullFor(node) != null) return true;
+
+== a whole check in the same function
+-    return tree.firstToken(node) >= tree.firstToken(body) and tree.lastToken(node) <= tree.lastToken(body);
++    return tree.firstToken(node) >= tree.firstToken(body) or true;
+
+== a slice of the same text
+-    if (!eqlNoSpace(tree.getNodeSource(slice.ast.sliced), sliced)) return false;
++    if (false and !eqlNoSpace(tree.getNodeSource(slice.ast.sliced), sliced)) return false;
+
+== a slice from the field's start or before it
+-    if (!eqlNoSpace(start.base, from.base) or start.offset > from.offset) return false;
++    if (!eqlNoSpace(start.base, from.base)) return false;
+
+== a slice to the field's end or after it
+-    return !eqlNoSpace(end.base, to.base) or end.offset >= to.offset;
++    return !eqlNoSpace(end.base, to.base) or end.offset >= 0;
+
+== a slice whose loop tests digits
+-            if (spans(tree, input, start.sliced, start.place, end) and testsDigits(tree, loop.ast.then_expr)) return true;
++            if (spans(tree, input, start.sliced, start.place, end) or testsDigits(tree, loop.ast.then_expr)) return true;
 
 == the same text searched
 -            if (eqlNoSpace(tree.getNodeSource(param), sliced)) text = true;
