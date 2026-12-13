@@ -61,8 +61,12 @@ never ends. `const chunks: usize = @min(rest.len / 32, 173);` is the fix.
 
 ## What capped reports
 
-A `@min` call with one argument a bound, a number literal or a `const` the
-file sets to one, and one that is not and that the file shows unsigned
+A `@min` call with one argument a bound, a number literal, a `const` the
+file sets to one, or the `.len` of an array whose type the file writes
+(`buf.len` of `var buf: [256]u64`, of a parameter `buf: *const [256]u8`,
+or of a field `buf: [N]u8`), which Zig knows at comptime
+([#364](https://github.com/kmoneil/zigvet/issues/364)), and one that is
+not and that the file shows unsigned
 (by the type it is declared with, as a `.len`, or as a capture of a slice
 or array whose type the function writes, by value or by pointer: `h.*`
 of `|*h|`), under `+`, `*` or `<<` by a number literal or a `const` the
@@ -105,7 +109,10 @@ Not reported:
   of an untyped one that is widened first (`@as(u32, capped) * 2`);
 - an operand that is not a constant, or a constant with a type written
   (`const scale: u32 = 2;`), whose type the arithmetic takes when it is
-  wider;
+  wider. An array's `.len` is one: known at comptime but a `usize`, it
+  narrows `@min` as a bound and widens the arithmetic as an operand
+  (`n * buf.len`);
+- a slice's `.len` as a bound, known only when the code runs;
 - `+%`, `*%`, `+|`, `*|` and `<<|`, which wrap or saturate on purpose;
 - arithmetic Zig does at comptime, where an overflow is a compile error:
   under `comptime`, in a type `@Int`, `@Type` or `@Vector` makes, an

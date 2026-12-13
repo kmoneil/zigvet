@@ -1,4 +1,4 @@
-# capped's guards (#314): each what keeps a report out, and the edit that
+# capped's guards (#314, #350, #359, #364): each what keeps a report out, and the edit that
 # takes it away. Run with scripts/guardcheck.sh; with any one of them
 # gone, a test must fail.
 file src/capped.zig
@@ -73,3 +73,13 @@ file src/ints.zig
 == a float builtin, which makes a float
 -            if (makesFloat(name)) return .signed;
 +            if (false and makesFloat(name)) return .signed;
+
+file src/capped.zig
+
+== an array's length a bound alone: typed usize, as an operand it widens (#364)
+-        .field_access => return if (typed) arrayLen(t, n, depth) else .none,
++        .field_access => return arrayLen(t, n, depth),
+
+== an array's .len, not another field of it
+-    if (!std.mem.eql(u8, tree.tokenSlice(field), "len")) return .none;
++    if (false and !std.mem.eql(u8, tree.tokenSlice(field), "len")) return .none;

@@ -14,7 +14,8 @@
 //! out in every build mode.
 //!
 //! What is reported is a `@min` call with an argument that is a number
-//! literal or a constant the file sets to one (a bound), and one that is
+//! literal, a constant the file sets to one, or an array's `.len` (#364)
+//! (a bound), and one that is
 //! not and that the file shows unsigned (by its type, a `.len`, a capture
 //! of a slice whose type it writes, `h.*` of `|*h|`), under `+`, `*` or
 //! `<<` by a number literal or a constant the file sets to one with no
@@ -401,8 +402,25 @@ fn constant(t: Types, node: Node.Index, typed: bool, depth: u8) Constant {
             }
             return constant(t, decl.ast.init_node.unwrap() orelse return .none, typed, depth + 1);
         },
+        // Typed `usize`, so a bound alone: as an operand it widens.
+        .field_access => return if (typed) arrayLen(t, n, depth) else .none,
         else => return .none,
     }
+}
+
+/// `x.len` as a constant when `x` is an array, or a pointer to one, of a
+/// type the file writes (`buf` of `var buf: [256]u64`, a parameter
+/// `p: *const [256]u8`, a field `buf: [N]u8`): its length, known at
+/// comptime though typed `usize`, so `@min(n, buf.len)` narrows as
+/// `@min(n, 256)` does (#364). A sentinel is not counted. A slice's is
+/// not a constant.
+fn arrayLen(t: Types, node: Node.Index, depth: u8) Constant {
+    const tree = t.tree;
+    const object, const field = tree.nodeData(node).node_and_token;
+    if (!std.mem.eql(u8, tree.tokenSlice(field), "len")) return .none;
+    const declared = ints.unparen(tree, ints.declaredType(t, object, 0) orelse return .none);
+    const array = tree.fullArrayType(types.pointee(tree, declared) orelse declared) orelse return .none;
+    return constant(t, array.ast.elem_count, true, depth + 1);
 }
 
 /// The `const` declaration of the name `use`: a local before it in a block
@@ -566,6 +584,42 @@ test "arithmetic on a const set to @min with no type written, which has the narr
         \\14:83 k * c (u3 of 7, past from 4)
         \\
     );
+}
+
+test "a bound that is an array's length, known at comptime (#364)" {
+    try expectCapped(
+        \\fn copied(in: []const u64) usize { var buf: [256]u64 = undefined; const n = @min(in.len, buf.len); @memcpy(buf[0..n], in[0..n]); return n * 8; }
+        \\fn param(in: []const u8, buf: *[16]u8) usize { return @min(in.len, buf.len) * 2; }
+        \\fn constPtr(in: []const u8, buf: *const [16]u8) usize { return @min(in.len, buf.len) * 2; }
+        \\const N: usize = 100;
+        \\fn named(in: []const u8) usize { var buf: [N]u8 = undefined; _ = &buf; return @min(in.len, buf.len) << 2; }
+        \\var global: [11]u8 = undefined;
+        \\fn container(in: []const u8) usize { return 2 * @min(in.len, global.len); }
+        \\const S = struct { buf: [11]u8 };
+        \\fn field(in: []const u8, s: *S) usize { return 2 * @min(in.len, s.buf.len); }
+        \\fn sentinel(in: []const u8, z: *const [15:0]u8) usize { return @min(in.len, z.len) + 1; }
+        \\fn byValue(in: []const u8, buf: [16]u8) usize { return @min(in.len, (buf).len) * 2; }
+    ,
+        \\1:137 n * 8 (u9 of 256, past from 64)
+        \\2:55 @min(in.len, buf.len) * 2 (u5 of 16, past from 16)
+        \\3:64 @min(in.len, buf.len) * 2 (u5 of 16, past from 16)
+        \\5:79 @min(in.len, buf.len) << 2 (u7 of 100, past from 32, shifted)
+        \\7:45 2 * @min(in.len, global.len) (u4 of 11, past from 8)
+        \\9:48 2 * @min(in.len, s.buf.len) (u4 of 11, past from 8)
+        \\10:64 @min(in.len, z.len) + 1 (u4 of 15, past from 15)
+        \\11:56 @min(in.len, (buf).len) * 2 (u5 of 16, past from 16)
+        \\
+    );
+}
+
+test "not past it: a slice's length, a length as the operand, room left" {
+    try expectCapped(
+        \\fn slice(in: []const u8, buf: []u8) usize { return @min(in.len, buf.len) * 2; }
+        \\fn many(in: []const u8, buf: *const []u8) usize { return @min(in.len, buf.len) * 2; }
+        \\fn operand(in: []const u8) usize { var buf: [4]u64 = undefined; _ = &buf; const n = @min(in.len, 256); return n * buf.len; }
+        \\fn room(in: []const u8, buf: *const [16]u8) usize { return @min(in.len, buf.len) + 15; }
+        \\fn other(in: []const u8, buf: *const [16]u8) usize { return @min(in.len, buf.ptr) * 2; }
+    , "");
 }
 
 test "not past it on a local: typed, a var, room left, widened, another of the name, comptime, a float" {
