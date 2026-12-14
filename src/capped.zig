@@ -14,13 +14,15 @@
 //! out in every build mode.
 //!
 //! What is reported is a `@min` call with an argument that is a number
-//! literal, a constant the file sets to one, or an array's `.len` (#364)
+//! literal, a constant the file sets to one, an array's `.len` (#364), or
+//! `+`, `-`, `*`, `/`, `<<` or `>>` on these (`max_threads - 1`, #381)
 //! (a bound), and one that is
 //! not and that the file shows unsigned (by its type, a `.len`, a capture
 //! of a slice whose type it writes, `h.*` of `|*h|`), under `+`, `*` or
 //! `<<` by a number literal, a constant the file sets to one with no
 //! type written (which takes the narrow type as a literal does), or
-//! `@sizeOf(T)` or `@bitSizeOf(T)` of a type it can size (#365), through
+//! `@sizeOf(T)` or `@bitSizeOf(T)` of a type it can size (#365), or
+//! arithmetic on these that writes no type, through
 //! parentheses and more such arithmetic, when the most it can reach passes
 //! the narrow type's largest value. That type is the narrowest unsigned
 //! integer that holds the least of the bounds and of the largest values of
@@ -399,11 +401,20 @@ const Constant = union(enum) {
     at_least: u64,
     /// A float, a negative number or one past 64 bits.
     other,
+
+    /// The whole number, exact or a least; null for the rest.
+    fn number(c: Constant) ?u64 {
+        return switch (c) {
+            .value, .at_least => |n| n,
+            .none, .other => null,
+        };
+    }
 };
 
 /// `node` as a constant: a number literal, or a name the function or a
 /// container around it declares `const` with one, typed (only when
-/// `typed`, and only as an unsigned integer) or not.
+/// `typed`, and only as an unsigned integer) or not, or arithmetic on
+/// constants (`max_threads - 1`).
 fn constant(t: Types, node: Node.Index, typed: bool, depth: u8) Constant {
     const tree = t.tree;
     if (depth > 4) return .none;
@@ -425,8 +436,48 @@ fn constant(t: Types, node: Node.Index, typed: bool, depth: u8) Constant {
         // Typed `usize`, so a bound alone: as an operand it widens.
         .field_access => return if (typed) arrayLen(t, n, depth) else .none,
         .builtin_call_two, .builtin_call_two_comma => return sizeConstant(t, n, depth),
-        else => return .none,
+        else => return folded(t, n, typed, depth),
     }
+}
+
+/// `a + b`, `a - b`, `a * b`, `a / b`, `a << b` or `a >> b` of two
+/// constants, which Zig works out at comptime (#381): `max_threads - 1`
+/// is 15 and narrows `@min` as `15` does. None for another node, or when
+/// a side is not a constant. Below zero, past 64 bits or divided by zero,
+/// it is `other`. A side known only at its least gives a least, as each
+/// of these grows with its left side and with its right; but `-`, `/`
+/// and `>>` shrink with their right, so a least there is `other`.
+fn folded(t: Types, node: Node.Index, typed: bool, depth: u8) Constant {
+    const tree = t.tree;
+    const tag = tree.nodeTag(node);
+    const shrinks = switch (tag) {
+        .add, .mul, .shl => false,
+        .sub, .div, .shr => true,
+        else => return .none,
+    };
+    const lhs, const rhs = tree.nodeData(node).node_and_node;
+    const a = constant(t, lhs, typed, depth + 1);
+    const b = constant(t, rhs, typed, depth + 1);
+    if (a == .none or b == .none) return .none;
+    if (b == .at_least and shrinks) return .other;
+    const x = a.number() orelse return .other;
+    const y = b.number() orelse return .other;
+    const result = operate(tag, x, y) orelse return .other;
+    return if (a == .at_least or b == .at_least) .{ .at_least = result } else .{ .value = result };
+}
+
+/// `x` and `y` under the arithmetic `tag`, null when the result is below
+/// zero or past 64 bits, or `y` divides by zero or shifts by 64 or more.
+fn operate(tag: Node.Tag, x: u64, y: u64) ?u64 {
+    return switch (tag) {
+        .add => std.math.add(u64, x, y) catch null,
+        .sub => std.math.sub(u64, x, y) catch null,
+        .mul => std.math.mul(u64, x, y) catch null,
+        .div => std.math.divTrunc(u64, x, y) catch null,
+        .shl => std.math.shlExact(u64, x, std.math.cast(u6, y) orelse return null) catch null,
+        .shr => x >> (std.math.cast(u6, y) orelse return null),
+        else => unreachable,
+    };
 }
 
 /// `@sizeOf(T)` or `@bitSizeOf(T)` as a constant, a `comptime_int` as a
@@ -782,6 +833,56 @@ test "a product with @sizeOf or @bitSizeOf, a comptime_int (#365)" {
         \\15:35 @min(n, @sizeOf(u64)) * 2 (u4 of 8, past from 8)
         \\
     );
+}
+
+test "a bound or an operand of arithmetic on constants, worked out at comptime (#381)" {
+    try expectCapped(
+        \\const max_threads = 16;
+        \\fn used(threads: u32, items: usize) usize { const extra = @min(threads - 1, max_threads - 1, items - 1); return extra + 1; }
+        \\fn two(threads: u32) usize { return @min(threads - 1, (max_threads - 1)) + 1; }
+        \\fn sum(n: u32) u32 { return @min(n, max_threads + 1) * 2; }
+        \\fn product(n: u32) u32 { return @min(n, max_threads * 2) * 2; }
+        \\fn quotient(n: u32) u32 { return @min(n, max_threads / 2) * 2; }
+        \\fn shifted(n: u32) u32 { return @min(n, 1 << 4) * 2; }
+        \\fn halved(n: u32) u32 { return @min(n, max_threads >> 1) * 2; }
+        \\const typed_max: usize = 16;
+        \\fn typed(n: usize) usize { return @min(n, typed_max - 1) + 1; }
+        \\fn local(n: u32) u32 { const most = 3 + 4; return @min(n, most) * 2; }
+        \\fn len(n: usize) usize { var buf: [16]u8 = undefined; _ = &buf; return @min(n, buf.len - 1) + 1; }
+        \\fn operand(n: u32) u32 { return @min(n, 15) + (max_threads - 15); }
+        \\fn size(n: usize) usize { return @min(n, 100) * (@sizeOf(usize) * 2); }
+    ,
+        \\2:113 extra + 1 (u4 of 15, past from 15)
+        \\3:37 @min(threads - 1, (max_threads - 1)) + 1 (u4 of 15, past from 15)
+        \\4:29 @min(n, max_threads + 1) * 2 (u5 of 17, past from 16)
+        \\5:33 @min(n, max_threads * 2) * 2 (u6 of 32, past from 32)
+        \\6:34 @min(n, max_threads / 2) * 2 (u4 of 8, past from 8)
+        \\7:33 @min(n, 1 << 4) * 2 (u5 of 16, past from 16)
+        \\8:32 @min(n, max_threads >> 1) * 2 (u4 of 8, past from 8)
+        \\10:35 @min(n, typed_max - 1) + 1 (u4 of 15, past from 15)
+        \\11:51 @min(n, most) * 2 (u3 of 7, past from 4)
+        \\12:72 @min(n, buf.len - 1) + 1 (u4 of 15, past from 15)
+        \\13:33 @min(n, 15) + (max_threads - 15) (u4 of 15, past from 15)
+        \\14:34 @min(n, 100) * (@sizeOf(usize) * 2) (u7 of 100, past from 32, (@sizeOf(usize) * 2) at least 4)
+        \\
+    );
+}
+
+test "not past it: constant arithmetic below zero, a size's least as a bound or taken away, a typed operand, a runtime side" {
+    try expectCapped(
+        \\const max_threads = 16;
+        \\fn negative(n: u32) i64 { return @min(n, max_threads - 20) * 2; }
+        \\fn zero(n: u32) u32 { return @min(n, max_threads / 0) * 2; }
+        \\fn least(n: usize) usize { return @min(n, @sizeOf(usize) - 1) * 2; }
+        \\fn takenAway(n: usize) usize { return @min(n, 100) * (8 - @sizeOf(usize)); }
+        \\const typed_max: usize = 16;
+        \\fn typedOperand(n: usize) usize { return @min(n, 15) + (typed_max - 15); }
+        \\fn lenOperand(n: usize) usize { var buf: [4]u8 = undefined; _ = &buf; return @min(n, 15) + (buf.len - 3); }
+        \\fn runtime(n: u32, k: u32) u32 { return @min(n, max_threads - k) * 2; }
+        \\fn runtimeOperand(n: u32, k: u32) u32 { return @min(n, 15) + (k - 1); }
+        \\fn wide(n: u64) u64 { return @min(n, 1 << 64) * 2; }
+        \\fn shiftedOut(n: u64) u64 { return @min(n, max_threads >> 64) * 2; }
+    , "");
 }
 
 test "not past it: a size of one or none, a size the file does not show, a packed struct, @alignOf, a size typed" {

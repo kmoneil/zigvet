@@ -103,3 +103,30 @@ file src/capped.zig
 == a comptime field takes no space
 -        if (field.comptime_token != null) continue;
 +        if (false and field.comptime_token != null) continue;
+
+# A bound or an operand of arithmetic on constants (#381).
+file src/capped.zig
+
+== arithmetic on constants a constant, worked out at comptime
+-        else => return folded(t, n, typed, depth),
++        else => return .none,
+
+== a side not a constant leaves the arithmetic none, an operand the file may show unsigned
+-    if (a == .none or b == .none) return .none;
++    if (false and (a == .none or b == .none)) return .none;
+
+== a side typed keeps the arithmetic typed: as an operand it widens
+-    const a = constant(t, lhs, typed, depth + 1);
++    const a = constant(t, lhs, true, depth + 1);
+
+== a least on the right of -, / or >> gives no constant
+-    if (b == .at_least and shrinks) return .other;
++    if (false and b == .at_least and shrinks) return .other;
+
+== a side at its least makes the result a least, not a bound
+-    return if (a == .at_least or b == .at_least) .{ .at_least = result } else .{ .value = result };
++    return .{ .value = result };
+
+== below zero, not wrapped round
+-        .sub => std.math.sub(u64, x, y) catch null,
++        .sub => x -% y,
