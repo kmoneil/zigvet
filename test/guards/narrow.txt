@@ -4,16 +4,16 @@
 file src/narrow.zig
 
 == narrower than 32 bits
--            if (bits >= 32) continue;
-+            if (bits >= 64) continue;
+-            if (narrow.bits >= 32) continue;
++            if (narrow.bits >= 64) continue;
 
 == the function says the operand is an offset into a slice
--            .nothing => {},
-+            .nothing => offset = true,
+-                .index => if (uses.offset != null) .{ .index, "usize" } else continue,
++                .index => .{ .index, "usize" },
 
 == a constant bound keeps it out
--            .bounded => return false,
-+            .bounded => {},
+-            if (uses.bounded) continue;
++            if (false and uses.bounded) continue;
 
 == widened to a wider type only
 -    if (!wider(tree, to, bits)) return .nothing;
@@ -22,3 +22,35 @@ file src/narrow.zig
 == the same tokens as the operand
 -    return if (sameTokens(tree, ints.unparen(tree, value), x)) .offset else .nothing;
 +    return if (true or sameTokens(tree, ints.unparen(tree, value), x)) .offset else .nothing;
+
+== a call generic over the operand's type takes the sum narrow
+-    if (takesType(tree, call, narrow.name)) return null;
++    if (false and takesType(tree, call, narrow.name)) return null;
+
+== a parameter the file declares no wider takes the sum narrow
+-        if (!wider(tree, type_expr, narrow.bits)) return null;
++        if (false and !wider(tree, type_expr, narrow.bits)) return null;
+
+== a sum the function also passes to a narrow parameter is narrow by design
+-    if (keptNarrow(t, function, sum, narrow.bits)) return null;
++    if (false and keptNarrow(t, function, sum, narrow.bits)) return null;
+
+== a call's argument only where the operand is a length or an offset
+-    const use = tree.getNodeSource(uses.offset orelse lengthUse(t, function, x, narrow) orelse return null);
++    const use = tree.getNodeSource(uses.offset orelse lengthUse(t, function, x, narrow) orelse sum);
+
+== the operand alone to a generic call is no length
+-            if (takesType(tree, call, narrow.name)) return false;
++            if (false and takesType(tree, call, narrow.name)) return false;
+
+== the operand alone to a narrow parameter is no length
+-                if (widens(t, call, index, narrow.bits) != .narrow) return true;
++                if (true or widens(t, call, index, narrow.bits) != .narrow) return true;
+
+== the chain of constants stops at another operator
+-        if (tree.nodeTag(parent) != op) break;
++        if (tree.nodeTag(parent) != .add and tree.nodeTag(parent) != .mul) break;
+
+== the chain of constants stops at an operand that is not a literal
+-        if (tree.nodeTag(other) != .number_literal) break;
++        if (false and tree.nodeTag(other) != .number_literal) break;
