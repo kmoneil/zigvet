@@ -41,11 +41,9 @@ from one over 3.
 ## The rules
 
 Each rule is one lowercase word, the name a report and an allow comment
-use. Each has a part of this guide: what it catches, the smallest code
-that trips it, and the same code fixed. `zigvet skill escape` prints
-escape's; name several to print several. Read a rule's part before
-changing the code it reported. zigvet's tests run every example: the
-first trips its rule, and the fix reports nothing.
+use. `zigvet skill escape` prints escape's part; name several to print
+several. zigvet's tests run every example: the first trips its rule,
+and the fix reports nothing.
 
 - escape: a pointer or slice into stack memory leaves the function that
   made it.
@@ -98,6 +96,8 @@ first trips its rule, and the fix reports nothing.
 - hollow: an optional given `@as(T, undefined)` of a pointer, slice or
   error set, or any optional given a bare `undefined`, then unwrapped,
   which tests bits left undefined.
+- unset: a struct from `create` filled field by field, a field with a
+  default never set, which only a struct literal applies.
 - nameless: `@tagName`, or a `{t}` that prints with it, on a value of an
   enum left open with `_`, which panics for a value it has no name for.
 - race: a container-level optional holding atomics or a lock, asked
@@ -1023,6 +1023,37 @@ fn copyName(gpa: std.mem.Allocator, src: []const u8, dst: *?[]const u8) !void {
 
 fn dupeInto(gpa: std.mem.Allocator, src: []const u8, out: *[]const u8) !void {
     out.* = try gpa.dupe(u8, src);
+}
+```
+
+### unset
+
+A struct made by `create` (or `alignedCreate`) and filled one field at a
+time, where a field with a default is never set. `create` returns
+undefined memory, and only a struct literal applies `= default`, so the
+field holds whatever bytes were there. Debug and ReleaseSafe fill new
+memory with 0xaa, which reads as `null` in an optional, so tests pass;
+ReleaseFast reads the allocator's old bytes.
+
+```zig
+const Thing = struct { count: u32, extra: ?[]u8 = null };
+
+fn make(gpa: std.mem.Allocator, count: u32) !*Thing {
+    const t = try gpa.create(Thing);
+    t.count = count;
+    return t;
+}
+```
+
+Fill it with a literal in place, which applies every default.
+
+```zig
+const Thing = struct { count: u32, extra: ?[]u8 = null };
+
+fn make(gpa: std.mem.Allocator, count: u32) !*Thing {
+    const t = try gpa.create(Thing);
+    t.* = .{ .count = count };
+    return t;
 }
 ```
 

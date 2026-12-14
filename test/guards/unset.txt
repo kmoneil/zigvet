@@ -1,0 +1,68 @@
+# unset's guards: each what keeps a report out, and the edit that takes it
+# away. Run with scripts/guardcheck.sh; with any one of them gone, a test
+# must fail.
+file src/unset.zig
+
+== filled field by field and handed on, not kept local or never filled
+-        return l.assigned and l.leaves;
++        return true;
+
+== a function of the file that fills it some other way
+-        if (!try callee.walk(arena, body)) return .other;
++        _ = try callee.walk(arena, body);
+
+== the whole struct assigned
+-                return if (isUndefined(tree, tree.nodeData(above).node_and_node[1])) .read else .other;
++                return if (true or isUndefined(tree, tree.nodeData(above).node_and_node[1])) .read else .other;
+
+== the local copied into another, by an assignment
+-                return if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "_")) .read else .other;
++                return if (true or std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "_")) .read else .other;
+
+== the local copied into another, by a declaration
+-            .simple_var_decl, .local_var_decl, .aligned_var_decl, .global_var_decl => return .other,
++            .simple_var_decl, .local_var_decl, .aligned_var_decl, .global_var_decl => return .leaves,
+
+== the local handed to a builtin
+-            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => return .other,
++            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => return .leaves,
+
+== the local given to a labeled block's result
+-            .@"break" => return .other,
++            .@"break" => return .leaves,
+
+== a byte view of the local
+-        if (std.mem.find(u8, name, "Bytes") != null) return .other;
++        if (false and std.mem.find(u8, name, "Bytes") != null) return .other;
+
+== a field assigned, here or in a function of the file
+-                if (is_field) try l.shared.set.put(arena, field, {});
++                if (is_field and l.depth == 0) try l.shared.set.put(arena, field, {});
+
+== a field whose address is taken
+-            .address_of => if (is_field) try l.shared.set.put(arena, field, {}),
++            .address_of => {},
+
+== a method called on a field
+-            if (reached.top != access) try l.shared.set.put(arena, field, {});
++            if (false and reached.top != access) try l.shared.set.put(arena, field, {});
+
+== a method the struct does not declare
+-        return l.into(arena, types.memberFn(tree, l.container, field) orelse return .other, 0);
++        return l.into(arena, types.memberFn(tree, l.container, field) orelse return .read, 0);
+
+== a part of a field assigned
+-        .field_access, .unwrap_optional, .deref, .grouped_expression => {},
++        .grouped_expression => {},
+
+== a comptime field
+-            if (field.ast.tuple_like or field.comptime_token != null) continue;
++            if (field.ast.tuple_like) continue;
+
+== a fill that leaves a field without a default for another
+-            const value = field.ast.value_expr.unwrap() orelse if (set) continue else return;
++            const value = field.ast.value_expr.unwrap() orelse continue;
+
+== a default of undefined
+-            if (set or isUndefined(tree, value)) continue;
++            if (set or (false and isUndefined(tree, value))) continue;
