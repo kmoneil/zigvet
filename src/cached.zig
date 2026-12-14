@@ -50,7 +50,11 @@
 //! the function calls `poisonCache`, or a `dependOn...` that names the
 //! path or a directory above it: a dependency on a path that is not there
 //! fails the configure (Zig 0.17.1), so what tells the cache is one on the
-//! directory the path would be in.
+//! directory the path would be in. A path named by a `const` of the
+//! function or of the file is read as the string it is made from, through
+//! `++` as far as its parts are strings (#374): `"patches/" ++
+//! zig_version_string` is in `patches`, which a dependency on `"patches"`
+//! or `"."` tells of; `"patch" ++ v` could be anything in the root.
 //!
 //! That directory may have to be found first, so the dependency is often
 //! made in a function of its own (#248):
@@ -114,7 +118,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         try scan(arena, tree, body, b, false, &seen, &helpers);
         if (seen.poisoned) continue;
         for (seen.probes.items) |call| {
-            if (!toldOf(tree, &seen, b, probedPath(tree, call))) try addProbe(arena, tree, findings, call, b);
+            if (!try toldOf(arena, tree, &seen, b, probedPath(tree, call))) try addProbe(arena, tree, findings, call, b);
         }
         try addRuns(arena, tree, findings, &seen, b, &before_cache);
         // Told of the directory, when a walk goes on into those under it.
@@ -493,18 +497,70 @@ fn probedPath(tree: *const Ast, node: Node.Index) Node.Index {
 
 /// Whether one of `seen.told`, the function's `dependOn...` calls and its
 /// calls to a function that makes one, names `path`: its tokens, or for a
-/// string a directory above it, `"db"` or `"."` for `"db/seeds.zig"`; or,
-/// for a local, what it is declared from.
-fn toldOf(tree: *const Ast, seen: *const Seen, b: []const u8, path: Node.Index) bool {
+/// path whose text the syntax shows a directory above it, `"db"` or `"."`
+/// for `"db/seeds.zig"`; or, for a local, what it is declared from.
+fn toldOf(arena: Allocator, tree: *const Ast, seen: *const Seen, b: []const u8, path: Node.Index) Allocator.Error!bool {
     const literal = tree.nodeTag(path) == .string_literal;
+    const known = try knownPath(arena, tree, seen.body, path, 0);
     for (seen.told.items) |call| {
         const last = tree.lastToken(call);
         var token = tree.firstToken(call);
         while (token <= last) : (token += 1) {
-            if (if (literal) namesAbove(tree, token, path) else sameTokensAt(tree, token, last, path)) return true;
+            if (known) |k| if (namesAbove(tree, token, k)) return true;
+            if (!literal and sameTokensAt(tree, token, last, path)) return true;
         }
     }
     return tree.nodeTag(path) == .identifier and toldOfSource(tree, seen, b, tree.getNodeSource(path));
+}
+
+/// What the syntax shows of a path's text: all of it, or its start.
+const Known = struct {
+    text: []const u8,
+    /// All of the path, not only its start.
+    whole: bool,
+};
+
+/// The text of `path` as far as the syntax shows it: a string's, or, for
+/// a name, that of the `const` of the function's `body` or of the file it
+/// is declared from; through `++`, the strings up to the first part that is
+/// not one (`"patches/"` of `"patches/" ++ version`, #374). Null when it
+/// does not start with a string.
+fn knownPath(arena: Allocator, tree: *const Ast, body: Node.Index, path: Node.Index, depth: u8) Allocator.Error!?Known {
+    if (depth > 8) return null;
+    switch (tree.nodeTag(path)) {
+        .grouped_expression => return knownPath(arena, tree, body, tree.nodeData(path).node_and_token[0], depth + 1),
+        .string_literal => return .{ .text = std.mem.trim(u8, tree.tokenSlice(tree.nodeMainToken(path)), "\""), .whole = true },
+        .array_cat => {
+            const lhs, const rhs = tree.nodeData(path).node_and_node;
+            const left = try knownPath(arena, tree, body, lhs, depth + 1) orelse return null;
+            if (!left.whole) return left;
+            const right = try knownPath(arena, tree, body, rhs, depth + 1) orelse return .{ .text = left.text, .whole = false };
+            return .{ .text = try std.mem.concat(arena, u8, &.{ left.text, right.text }), .whole = right.whole };
+        },
+        .identifier => {
+            const value = constValue(tree, body, tree.tokenSlice(tree.nodeMainToken(path))) orelse return null;
+            return knownPath(arena, tree, body, value, depth + 1);
+        },
+        else => return null,
+    }
+}
+
+/// The value of the `const` named `name`, declared in `body` or at the top
+/// of the file. Not a `var`, which may be given another, nor one of a
+/// destructure.
+fn constValue(tree: *const Ast, body: Node.Index, name: []const u8) ?Node.Index {
+    var locals: Declarations = .{ .tree = tree, .body = body, .name = name };
+    while (locals.next()) |found| {
+        const decl = tree.fullVarDecl(found.node) orelse return null;
+        return if (tree.tokenTag(decl.ast.mut_token) == .keyword_const) decl.ast.init_node.unwrap() else null;
+    }
+    for (tree.rootDecls()) |member| {
+        const decl = tree.fullVarDecl(member) orelse continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token + 1), name)) continue;
+        if (tree.tokenTag(decl.ast.mut_token) != .keyword_const) return null;
+        return decl.ast.init_node.unwrap();
+    }
+    return null;
 }
 
 /// Whether one of `seen.told` names a name of what the local `local` is
@@ -544,13 +600,16 @@ fn nameAt(tree: *const Ast, token: Ast.TokenIndex) ?[]const u8 {
     return tree.tokenSlice(token);
 }
 
-/// Whether `token` is a string that names `path`, a string too, or a
-/// directory above it: the same text, `"."`, or its start up to a `/`.
-fn namesAbove(tree: *const Ast, token: Ast.TokenIndex, path: Node.Index) bool {
+/// Whether `token` is a string that names `path`, or a directory above it:
+/// the same text, `"."`, or its start up to a `/`. Of a path whose start
+/// alone is known, only the directories that start holds whole: `"patches"`
+/// of `"patches/" ++ version`, not `"patch"` of `"patch" ++ version`.
+fn namesAbove(tree: *const Ast, token: Ast.TokenIndex, path: Known) bool {
     if (tree.tokenTag(token) != .string_literal) return false;
-    const asked = std.mem.trim(u8, tree.tokenSlice(tree.firstToken(path)), "\"");
     const named = std.mem.trimEnd(u8, std.mem.trim(u8, tree.tokenSlice(token), "\""), "/");
-    if (named.len == 0 or std.mem.eql(u8, named, ".") or std.mem.eql(u8, named, asked)) return true;
+    if (named.len == 0 or std.mem.eql(u8, named, ".")) return true;
+    const asked = if (path.whole) path.text else path.text[0 .. std.mem.findScalarLast(u8, path.text, '/') orelse return false];
+    if (std.mem.eql(u8, named, asked)) return true;
     return std.mem.startsWith(u8, asked, named) and asked[named.len] == '/';
 }
 
@@ -796,6 +855,46 @@ test "a function of the file that tells of another path, or nothing, or only by 
         \\9:136 "locales" probed
         \\11:68 "test"
         \\12:66 "test" walked
+        \\
+    );
+}
+
+test "a probe whose path is a const made with ++, told of the directory it would be in (#374)" {
+    try expectCached(
+        \\const set_dir = "patches/" ++ @import("builtin").zig_version_string;
+        \\pub fn build(b: *std.Build) void { b.dependOnDirectoryContents(b.path("patches")); var sets = b.root.openDir(b.graph.io, set_dir, .{}) catch return; sets.close(b.graph.io); }
+        \\const base = "assets";
+        \\const icons = base ++ "/icons/" ++ name;
+        \\fn chained(b: *std.Build) bool { b.dependOnDirectoryContents(b.path("assets/icons")); b.root.access(b.graph.io, icons, .{}) catch return false; return true; }
+        \\fn above(b: *std.Build) bool { b.dependOnDirectoryMetadata(b.path("assets")); b.root.access(b.graph.io, icons, .{}) catch return false; return true; }
+        \\const whole = "db/" ++ "seeds.zig";
+        \\fn literals(b: *std.Build) bool { b.dependOnDirectoryContents(b.path("db")); b.root.access(b.graph.io, whole, .{}) catch return false; return true; }
+        \\const plain = "locales";
+        \\fn named(b: *std.Build) bool { b.dependOnDirectoryContents(b.path(".")); b.root.access(b.graph.io, plain, .{}) catch return false; return true; }
+        \\fn local(b: *std.Build, v: []const u8) bool { const sub = "patches/" ++ v; b.dependOnDirectoryContents(b.path("patches")); b.root.access(b.graph.io, sub, .{}) catch return false; return true; }
+    , "");
+}
+
+test "a probe whose path is a const made with ++, told of another directory (#374)" {
+    try expectCached(
+        \\const versioned = "patches" ++ @import("builtin").zig_version_string;
+        \\fn joined(b: *std.Build) bool { b.dependOnDirectoryContents(b.path("patches")); b.root.access(b.graph.io, versioned, .{}) catch return false; return true; }
+        \\const tests = "tests/" ++ name;
+        \\fn sibling(b: *std.Build) bool { b.dependOnDirectoryContents(b.path("test")); b.root.access(b.graph.io, tests, .{}) catch return false; return true; }
+        \\const deep = "assets/" ++ name;
+        \\fn below(b: *std.Build) bool { b.dependOnDirectoryContents(b.path("assets/icons")); b.root.access(b.graph.io, deep, .{}) catch return false; return true; }
+        \\var mutable: []const u8 = "db/seeds.zig";
+        \\fn changed(b: *std.Build) bool { b.dependOnDirectoryContents(b.path("db")); b.root.access(b.graph.io, mutable, .{}) catch return false; return true; }
+        \\const unknown = prefix ++ "/x";
+        \\fn start(b: *std.Build) bool { b.dependOnDirectoryContents(b.path("patches")); b.root.access(b.graph.io, unknown, .{}) catch return false; return true; }
+        \\fn localVar(b: *std.Build) bool { var sub: []const u8 = "patches/x"; b.dependOnDirectoryContents(b.path("patches")); b.root.access(b.graph.io, sub, .{}) catch return false; return true; }
+    ,
+        \\2:81 versioned probed
+        \\4:79 tests probed
+        \\6:85 deep probed
+        \\8:77 mutable probed
+        \\10:80 unknown probed
+        \\11:118 sub probed
         \\
     );
 }

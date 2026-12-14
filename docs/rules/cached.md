@@ -99,7 +99,13 @@ one under `try`, or whose handler stops the configure (`@panic`,
 `unreachable`, a call to `fatal`, `exit` or `abort`, a `return` of an
 error), since a configure that fails is not cached; and one in a function
 that calls `poisonCache`, or a `dependOn...` that names the path or a
-directory above it (`"db"` or `"."` for `"db/seeds.zig"`).
+directory above it (`"db"` or `"."` for `"db/seeds.zig"`). A path held in
+a `const` of the function or of the file is read as the string it is made
+from, through `++` as far as its parts are strings: `const set_dir =
+"patches/" ++ @import("builtin").zig_version_string;` is in `patches`, so
+a dependency on `"patches"` or `"."` tells of it (#374). `"patch" ++ v`
+could be any name in the root, and only `"."` tells of it; a `var` may be
+given another value, and is not read.
 
 The directory to depend on may have to be found first, so the dependency
 is often made in a function of its own. A call by name to a function of
