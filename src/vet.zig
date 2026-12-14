@@ -63,6 +63,10 @@ pub const Across = struct {
     /// For twice: what the files declare that a release in this one may
     /// lead to, and how this file's names reach them.
     elsewhere: ?twice.Elsewhere = null,
+    /// For orphan: what the files' functions take whatever happens, that a
+    /// call in this one may hand them, and how this file's names reach
+    /// them.
+    takers: ?orphan.Elsewhere = null,
 };
 
 /// Writes `source`'s parse errors or, if it parses, its findings to `out`,
@@ -131,7 +135,7 @@ pub fn findings(arena: Allocator, tree: *const Ast, across: Across) Allocator.Er
     try hollow.check(arena, tree, &all);
     try remainder.check(arena, tree, &all);
     try parsed.check(arena, tree, &all);
-    try orphan.check(arena, tree, &all);
+    try orphan.check(arena, tree, &all, across.takers);
     try nameless.check(arena, tree, &all);
     try gone.check(arena, tree, &all);
     try capped.check(arena, tree, &all);

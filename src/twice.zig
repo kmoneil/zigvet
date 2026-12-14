@@ -414,22 +414,9 @@ pub const Elsewhere = struct {
 
     /// Where `node`, a name and the fields after it, leads.
     fn leadsTo(e: Elsewhere, arena: Allocator, tree: *const Ast, node: Node.Index) Allocator.Error!Lead {
-        var fields: std.ArrayList([]const u8) = .empty;
-        var root = node;
-        while (tree.nodeTag(root) == .field_access) {
-            const lhs, const field = tree.nodeData(root).node_and_token;
-            try fields.insert(arena, 0, tree.tokenSlice(field));
-            root = lhs;
-        }
-        if (tree.nodeTag(root) != .identifier) return .nowhere;
-        const lead = try e.resolver.leadOf(e.file, .{
-            .root = .{ .name = tree.tokenSlice(tree.nodeMainToken(root)) },
-            .fields = fields.items,
-            .use = .plain,
-        }) orelse return .nowhere;
-        return switch (lead) {
+        return switch (try e.resolver.leadElsewhere(arena, e.file, tree, node) orelse return .nowhere) {
             .unchecked => .unchecked,
-            .place => |place| if (place.file == e.file) .nowhere else .{ .place = place },
+            .place => |place| .{ .place = place },
         };
     }
 
