@@ -5,8 +5,8 @@ parent: Rules
 
 # narrow
 
-A narrow unsigned integer plus or times a constant, as a slice's bound or
-an index, computed in its own narrow type.
+A narrow unsigned integer plus or times a constant, as a slice's bound,
+an index or a call's argument, computed in its own narrow type.
 
 ```zig
 /// The u32 at offset in sub, when the u16 at offset + 4 is 0x8000.
@@ -27,17 +27,40 @@ fuzzer seldom builds a slice that long with an offset that high.
 The fix is to widen before the arithmetic, `@as(usize, offset) + 4`, or
 to take the offset as a `usize`, so that no sum of it is computed narrow.
 
+A sum passed to a call is the same: the parameter's `usize` widens only
+the result. Zig 0.17.1's TLS client reads a ServerHello so:
+
+```zig
+const legacy_session_id_echo_len = hsd.decode(u8);
+try hsd.ensure(legacy_session_id_echo_len + 2 + 1);
+const legacy_session_id_echo = hsd.slice(legacy_session_id_echo_len);
+```
+
+`Decoder.ensure` takes `amt: usize`, but the sum is a `u8`, and a session
+ID length of 253 to 255 overflows it: a panic in Debug and ReleaseSafe,
+and in ReleaseFast a check of 0 to 2 bytes that passes, after which
+`slice` reads past the message. The ServerHello comes before anything is
+authenticated, so any server, or anyone in its path, can send it
+([#368](https://github.com/kmoneil/zigvet/issues/368)).
+
 ## What narrow reports
 
 `x + k`, `k + x`, `x * k` or `k * x`, with `k` a number literal and `x`
-declared an unsigned integer narrower than 32 bits (`u8`, `u16`, `u24`):
-a parameter, a local's annotation, a local made with `@as(u16, ...)` or
-`std.mem.readInt(u16, ...)`, a capture of a slice whose type the function
-writes (`for (ends) |end|` with `ends: []const u16`), or a field of a
-struct the file declares. Anywhere in a slice's start or end or an index
-(`sub[x + 4 ..]`, `points[start .. end + 1]`, `table[w + i * 2]`),
-through the arithmetic around it, but not into a call or a cast, whose
-result has a type of its own.
+an unsigned integer narrower than 32 bits (`u8`, `u16`, `u24`). Declared
+so: a parameter, a local's annotation, a local made with `@as(u16, ...)`
+or `std.mem.readInt(u16, ...)`, a capture of a slice whose type the
+function writes (`for (ends) |end|` with `ends: []const u16`), or a field
+of a struct the file declares. Or a local with no type written, made by a
+read off the wire: `decode(u8)`, `takeInt(u16, .big)`, `peekInt`,
+`readInt`, `takeVarInt` and `readVarInt` give the type they are given,
+and `takeByte()`, `peekByte()` and `readByte()` a `u8`, through a `try`.
+Constants added or multiplied onto the sum after it are part of it:
+`len + 2 + 1` overflows from 253, and is reported whole.
+
+Anywhere in a slice's start or end or an index (`sub[x + 4 ..]`,
+`points[start .. end + 1]`, `table[w + i * 2]`), or in a call's argument
+(`hsd.ensure(len + 3)`), through the arithmetic around it, but not into a
+call or a cast, whose result has a type of its own.
 
 Only in a function that also treats `x` itself, the same tokens, as an
 offset into a slice that can be longer than its type counts:
@@ -47,15 +70,34 @@ offset into a slice that can be longer than its type counts:
 - or it compares `x` with a `.len`, or subtracts it from one
   (`if (off > sub.len or sub.len - off < 4) return null;`).
 
+For a call's argument, also where the function takes `x` alone for a
+length: as a slice's start or end (`buf[0..len]`), or as an argument of a
+call that is not declared narrow (`hsd.slice(len)`). And only where the
+call may widen the sum: a function the file declares, whose parameter is
+declared wider than `x` (`fn ensure(amt: usize)`), or a call the file
+does not declare (`hsd.ensure`, of a type from another file).
+
 Not reported:
 
 - a function that compares `x` with a number literal
   (`if (level > 6) return null;`), which bounds it;
 - a narrow sum written where nothing in the function says `x` is an
   offset. Over Zig's standard library, the application repos and
-  fourteen public projects there are 29 of those, and none is a bug: a
-  loop counter bounded by its loop (`k` of `while (k < 16)`), a table
-  index bounded by the table's size;
+  fourteen public projects there are 29 of those as an index, and none is
+  a bug: a loop counter bounded by its loop (`k` of `while (k < 16)`), a
+  table index bounded by the table's size. Passed to a parameter
+  declared `usize` there are five, none reachable: a cursor's row bounded
+  by the screen's height, and scrypt's `2 * r`, whose caller overflows
+  first. So `try ensure(len + 2 + 1);` alone in its function is not
+  reported, while the same call beside `buf[0..len]` is;
+- a parameter declared no wider than `x`, or `anytype`, where the sum is
+  narrow by design;
+- a call given `x`'s type as an argument, generic over it
+  (`r.intRangeLessThan(u8, index + 1, count)`), but for an allocation
+  (`gpa.alloc(u8, len + 1)`), whose type is what it allocates;
+- a sum the function also passes to a parameter declared no wider, where
+  it must fit the narrow type anyway (`indent + 4` to `appendNTimes` and
+  to the function's own `indent: u8`);
 - `x +% k`, which wraps on purpose, and `x - k`, which underflows at the
   same value however wide it is;
 - `usize`, `u32` and wider operands, and signed ones.
@@ -65,6 +107,14 @@ Not reported:
 ```
 path:line:col: narrow: `<sum>` is computed in <type>, `<x>`'s type, and overflows from `<x>` = <n>, before it is widened to the `usize` the index takes
     hint: widen it before the arithmetic, `@as(usize, <x>) + <k>`, or declare `<x>` a `usize`
+```
+
+For a call's argument the message ends with where it goes and why `x`
+is taken for a length, and the hint widens to the parameter's type:
+
+```
+... before it is widened to the `usize` that `ensure`'s `amt` takes; the function takes `len` for a length or an offset in `buf[1..][0..len]`
+... before it is passed to `hsd.ensure`; the function takes `len` for a length or an offset in `hsd.slice(len)`
 ```
 
 ## Found in real code
@@ -83,7 +133,12 @@ builds a cmap table, `16 + 2 * n` with `n: u16`, which overflows from
 first, and that panics from `n` = 8190.
 
 Over Zig 0.17.1's standard library and compiler sources, eleven
-application repos and fourteen well-known public Zig projects, narrow
-reports nothing.
+application repos and fourteen well-known public Zig projects, it reports
+three places, all in the standard library and all as a call's argument:
+the TLS client's ServerHello above, and two in scrypt's `kdf`, which
+allocates `64 * params.r` and `params.p * 128 * params.r` with `r` and
+`p` declared `u30`. Its parameter checks pass `p` = 1 << 23 with `r` = 1,
+and `params.p * 128` then overflows: a panic in Debug and ReleaseSafe
+(checked on Zig 0.17.1), undefined behavior in ReleaseFast.
 
 [All rules](index.md)

@@ -353,6 +353,21 @@ pub const Finding = struct {
         /// The first value of the operand at which it overflows, when the
         /// constant reads as a number.
         overflows_at: ?u64,
+        /// What widens it.
+        into: Into = .index,
+
+        /// For a call's argument, `use` is where the function takes the
+        /// operand alone for a length or an offset, as written:
+        /// `hsd.slice(len)`, `@as(u64, len)`, `buf[0..len]`.
+        pub const Into = union(enum) {
+            /// A slice's bound or an index, which takes a `usize`.
+            index,
+            /// A parameter of a function the file declares, declared
+            /// wider: `ensure`, `amt` and `usize` for `amt: usize`.
+            parameter: struct { function: []const u8, name: []const u8, type: []const u8, use: []const u8 },
+            /// An argument of a call the file does not declare: `hsd.ensure`.
+            argument: struct { callee: []const u8, use: []const u8 },
+        };
     };
 
     pub const Counter = struct {
@@ -928,7 +943,11 @@ fn writeHollow(w: *Writer, h: Finding.Hollow) Writer.Error!void {
 fn writeNarrow(w: *Writer, n: Finding.Narrow) Writer.Error!void {
     try w.print("`{s}` is computed in {s}, `{s}`'s type, ", .{ n.expression, n.type, n.operand });
     if (n.overflows_at) |at| try w.print("and overflows from `{s}` = {d}, ", .{ n.operand, at }) else try w.writeAll("and can overflow ");
-    try w.writeAll("before it is widened to the `usize` the index takes");
+    switch (n.into) {
+        .index => try w.writeAll("before it is widened to the `usize` the index takes"),
+        .parameter => |p| try w.print("before it is widened to the `{s}` that `{s}`'s `{s}` takes; the function takes `{s}` for a length or an offset in `{s}`", .{ p.type, p.function, p.name, n.operand, p.use }),
+        .argument => |a| try w.print("before it is passed to `{s}`; the function takes `{s}` for a length or an offset in `{s}`", .{ a.callee, n.operand, a.use }),
+    }
 }
 
 /// capped's message: a shift drops bits in every build mode, and a sum or
