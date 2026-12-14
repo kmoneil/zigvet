@@ -65,14 +65,18 @@ A `@min` call with one argument a bound, a number literal, a `const` the
 file sets to one, or the `.len` of an array whose type the file writes
 (`buf.len` of `var buf: [256]u64`, of a parameter `buf: *const [256]u8`,
 or of a field `buf: [N]u8`), which Zig knows at comptime
-([#364](https://github.com/kmoneil/zigvet/issues/364)), and one that is
+([#364](https://github.com/kmoneil/zigvet/issues/364)), or `+`, `-`,
+`*`, `/`, `<<` or `>>` on these, which Zig works out at comptime too
+(`max_threads - 1` is 15, a `u4`;
+[#381](https://github.com/kmoneil/zigvet/issues/381)), and one that is
 not and that the file shows unsigned
 (by the type it is declared with, as a `.len`, or as a capture of a slice
 or array whose type the function writes, by value or by pointer: `h.*`
 of `|*h|`), under `+`, `*` or `<<` by a number literal, a `const` the
 file sets to one without a type, or `@sizeOf(T)` or `@bitSizeOf(T)`, a
 `comptime_int` as a literal is
-([#365](https://github.com/kmoneil/zigvet/issues/365)), through parentheses and more such
+([#365](https://github.com/kmoneil/zigvet/issues/365)), or arithmetic on
+these (`+ (max_threads - 15)`), through parentheses and more such
 arithmetic, where the most it can reach is past the narrow type's largest
 value. That type is the narrowest unsigned
 integer that holds the least of the bounds and of the largest values of
@@ -122,10 +126,15 @@ Not reported:
   (`const capped: u32 = @min(h, 11);`), which widens the result, and a use
   of an untyped one that is widened first (`@as(u32, capped) * 2`);
 - an operand that is not a constant, or a constant with a type written
-  (`const scale: u32 = 2;`), whose type the arithmetic takes when it is
-  wider. An array's `.len` is one: known at comptime but a `usize`, it
-  narrows `@min` as a bound and widens the arithmetic as an operand
-  (`n * buf.len`);
+  (`const scale: u32 = 2;`), or arithmetic on one (`scale + 1`), whose
+  type the arithmetic takes when it is wider. An array's `.len` is one:
+  known at comptime but a `usize`, it narrows `@min` as a bound and
+  widens the arithmetic as an operand (`n * buf.len`);
+- arithmetic on constants that comes to less than zero, which Zig
+  rejects; with a side known only when the code runs
+  (`max_threads - k`), which is no constant; or with a size known only at
+  its least on the right of `-`, `/` or `>>` (`8 - @sizeOf(usize)`),
+  which a larger size makes smaller;
 - a slice's `.len` as a bound, known only when the code runs;
 - `@sizeOf` of a type the file does not size: one from another file
   (`other.Info`), a packed struct, a union, an enum, an opaque, a
