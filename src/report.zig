@@ -11,7 +11,7 @@ const Writer = std.Io.Writer;
 
 /// Every rule, by the one lowercase word that names it in reports and in
 /// allow comments.
-pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale };
+pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset };
 
 /// Where a value made on the stack leaves the function that made it, or,
 /// for `outer_local` and `branch_local`, the turn of the loop or the
@@ -86,6 +86,7 @@ pub const Finding = struct {
         lenient: Lenient,
         unclosed: Unclosed,
         stale: Stale,
+        unset: Unset,
         allow: Allow,
     };
 
@@ -578,6 +579,19 @@ pub const Finding = struct {
         arena: bool,
     };
 
+    pub const Unset = struct {
+        /// The local `create` made: `t`.
+        local: []const u8,
+        /// The type it made, as written: `Thing`.
+        made: []const u8,
+        /// The first field with a default never set through it, and the
+        /// default as written.
+        field: []const u8,
+        default: []const u8,
+        /// How many more fields with a default are never set.
+        more: usize,
+    };
+
     /// An allow comment that suppresses nothing, and why.
     pub const Allow = union(enum) {
         /// Well formed, but nothing on the line below breaks the rule.
@@ -632,6 +646,7 @@ pub const Finding = struct {
             .lenient => .lenient,
             .unclosed => .unclosed,
             .stale => .stale,
+            .unset => .unset,
             .allow => null,
         };
     }
@@ -809,6 +824,7 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .lenient => |l| try writeLenient(w, l),
         .unclosed => |u| try w.print("`{s}` is opened with `{s}` and never closed, returned, stored or handed on: {s} leaks a descriptor, and once enough are open an open fails with `error.ProcessFdQuotaExceeded`, far from here", .{ u.local, u.opener, if (u.looped) "each turn of the loop" else "each call" }),
         .stale => |s| try writeStale(w, s),
+        .unset => |u| try writeUnset(w, u),
         .remainder => |r| try w.print("`{s}` is `@mod({s}, {s})` by hand, and its product overflows for `{s}` near its type's minimum, where `@mod` gives the answer: a panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast", .{ r.expression, r.dividend, r.divisor, r.dividend }),
         .allow => |a| switch (a) {
             .stale => |r| try w.print("suppresses nothing: no {t} finding on the line below it", .{r}),
@@ -829,6 +845,14 @@ fn writeStale(w: *Writer, s: Finding.Stale) Writer.Error!void {
         ": a buffer the original adds then is not on the copy's list, so freeing the copy leaks it"
     else
         ": the copy's `end_index` stays where it was, so its next allocation hands out the same bytes again");
+}
+
+/// unset's message: what made the local, the field never set and its
+/// default, and how many more.
+fn writeUnset(w: *Writer, u: Finding.Unset) Writer.Error!void {
+    try w.print("`{s}` is made by `create({s})` and filled field by field, but `{s}.{s}` is never set: only a struct literal applies its default (`{s}`), so it holds whatever bytes the allocator gave", .{ u.local, u.made, u.local, u.field, u.default });
+    if (u.more == 1) try w.writeAll(", as does 1 more field with a default");
+    if (u.more > 1) try w.print(", as do {d} more fields with defaults", .{u.more});
 }
 
 fn writeFreed(w: *Writer, f: Finding.Freed) Writer.Error!void {

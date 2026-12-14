@@ -832,6 +832,7 @@ test {
     _ = @import("lenient.zig");
     _ = @import("unclosed.zig");
     _ = @import("stale.zig");
+    _ = @import("unset.zig");
     _ = @import("leak.zig");
     _ = @import("owner.zig");
     _ = @import("refill.zig");

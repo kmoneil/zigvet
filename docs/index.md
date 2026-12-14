@@ -21,7 +21,7 @@ but silent wrongness.
 [The rules](rules/index.md){: .btn .mr-2 }
 [GitHub](https://github.com/kmoneil/zigvet){: .btn }
 
-- **Thirty-nine rules.** Thirty have found real bugs: in Zig's own standard
+- **Forty rules.** Thirty-one have found real bugs: in Zig's own standard
   library and compiler, in well-known open-source Zig projects, and in
   application code.
 - **Syntax only.** No build, no configuration. It reads Zig's standard
@@ -94,8 +94,8 @@ page shows them all with what goes wrong.
 - **Silently wrong results:** [alias](rules/alias.md),
   [flush](rules/flush.md), [positional](rules/positional.md),
   [wipe](rules/wipe.md), [buckets](rules/buckets.md),
-  [hollow](rules/hollow.md), [nameless](rules/nameless.md),
-  [lenient](rules/lenient.md)
+  [hollow](rules/hollow.md), [unset](rules/unset.md),
+  [nameless](rules/nameless.md), [lenient](rules/lenient.md)
 - **Data races:** [race](rules/race.md)
 - **Arithmetic:** [wrap](rules/wrap.md), [narrow](rules/narrow.md),
   [counter](rules/counter.md), [remainder](rules/remainder.md),
