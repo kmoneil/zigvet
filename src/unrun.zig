@@ -152,6 +152,21 @@ pub const Chain = struct {
         /// and in every file those import.
         deep,
     };
+
+    /// `node`, written as a name and the fields after it (`lib.sock.Sock`,
+    /// `pool.release`), as a chain used plainly. Null for anything else.
+    /// The fields are allocated with `arena`.
+    pub fn of(arena: Allocator, tree: *const Ast, node: Node.Index) Allocator.Error!?Chain {
+        var fields: std.ArrayList([]const u8) = .empty;
+        var root = node;
+        while (tree.nodeTag(root) == .field_access) {
+            const lhs, const field = tree.nodeData(root).node_and_token;
+            try fields.insert(arena, 0, tree.tokenSlice(field));
+            root = lhs;
+        }
+        if (tree.nodeTag(root) != .identifier) return null;
+        return .{ .root = .{ .name = tree.tokenSlice(tree.nodeMainToken(root)) }, .fields = fields.items, .use = .plain };
+    }
 };
 
 /// Reads what `tree`, the file at `path`, declares, tests and refers to.
@@ -519,11 +534,16 @@ pub const Resolver = struct {
         return r.reach.chainTarget(f, c, 0);
     }
 
-    /// Where `c`, written in file `f`, leads: see `Lead`. Null when
-    /// nothing shows it, as for the standard library when it is not
-    /// checked. For twice, which reads a release another file declares.
-    pub fn leadOf(r: *Resolver, f: usize, c: Chain) Allocator.Error!?Lead {
-        return r.reach.lead(f, c, 0);
+    /// Where `node`, a name and the fields after it written in file `f`
+    /// (`pool.release`, `lib.sock.Sock`), leads when that is another file:
+    /// see `Lead`. Null when nothing shows it, as for the standard library
+    /// when it is not checked, and when it leads to `f` itself, which a
+    /// rule reads for itself. For twice and orphan, which read a function
+    /// another file declares.
+    pub fn leadElsewhere(r: *Resolver, arena: Allocator, f: usize, tree: *const Ast, node: Node.Index) Allocator.Error!?Lead {
+        const c = try Chain.of(arena, tree, node) orelse return null;
+        const lead = try r.reach.lead(f, c, 0) orelse return null;
+        return if (lead == .place and lead.place.file == f) null else lead;
     }
 };
 

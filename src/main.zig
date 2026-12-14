@@ -8,6 +8,7 @@ const Io = std.Io;
 const build_options = @import("build_options");
 const test_options = @import("test_options");
 const hoard = @import("hoard.zig");
+const orphan = @import("orphan.zig");
 const report = @import("report.zig");
 const skill = @import("skill.zig");
 // Named for the rule, apart from the skill part a test reads.
@@ -61,6 +62,9 @@ const Survey = struct {
     /// For twice: the functions each file declares that a release written
     /// in another may lead to.
     functions: [][]const twice_rule.Fn,
+    /// For orphan: what each file's functions take whatever happens, that
+    /// a call written in another may hand them.
+    takers: [][]const orphan.Taker,
     /// Whether any file declares a wrapper: most runs have none, and
     /// hoard then has no call to look for.
     wraps: bool,
@@ -73,12 +77,14 @@ const Survey = struct {
         const summaries = try arena.alloc(unrun.Summary, paths.len);
         const fuzz_wrappers = try arena.alloc([]const hoard.Wrapper, paths.len);
         const functions = try arena.alloc([]const twice_rule.Fn, paths.len);
+        const takers = try arena.alloc([]const orphan.Taker, paths.len);
         var any = false;
-        for (paths, summaries, fuzz_wrappers, functions) |path, *summary, *wrappers, *declared| {
+        for (paths, summaries, fuzz_wrappers, functions, takers) |path, *summary, *wrappers, *declared, *taking| {
             summary.* = .{ .path = path, .unparsed = true };
             defer summary.named = !walked.contains(path);
             wrappers.* = &.{};
             declared.* = &.{};
+            taking.* = &.{};
             const source = cwd.readFileAllocOptions(io, path, gpa, .limited(max_source_bytes), .of(u8), 0) catch |err| switch (err) {
                 error.OutOfMemory => |e| return e,
                 else => continue,
@@ -89,9 +95,17 @@ const Survey = struct {
             summary.* = try unrun.summarize(gpa, arena, path, &tree);
             wrappers.* = try hoard.wrappers(arena, &tree);
             if (tree.errors.len == 0) declared.* = try twice_rule.functions(gpa, arena, &tree);
+            taking.* = try orphan.takers(gpa, arena, &tree);
             any = any or wrappers.len > 0;
         }
-        return .{ .summaries = summaries, .fuzz_wrappers = fuzz_wrappers, .functions = functions, .wraps = any, .resolver = try .init(arena, summaries) };
+        return .{
+            .summaries = summaries,
+            .fuzz_wrappers = fuzz_wrappers,
+            .functions = functions,
+            .takers = takers,
+            .wraps = any,
+            .resolver = try .init(arena, summaries),
+        };
     }
 
     /// What file `f` is checked with, `found` being unrun's finding in it.
@@ -100,6 +114,7 @@ const Survey = struct {
             .extra = if (found.*) |*first| first[0..1] else &.{},
             .wrapped = if (s.wraps) .{ .wrappers = s.fuzz_wrappers, .resolver = &s.resolver, .file = f } else null,
             .elsewhere = .{ .functions = s.functions, .resolver = &s.resolver, .file = f },
+            .takers = .{ .takers = s.takers, .resolver = &s.resolver, .file = f },
         };
     }
 };

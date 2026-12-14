@@ -174,19 +174,7 @@ pub const Wrapped = struct {
     /// The file `node`, written in this file, names: a constant set to an
     /// `@import`, and the declarations after it (`lib.fuzzing`).
     fn fileOf(w: Wrapped, arena: Allocator, tree: *const Ast, node: Node.Index) Allocator.Error!?usize {
-        var fields: std.ArrayList([]const u8) = .empty;
-        var root = node;
-        while (tree.nodeTag(root) == .field_access) {
-            const receiver, const field = tree.nodeData(root).node_and_token;
-            try fields.insert(arena, 0, tree.tokenSlice(field));
-            root = receiver;
-        }
-        if (tree.nodeTag(root) != .identifier) return null;
-        return w.resolver.fileOf(w.file, .{
-            .root = .{ .name = tree.tokenSlice(tree.nodeMainToken(root)) },
-            .fields = fields.items,
-            .use = .plain,
-        });
+        return w.resolver.fileOf(w.file, try unrun.Chain.of(arena, tree, node) orelse return null);
     }
 };
 

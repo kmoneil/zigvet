@@ -94,8 +94,8 @@ Not reported:
   (`const gpa = arena_state.allocator();`);
 - a call that cannot fail (`appendAssumeCapacity`), or whose `catch` is
   `unreachable`;
-- a call to a function of the file that takes that parameter whatever
-  happens, as a function that takes ownership does
+- a call to a function that takes that parameter whatever happens, as a
+  function that takes ownership does
   ([#308](https://github.com/kmoneil/zigvet/issues/308)). It frees it when
   it fails, with an `errdefer` naming it or a `defer` guarded by a flag it
   sets once it has kept it (`defer if (!kept) gpa.free(url);`). Or it
@@ -103,8 +103,18 @@ Not reported:
   from another parameter (`img.current = req;`, `self.slots[i] = req.url`)
   before anything in it can fail: a statement of its body with no `try`,
   `catch` or `return` before it. Either way its failure leaves the caller
-  nothing to release, and an `errdefer` there would free it twice. A
-  callee declared in another file is beyond the syntax, and reported;
+  nothing to release, and an `errdefer` there would free it twice.
+  A callee declared in another file is read there when that file is
+  checked in the same run
+  ([#371](https://github.com/kmoneil/zigvet/issues/371)): a function
+  reached through the constants that import it (`text.upper(...)`), or a
+  method of a type another file declares, the receiver's type as the file
+  writes it (`book: *Book`). One in a file imported by path that is not
+  among those checked cannot be read, and is not reported either, so
+  `zigvet $(git diff --name-only)` reports no more than `zigvet .`. A
+  module imported by name, which only the build maps to a file, and a
+  receiver whose type is not written are not followed, and a call to one
+  of those is reported, as a call to std's is;
 - an argument that is no maker by name (`try parse(s)`), and a `spawn`
   that is not `Thread`'s;
 - a `dupe` of a slice known to be empty (`""`, `&.{}`, `&[_]u8{}`): an

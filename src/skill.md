@@ -746,10 +746,11 @@ initializer with a `try` after the allocation
 (`.{ .a = try gpa.dupe(u8, x), .b = try gpa.dupe(u8, y) }`): an errdefer
 after it does not run for a failure inside it. Memory is reported only
 from an allocator named `gpa`: an arena frees it anyway. Not reported: a
-call to a function of the file that takes the argument whatever happens,
-freeing it in an `errdefer` or a flag-guarded `defer`, or storing it
-before anything in it can fail; an errdefer at the caller would free it
-twice.
+call to a function that takes the argument whatever happens, freeing it
+in an `errdefer` or a flag-guarded `defer`, or storing it before
+anything in it can fail; an errdefer at the caller would free it twice.
+A function of another file is read there when that file is checked in
+the same run, and one in a file left out of the run is not reported.
 
 ```zig
 fn keep(gpa: std.mem.Allocator, list: *std.ArrayList([]u8), s: []const u8) !void {

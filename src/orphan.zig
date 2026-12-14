@@ -40,8 +40,9 @@
 //! Not reported: an allocator with `arena` in its name, or a local made
 //! from one (`const gpa = arena_state.allocator();`); a call that cannot
 //! fail (`appendAssumeCapacity`), or whose `catch` is `unreachable`; a call
-//! to a function of the file that takes that parameter whatever happens
-//! (#308); a `dupe` of a slice known to be empty (`""`, `&.{}`,
+//! to a function that takes that parameter whatever happens (#308), of the
+//! file or of another checked with it (#371); a `dupe` of a slice known to
+//! be empty (`""`, `&.{}`,
 //! `&[_]u8{}`), which allocates nothing and cannot fail, so it is neither
 //! reported nor taken as what fails after one; and code in a `test` block,
 //! where a failure ends the test.
@@ -53,7 +54,18 @@
 //! parameter (`img.current = req;`) before anything in it can fail: a
 //! statement of its body with no `try`, `catch` or `return` before it. Its
 //! failure leaves the caller nothing to release, and the hint's errdefer
-//! would free it twice. A callee in another file is beyond the syntax.
+//! would free it twice.
+//!
+//! A callee in another file is read there when the run checks that file
+//! too (#371): a function reached through the constants that import it
+//! (`text.upper(...)`), or a method of a type another file declares, the
+//! receiver's type as this file writes it (`book: *Book`). One in a file
+//! imported by path that is not among those checked cannot be read, and is
+//! not reported: the rule misses rather than reports, so a run over the
+//! files a change touched says no more than one over the project. Not
+//! followed: a module imported by name, which only the build maps to a
+//! file, and a receiver whose type is not written; a call to one of those
+//! is reported, as a call to std's is.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -67,18 +79,21 @@ const report = @import("report.zig");
 const Finding = report.Finding;
 const types = @import("types.zig");
 const Types = types.Types;
+const unrun = @import("unrun.zig");
 
 /// Appends a finding for every allocation made in the arguments of a call
-/// that can fail. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+/// that can fail. Everything is allocated with `arena`. `elsewhere`, when
+/// the run checks other files with this one, says which of their
+/// functions take an argument whatever happens.
+pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding), elsewhere: ?Elsewhere) Allocator.Error!void {
     var t: ?Types = null;
-    try inArguments(arena, tree, &t, findings);
-    try inInitializers(arena, tree, &t, findings);
+    try inArguments(arena, tree, &t, elsewhere, findings);
+    try inInitializers(arena, tree, &t, elsewhere, findings);
 }
 
 /// Appends a finding for each thing made as an argument of a call that
 /// can fail.
-fn inArguments(arena: Allocator, tree: *const Ast, t: *?Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+fn inArguments(arena: Allocator, tree: *const Ast, t: *?Types, elsewhere: ?Elsewhere, findings: *std.ArrayList(Finding)) Allocator.Error!void {
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [1]Node.Index = undefined;
@@ -86,7 +101,7 @@ fn inArguments(arena: Allocator, tree: *const Ast, t: *?Types, findings: *std.Ar
         for (call.ast.params, 0..) |param, index| {
             const made = making(tree, param) orelse continue;
             if (t.* == null) t.* = try .init(arena, tree);
-            if (!orphaned(t.*.?, node, call, index, made)) continue;
+            if (!try orphaned(arena, t.*.?, elsewhere, node, call, index, made)) continue;
             try findings.append(arena, .{
                 .offset = tree.tokenStart(tree.firstToken(param)),
                 .hint = hint,
@@ -101,7 +116,7 @@ fn inArguments(arena: Allocator, tree: *const Ast, t: *?Types, findings: *std.Ar
 
 /// Appends a finding for the first thing made in each initializer that a
 /// failure after it leaves with nothing to release it.
-fn inInitializers(arena: Allocator, tree: *const Ast, t: *?Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+fn inInitializers(arena: Allocator, tree: *const Ast, t: *?Types, elsewhere: ?Elsewhere, findings: *std.ArrayList(Finding)) Allocator.Error!void {
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [2]Node.Index = undefined;
@@ -109,7 +124,7 @@ fn inInitializers(arena: Allocator, tree: *const Ast, t: *?Types, findings: *std
         for (elements, 0..) |element, index| {
             const at, const made = holding(tree, element, 0) orelse continue;
             if (t.* == null) t.* = try .init(arena, tree);
-            const fails = failureAfter(t.*.?, node, elements[index..], made) orelse continue;
+            const fails = try failureAfter(arena, t.*.?, elsewhere, node, elements[index..], made) orelse continue;
             // An initializer inside this one may have reported it already.
             if (reported(findings.items, tree.tokenStart(tree.firstToken(at)))) break;
             try findings.append(arena, .{
@@ -143,12 +158,12 @@ fn reported(findings: []const Finding, offset: usize) bool {
 /// release it: a `try` in a later element, or the call the initializer is
 /// an argument of. Null in a test, and for memory from an allocator not
 /// named for the general-purpose one.
-fn failureAfter(t: Types, node: Node.Index, from: []const Node.Index, made: Made) ?Node.Index {
+fn failureAfter(arena: Allocator, t: Types, elsewhere: ?Elsewhere, node: Node.Index, from: []const Node.Index, made: Made) Allocator.Error!?Node.Index {
     if (inTest(t, node)) return null;
     if (made.allocator) |allocator| {
         if (!generalPurpose(t, allocator)) return null;
     }
-    return laterFailure(t.tree, from[1..]) orelse failingCall(t, node, fieldOf(t.tree, from[0]));
+    return laterFailure(t.tree, from[1..]) orelse try failingCall(arena, t, elsewhere, node, fieldOf(t.tree, from[0]));
 }
 
 /// The elements of `node` when it is a struct, tuple or array initializer.
@@ -195,25 +210,25 @@ fn laterFailure(tree: *const Ast, later: []const Node.Index) ?Node.Index {
 /// The callee of the call the initializer `node` is an argument of, when
 /// that call can fail where it stands and does not take the argument, or
 /// its `field` that holds what was made, whatever happens.
-fn failingCall(t: Types, node: Node.Index, field: ?[]const u8) ?Node.Index {
+fn failingCall(arena: Allocator, t: Types, elsewhere: ?Elsewhere, node: Node.Index, field: ?[]const u8) Allocator.Error!?Node.Index {
     const tree = t.tree;
     const parent = t.parents[@backingInt(node)].unwrap() orelse return null;
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, parent) orelse return null;
     const index = std.mem.findScalar(Node.Index, call.ast.params, node) orelse return null;
-    if (!canFail(t, parent) or takenOnFailure(t, call, index, field)) return null;
+    if (!canFail(t, parent) or try takenOnFailure(arena, t, elsewhere, call, index, field)) return null;
     return call.ast.fn_expr;
 }
 
 /// Whether what `made` makes, argument `index` of the call `node`, is left
 /// with nothing to release it when that call fails.
-fn orphaned(t: Types, node: Node.Index, call: Ast.full.Call, index: usize, made: Made) bool {
+fn orphaned(arena: Allocator, t: Types, elsewhere: ?Elsewhere, node: Node.Index, call: Ast.full.Call, index: usize, made: Made) Allocator.Error!bool {
     if (!canFail(t, node)) return false;
     if (inTest(t, node)) return false;
     if (made.allocator) |allocator| {
         if (!generalPurpose(t, allocator)) return false;
     }
-    return !takenOnFailure(t, call, index, null);
+    return !try takenOnFailure(arena, t, elsewhere, call, index, null);
 }
 
 /// What an argument makes under `try`: the call that makes it, and the
@@ -308,14 +323,18 @@ fn generalPurpose(t: Types, allocator: Node.Index) bool {
     return std.ascii.findIgnoreCase(text, "gpa") != null;
 }
 
-/// Whether `call` is to a function of the file that takes its argument
-/// `index` whatever happens, so its failure leaves the caller nothing to
-/// release: it releases the parameter when it fails (`releasedOnFailure`),
-/// or keeps it, or its `field` that holds what was made, before anything
-/// in it can fail (`keptFirst`, #308).
-fn takenOnFailure(t: Types, call: Ast.full.Call, index: usize, field: ?[]const u8) bool {
+/// Whether `call` is to a function that takes its argument `index`
+/// whatever happens, so its failure leaves the caller nothing to release:
+/// it releases the parameter when it fails (`releasedOnFailure`), or
+/// keeps it, or its `field` that holds what was made, before anything in
+/// it can fail (`keptFirst`, #308). A function of the file is read here;
+/// one of another file checked with it, where `elsewhere` leads (#371).
+fn takenOnFailure(arena: Allocator, t: Types, elsewhere: ?Elsewhere, call: Ast.full.Call, index: usize, field: ?[]const u8) Allocator.Error!bool {
     const tree = t.tree;
-    const fn_decl, const offset = t.callee(call.ast.fn_expr) orelse return false;
+    const fn_decl, const offset = t.callee(call.ast.fn_expr) orelse {
+        const e = elsewhere orelse return false;
+        return e.takes(arena, t, call.ast.fn_expr, index, field);
+    };
     const proto_node, const body = tree.nodeData(fn_decl).node_and_node;
     var buffer: [1]Node.Index = undefined;
     const proto = tree.fullFnProto(&buffer, proto_node).?;
@@ -336,16 +355,23 @@ fn releasedOnFailure(tree: *const Ast, body: Node.Index, name: []const u8) bool 
     const last = tree.lastToken(body);
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
-        const runs = switch (tree.nodeTag(node)) {
-            .@"errdefer" => node,
-            .@"defer" => (tree.fullIf(tree.nodeData(node).node) orelse continue).ast.then_expr,
-            else => continue,
-        };
+        const runs = armed(tree, node) orelse continue;
         const from = tree.firstToken(node);
         if (from < first or from > last) continue;
         if (namesToken(tree, runs, name)) return true;
     }
     return false;
+}
+
+/// What `node` runs when the function it is in fails, when it is a
+/// release armed for that: all an `errdefer` runs, or what a `defer`
+/// guarded by a flag runs once the flag says so (`if (!kept) ...`).
+fn armed(tree: *const Ast, node: Node.Index) ?Node.Index {
+    return switch (tree.nodeTag(node)) {
+        .@"errdefer" => node,
+        .@"defer" => (tree.fullIf(tree.nodeData(node).node) orelse return null).ast.then_expr,
+        else => null,
+    };
 }
 
 /// Whether `body` keeps the parameter `name`, or its `field`, in a place
@@ -354,18 +380,30 @@ fn releasedOnFailure(tree: *const Ast, body: Node.Index, name: []const u8) bool 
 /// the place holds it, whatever fails.
 fn keptFirst(tree: *const Ast, proto: Ast.full.FnProto, body: Node.Index, name: []const u8, field: ?[]const u8) bool {
     var buffer: [2]Node.Index = undefined;
-    const statements = tree.blockStatements(&buffer, body) orelse return false;
+    return keptIn(tree, proto, beforeFailure(tree, &buffer, body), name, field);
+}
+
+/// `keptFirst`, over the statements before anything can fail.
+fn keptIn(tree: *const Ast, proto: Ast.full.FnProto, statements: []const Node.Index, name: []const u8, field: ?[]const u8) bool {
     for (statements) |statement| {
-        if (tree.nodeTag(statement) == .assign) {
-            const place, const value = tree.nodeData(statement).node_and_node;
-            if (holdsParam(tree, value, name, field) and outlives(tree, proto, place, name)) return true;
-        }
+        if (tree.nodeTag(statement) != .assign) continue;
+        const place, const value = tree.nodeData(statement).node_and_node;
+        if (holdsParam(tree, value, name, field) and outlives(tree, proto, place, name)) return true;
+    }
+    return false;
+}
+
+/// The statements of `body` before anything in it can fail: those before
+/// the first with a `try`, `catch` or `return` in it.
+fn beforeFailure(tree: *const Ast, buffer: *[2]Node.Index, body: Node.Index) []const Node.Index {
+    const statements = tree.blockStatements(buffer, body) orelse return &.{};
+    for (statements, 0..) |statement, i| {
         for (tree.firstToken(statement)..tree.lastToken(statement) + 1) |token| switch (tree.tokenTag(@intCast(token))) {
-            .keyword_try, .keyword_catch, .keyword_return => return false,
+            .keyword_try, .keyword_catch, .keyword_return => return statements[0..i],
             else => {},
         };
     }
-    return false;
+    return statements;
 }
 
 /// Whether `value` is the parameter `name` whole, or its `field`:
@@ -416,6 +454,205 @@ fn fieldOf(tree: *const Ast, element: Node.Index) ?[]const u8 {
     return tree.tokenSlice(first - 2);
 }
 
+/// A parameter a function takes whatever happens, as `takenOnFailure`
+/// reads one, for a call written in another file: what the run reads of
+/// each file before any is checked.
+pub const Taker = struct {
+    /// The type, declared at the top of the file, that the function is a
+    /// member of. Empty for a function of the file itself.
+    container: []const u8,
+    name: []const u8,
+    /// The parameter, by its place among those declared, a receiver first.
+    param: usize,
+    /// The field of it that the function keeps (`url` of `req.url`); null
+    /// when it takes it whole.
+    field: ?[]const u8,
+};
+
+/// What the functions of `tree`, of the file itself and of each type it
+/// declares at the top, take whatever happens: a `Taker` for each
+/// parameter one takes, and for each field of one it keeps. `gpa` is for
+/// what it needs while it reads; what it returns is allocated with
+/// `arena`, every name copied.
+pub fn takers(gpa: Allocator, arena: Allocator, tree: *const Ast) Allocator.Error![]const Taker {
+    if (tree.errors.len > 0) return &.{};
+    // The file's releases armed for a failure, found once and put in
+    // source order: a function's are those in its body.
+    var releases: std.ArrayList(Release) = .empty;
+    defer releases.deinit(gpa);
+    for (0..tree.nodes.len) |i| {
+        const node: Node.Index = @fromBackingInt(@intCast(i));
+        const runs = armed(tree, node) orelse continue;
+        try releases.append(gpa, .{ .at = tree.firstToken(node), .runs = runs });
+    }
+    std.mem.sort(Release, releases.items, {}, Release.lessThan);
+    var found: std.ArrayList(Taker) = .empty;
+    var reader: Reader = .{ .arena = arena, .tree = tree, .releases = releases.items, .found = &found };
+    try reader.read(.root, "");
+    for (tree.rootDecls()) |member| {
+        const decl = tree.fullVarDecl(member) orelse continue;
+        const value = decl.ast.init_node.unwrap() orelse continue;
+        var buffer: [2]Node.Index = undefined;
+        if (tree.fullContainerDecl(&buffer, value) == null) continue;
+        try reader.read(value, tree.tokenSlice(decl.ast.mut_token + 1));
+    }
+    return found.items;
+}
+
+/// A release armed for a failure: where it is, and what it runs.
+const Release = struct {
+    at: Ast.TokenIndex,
+    runs: Node.Index,
+
+    fn lessThan(_: void, a: Release, b: Release) bool {
+        return a.at < b.at;
+    }
+
+    /// Whether `r` is before the token `at`.
+    fn before(at: Ast.TokenIndex, r: Release) bool {
+        return r.at < at;
+    }
+};
+
+/// Reads a file's functions for `takers`.
+const Reader = struct {
+    arena: Allocator,
+    tree: *const Ast,
+    /// The file's releases, in source order.
+    releases: []const Release,
+    found: *std.ArrayList(Taker),
+
+    /// Appends what each function of `container`, named `container_name`,
+    /// takes.
+    fn read(r: Reader, container: Node.Index, container_name: []const u8) Allocator.Error!void {
+        const tree = r.tree;
+        var buffer: [2]Node.Index = undefined;
+        for (tree.fullContainerDecl(&buffer, container).?.ast.members) |member| {
+            if (tree.nodeTag(member) != .fn_decl) continue;
+            const proto_node, const body = tree.nodeData(member).node_and_node;
+            var proto_buffer: [1]Node.Index = undefined;
+            const proto = tree.fullFnProto(&proto_buffer, proto_node).?;
+            const name = tree.tokenSlice(proto.name_token orelse continue);
+            var statements_buffer: [2]Node.Index = undefined;
+            const f: Fn = .{ .proto = proto, .releases = r.releasesIn(body), .first = beforeFailure(tree, &statements_buffer, body) };
+            var params = proto.iterate(tree);
+            var at: usize = 0;
+            while (params.next()) |param| : (at += 1) {
+                const taker: Taker = .{ .container = container_name, .name = name, .param = at, .field = null };
+                try r.readParam(f, tree.tokenSlice(param.name_token orelse continue), taker);
+            }
+        }
+    }
+
+    /// What `readParam` reads of a function, read once for all its
+    /// parameters: its releases, and its statements before anything in it
+    /// can fail.
+    const Fn = struct {
+        proto: Ast.full.FnProto,
+        releases: []const Release,
+        first: []const Node.Index,
+    };
+
+    /// The releases in `body`.
+    fn releasesIn(r: Reader, body: Node.Index) []const Release {
+        const from = std.sort.partitionPoint(Release, r.releases, r.tree.firstToken(body), Release.before);
+        const to = std.sort.partitionPoint(Release, r.releases, r.tree.lastToken(body) + 1, Release.before);
+        return r.releases[from..to];
+    }
+
+    /// Appends `taker` when the function `f` takes its parameter `name`
+    /// whole, or else one for each field of it it keeps.
+    fn readParam(r: Reader, f: Fn, name: []const u8, taker: Taker) Allocator.Error!void {
+        const tree = r.tree;
+        for (f.releases) |release| {
+            if (namesToken(tree, release.runs, name)) return r.append(taker);
+        }
+        if (keptIn(tree, f.proto, f.first, name, null)) return r.append(taker);
+        for (f.first) |statement| {
+            if (tree.nodeTag(statement) != .assign) continue;
+            const place, const value = tree.nodeData(statement).node_and_node;
+            const field = paramField(tree, value, name) orelse continue;
+            if (!outlives(tree, f.proto, place, name)) continue;
+            var kept = taker;
+            kept.field = field;
+            try r.append(kept);
+        }
+    }
+
+    /// Appends `taker`, its names copied.
+    fn append(r: Reader, taker: Taker) Allocator.Error!void {
+        try r.found.append(r.arena, .{
+            .container = try r.arena.dupe(u8, taker.container),
+            .name = try r.arena.dupe(u8, taker.name),
+            .param = taker.param,
+            .field = if (taker.field) |field| try r.arena.dupe(u8, field) else null,
+        });
+    }
+};
+
+/// The field of the parameter `name` that `value` is: `url` of `req.url`.
+fn paramField(tree: *const Ast, value: Node.Index, name: []const u8) ?[]const u8 {
+    const held = ints.unparen(tree, value);
+    if (tree.nodeTag(held) != .field_access) return null;
+    const lhs, const token = tree.nodeData(held).node_and_token;
+    if (!holdsParam(tree, lhs, name, null)) return null;
+    return tree.tokenSlice(token);
+}
+
+/// What the run knows of the other files checked with this one: what each
+/// file's functions take, by its place among them, where a name written in
+/// this one leads, and this file's place.
+pub const Elsewhere = struct {
+    takers: []const []const Taker,
+    resolver: *unrun.Resolver,
+    file: usize,
+
+    /// Whether the function `fn_expr` calls, which is no function of this
+    /// file, takes its argument `index`, or that argument's `field`,
+    /// whatever happens, as another file checked declares it: a function
+    /// reached through the constants that import it (`text.upper(...)`),
+    /// or a method of a type another file declares, the receiver's type as
+    /// this file writes it (`store: *Store`). One that leads to a file
+    /// imported by path that is not among those checked cannot be read,
+    /// and is taken to take it: the rule misses rather than reports.
+    fn takes(e: Elsewhere, arena: Allocator, t: Types, fn_expr: Node.Index, index: usize, field: ?[]const u8) Allocator.Error!bool {
+        const tree = t.tree;
+        if (try e.resolver.leadElsewhere(arena, e.file, tree, fn_expr)) |lead| return switch (lead) {
+            .unchecked => true,
+            .place => |place| switch (place.names.len) {
+                1 => e.find(place.file, "", place.names[0], index, field),
+                2 => e.find(place.file, place.names[0], place.names[1], index, field),
+                else => false,
+            },
+        };
+        if (tree.nodeTag(fn_expr) != .field_access) return false;
+        const receiver, const name = tree.nodeData(fn_expr).node_and_token;
+        const type_expr = t.typeOf(receiver, 0) orelse return false;
+        const lead = try e.resolver.leadElsewhere(arena, e.file, tree, types.pointee(tree, type_expr) orelse type_expr) orelse return false;
+        const place = switch (lead) {
+            .unchecked => return true,
+            .place => |place| place,
+        };
+        // A method: the receiver is its first parameter.
+        return switch (place.names.len) {
+            0 => e.find(place.file, "", tree.tokenSlice(name), index + 1, field),
+            1 => e.find(place.file, place.names[0], tree.tokenSlice(name), index + 1, field),
+            else => false,
+        };
+    }
+
+    /// Whether the function `name` that `file` declares in `container`
+    /// takes its parameter `param` whole, or its `field`.
+    fn find(e: Elsewhere, file: usize, container: []const u8, name: []const u8, param: usize, field: ?[]const u8) bool {
+        for (e.takers[file]) |taker| {
+            if (taker.param != param or !std.mem.eql(u8, taker.name, name) or !std.mem.eql(u8, taker.container, container)) continue;
+            const kept = taker.field orelse return true;
+            if (field) |wanted| if (std.mem.eql(u8, kept, wanted)) return true;
+        }
+        return false;
+    }
+};
+
 /// Runs the rule over `source` and compares one line per finding,
 /// `line:col made <- fails`, in source order.
 fn expectOrphans(source: [:0]const u8, expected: []const u8) !void {
@@ -426,7 +663,7 @@ fn expectOrphans(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), &tree, &findings, null);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {
@@ -558,6 +795,111 @@ test "a dupe of an empty slice makes nothing, and cannot fail (#251)" {
         \\8:71 gpa.dupeZ <- list.append
         \\9:66 gpa.dupe <- list.append
         \\10:90 gpa.dupe <- gpa.dupe in an initializer
+        \\
+    );
+}
+
+/// Runs the rule over `sources`, each a path and its source, checked
+/// together as one run checks them, and compares one line per finding,
+/// `path:line:col made <- fails`, in their order.
+fn expectOrphansAcross(sources: []const [2][:0]const u8, expected: []const u8) !void {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const trees = try arena.alloc(Ast, sources.len);
+    const summaries = try arena.alloc(unrun.Summary, sources.len);
+    const taking = try arena.alloc([]const Taker, sources.len);
+    var parsed: usize = 0;
+    defer for (trees[0..parsed]) |*tree| tree.deinit(gpa);
+    for (sources, trees, summaries, taking) |file, *tree, *summary, *found| {
+        tree.* = try Ast.parse(gpa, file[1], .{});
+        parsed += 1;
+        try std.testing.expectEqual(0, tree.errors.len);
+        summary.* = try unrun.summarize(gpa, arena, try std.Io.Dir.path.resolveAlloc(arena, &.{file[0]}), tree);
+        found.* = try takers(gpa, arena, tree);
+    }
+    var resolver: unrun.Resolver = try .init(arena, summaries);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for (sources, trees, 0..) |file, *tree, f| {
+        var findings: std.ArrayList(Finding) = .empty;
+        try check(arena, tree, &findings, .{ .takers = taking, .resolver = &resolver, .file = f });
+        std.mem.sort(Finding, findings.items, {}, struct {
+            fn before(_: void, a: Finding, b: Finding) bool {
+                return a.offset < b.offset;
+            }
+        }.before);
+        for (findings.items) |finding| {
+            const loc = report.location(file[1], finding.offset);
+            const o = finding.detail.orphan;
+            try out.writer.print("{s}:{d}:{d} {s} <- {s}{s}\n", .{ file[0], loc.line + 1, loc.column + 1, o.made, o.fails, if (o.initializer) " in an initializer" else "" });
+        }
+    }
+    try expect.findings(@src(), expected, out.written());
+}
+
+test "a callee another file checked declares is read there, and one a file not checked declares is left (#371)" {
+    try expectOrphansAcross(&.{
+        .{
+            "text.zig",
+            \\pub fn upper(gpa: Allocator, s: []const u8) ![]const u8 { errdefer gpa.free(s); const out = try gpa.alloc(u8, s.len); gpa.free(s); return out; }
+            \\pub fn keeps(gpa: Allocator, list: *List, s: []u8) !void { list.last = s; try list.append(gpa, s); }
+            \\pub fn navigate(gpa: Allocator, nav: *Nav, url: []u8) !void { var kept = false; defer if (!kept) gpa.free(url); try nav.go(url); kept = true; }
+            \\pub fn copies(gpa: Allocator, s: []const u8) ![]u8 { return gpa.dupe(u8, s); }
+            \\pub fn late(gpa: Allocator, list: *List, s: []u8) !void { try list.ensure(gpa); list.last = s; }
+            \\pub fn second(gpa: Allocator, a: []u8, b: []u8) !void { errdefer gpa.free(b); try use(a, b); }
+            \\pub const Book = struct {
+            \\    pub fn add(self: *Book, gpa: Allocator, entry: Entry) !void { errdefer gpa.free(entry.name); try self.entries.append(gpa, entry); }
+            \\    pub fn put(self: *Book, s: []u8, gpa: Allocator) !void { errdefer gpa.free(s); try self.list.append(gpa, s); }
+            \\    pub fn open(self: *Book, gpa: Allocator, req: Req) !void { self.url = req.url; try self.load(gpa); }
+            \\    pub fn peek(self: *Book, gpa: Allocator, req: Req) !void { var url: []u8 = undefined; url = req.url; try self.load(gpa, url); }
+            \\};
+            \\
+        },
+        .{
+            "Conn.zig",
+            \\const Conn = @This();
+            \\pub fn push(c: *Conn, s: []u8, gpa: Allocator) !void { errdefer gpa.free(s); try c.lines.append(gpa, s); }
+            \\
+        },
+        .{ "lib.zig", "pub const text = @import(\"text.zig\");\n" },
+        .{
+            "use.zig",
+            \\const text = @import("text.zig");
+            \\const Book = @import("text.zig").Book;
+            \\const lib = @import("lib.zig");
+            \\const Conn = @import("Conn.zig");
+            \\const gone = @import("gone.zig");
+            \\const upper = text.upper;
+            \\fn tried(gpa: Allocator, s: []const u8) ![]const u8 { return try text.upper(gpa, try gpa.dupe(u8, s)); }
+            \\fn wrapped(gpa: Allocator, s: []const u8) !Pair { return .{ .a = try text.upper(gpa, try gpa.dupe(u8, s)) }; }
+            \\fn through(gpa: Allocator, s: []const u8) ![]const u8 { return try lib.text.upper(gpa, try gpa.dupe(u8, s)); }
+            \\fn alias(gpa: Allocator, s: []const u8) ![]const u8 { return try upper(gpa, try gpa.dupe(u8, s)); }
+            \\fn kept(gpa: Allocator, list: *List, s: []const u8) !void { try text.keeps(gpa, list, try gpa.dupe(u8, s)); }
+            \\fn guarded(gpa: Allocator, nav: *Nav, s: []const u8) !void { try text.navigate(gpa, nav, try gpa.dupe(u8, s)); }
+            \\fn typed(gpa: Allocator, book: *Book, s: []const u8) !void { try Book.add(book, gpa, .{ .name = try gpa.dupe(u8, s) }); }
+            \\fn method(gpa: Allocator, book: *Book, s: []const u8) !void { try book.put(try gpa.dupe(u8, s), gpa); }
+            \\fn field(gpa: Allocator, book: *Book, s: []const u8) !void { try book.open(gpa, .{ .url = try gpa.dupe(u8, s), .n = 1 }); }
+            \\fn conn(gpa: Allocator, c: *Conn, s: []const u8) !void { try c.push(try gpa.dupe(u8, s), gpa); }
+            \\const App = struct { book: Book, fn add(self: *App, gpa: Allocator, s: []const u8) !void { try self.book.put(try gpa.dupe(u8, s), gpa); } };
+            \\fn unread(gpa: Allocator, s: []const u8) ![]const u8 { return try gone.upper(gpa, try gpa.dupe(u8, s)); }
+            \\fn unreadMethod(gpa: Allocator, g: *gone.Gone, s: []const u8) !void { try g.push(gpa, try gpa.dupe(u8, s)); }
+            \\fn copied(gpa: Allocator, s: []const u8) ![]u8 { return try text.copies(gpa, try gpa.dupe(u8, s)); }
+            \\fn later(gpa: Allocator, list: *List, s: []const u8) !void { try text.late(gpa, list, try gpa.dupe(u8, s)); }
+            \\fn first(gpa: Allocator, s: []const u8) !void { try text.second(gpa, try gpa.dupe(u8, s), try gpa.dupe(u8, s)); }
+            \\fn other(gpa: Allocator, book: *Book, s: []const u8) !void { try book.open(gpa, .{ .body = try gpa.dupe(u8, s) }); }
+            \\fn standard(gpa: Allocator, list: *std.ArrayList([]u8), s: []const u8) !void { try list.append(gpa, try gpa.dupe(u8, s)); }
+            \\fn local(gpa: Allocator, book: *Book, s: []const u8) !void { try book.peek(gpa, .{ .url = try gpa.dupe(u8, s) }); }
+            \\
+        },
+    },
+        \\use.zig:20:78 gpa.dupe <- text.copies
+        \\use.zig:21:87 gpa.dupe <- text.late
+        \\use.zig:22:70 gpa.dupe <- text.second
+        \\use.zig:23:92 gpa.dupe <- book.open in an initializer
+        \\use.zig:24:101 gpa.dupe <- list.append
+        \\use.zig:25:91 gpa.dupe <- book.peek in an initializer
         \\
     );
 }
