@@ -36,12 +36,16 @@
 //!
 //! Under an errdefer it is reported when, after that statement and on its
 //! path, the function fails before it leaves another way: a `try`, a
-//! `return error.X`, or a `return` of what a `catch` or an `else |err|`
-//! caught. Not when it is followed by a plain `return`, `break` or
+//! `return error.X`, a `return` of what a `catch` or an `else |err|`
+//! caught, or a `return f()` with no `try` of a function of the file
+//! declared to return an error union (#375), whose error is returned as
+//! any other; but not of one whose body has no way to fail (no `try`, no
+//! `error.X`, and only literals returned), whatever it is declared to
+//! return. Not when it is followed by a plain `return`, `break` or
 //! `continue`, which is correct, since the errdefer does not run; nor for a
 //! failure on another branch, or one the syntax cannot see, such as
-//! `return f()` with no `try`, whose type it does not know; nor in a `test`
-//! block, where a failure ends the test.
+//! `return f()` of a function the file does not declare, whose type it
+//! does not know; nor in a `test` block, where a failure ends the test.
 //!
 //! Under a defer it is reported, each time it is written, when the way on
 //! from it leaves the defer's block: by its end, a `return`, or a `break`
@@ -190,7 +194,7 @@ const Deferred = struct {
     fn runsToo(d: Deferred, statement: Node.Index) Allocator.Error!?[]const u8 {
         if (d.plain) return if (try leftReleased(d.arena, d.t, statement, d.block, d.handed)) "" else null;
         const point = try failsAfter(d.arena, d.t.tree, d.t.parents, statement, d.block, d.handed) orelse return null;
-        return try what(d.arena, d.t.tree, point);
+        return try what(d.arena, d.t, point);
     }
 };
 
@@ -566,7 +570,7 @@ pub fn failsAfter(arena: Allocator, tree: *const Ast, parents: []const Node.Opti
                 else => {},
             }
             if (try reassigns(arena, tree, next, handed)) return null;
-            if (try failing(arena, tree, parents, next)) |point| return point;
+            if (try failing(arena, .{ .tree = tree, .parents = parents }, next)) |point| return point;
             switch (tree.nodeTag(next)) {
                 .@"return", .@"break", .@"continue" => return null,
                 else => {},
@@ -705,27 +709,88 @@ fn neverReturns(t: types.Types, statement: Node.Index) bool {
 }
 
 /// The first node of `statement` that makes the function fail: a `try`, a
-/// `return error.X`, or a `return` of what a capture around it caught.
-fn failing(arena: Allocator, tree: *const Ast, parents: []const Node.OptionalIndex, statement: Node.Index) Allocator.Error!?Node.Index {
+/// `return error.X`, a `return` of what a capture around it caught, or a
+/// `return f()` of a function of the file that can fail.
+fn failing(arena: Allocator, t: types.Types, statement: Node.Index) Allocator.Error!?Node.Index {
+    const tree = t.tree;
     var nodes: std.ArrayList(Node.Index) = .empty;
     try within(arena, tree, statement, &nodes);
     var first: ?Node.Index = null;
+    var first_at: Ast.TokenIndex = 0;
     for (nodes.items) |node| {
-        const fails = switch (tree.nodeTag(node)) {
-            .@"try" => true,
-            .@"return" => unlock.returnsError(tree, parents, node),
-            else => false,
+        const at = switch (tree.nodeTag(node)) {
+            .@"try" => tree.nodeMainToken(node),
+            .@"return" => if (unlock.returnsError(tree, t.parents, node))
+                tree.nodeMainToken(node)
+            else if (try returnsFailing(arena, t, node) != null)
+                // Its arguments run first: `return f(try g())` fails at g.
+                tree.lastToken(node)
+            else
+                continue,
+            else => continue,
         };
-        if (!fails) continue;
-        if (first == null or tree.nodeMainToken(node) < tree.nodeMainToken(first.?)) first = node;
+        if (first == null or at < first_at) {
+            first = node;
+            first_at = at;
+        }
     }
     return first;
 }
 
+/// What `return_node` returns when it is a call, with no `try`, of a
+/// function of the file declared to return an error union (`return
+/// refuse();`, `return self.flush(w);`): the call's `fn_expr`, as the
+/// message names it. Its error is the function's, so an errdefer runs.
+fn returnsFailing(arena: Allocator, t: types.Types, return_node: Node.Index) Allocator.Error!?Node.Index {
+    const tree = t.tree;
+    var value = tree.nodeData(return_node).opt_node.unwrap() orelse return null;
+    while (tree.nodeTag(value) == .grouped_expression) value = tree.nodeData(value).node_and_token[0];
+    var buffer: [1]Node.Index = undefined;
+    const call = tree.fullCall(&buffer, value) orelse return null;
+    const fn_decl = (t.callee(call.ast.fn_expr) orelse return null)[0];
+    if (!types.canFail(tree, fn_decl) or !try mayFail(arena, tree, fn_decl)) return null;
+    return call.ast.fn_expr;
+}
+
+/// Whether the body of `fn_decl`, declared to return an error union, has
+/// a way to fail: a `try`, an `error.X`, or a `return` of anything but a
+/// literal (a call, a name), which may be an error. One that only returns
+/// literals (`return .{ ... };`) never fails, whatever it is declared to
+/// return.
+fn mayFail(arena: Allocator, tree: *const Ast, fn_decl: Node.Index) Allocator.Error!bool {
+    var nodes: std.ArrayList(Node.Index) = .empty;
+    try within(arena, tree, tree.nodeData(fn_decl).node_and_node[1], &nodes);
+    for (nodes.items) |node| switch (tree.nodeTag(node)) {
+        .@"try", .error_value => return true,
+        .@"return" => {
+            const value = tree.nodeData(node).opt_node.unwrap() orelse continue;
+            if (!isLiteral(tree, value)) return true;
+        },
+        else => {},
+    };
+    return false;
+}
+
+/// Whether `node` is a literal, which is never an error: a struct or array
+/// literal, a number, a string, an enum literal, `true`, `false`, `null`.
+fn isLiteral(tree: *const Ast, node: Node.Index) bool {
+    var buffer: [2]Node.Index = undefined;
+    if (tree.fullStructInit(&buffer, node) != null or tree.fullArrayInit(&buffer, node) != null) return true;
+    return switch (tree.nodeTag(node)) {
+        .number_literal, .string_literal, .multiline_string_literal, .char_literal, .enum_literal => true,
+        .identifier => for ([_][]const u8{ "true", "false", "null" }) |word| {
+            if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), word)) break true;
+        } else false,
+        else => false,
+    };
+}
+
 /// What fails at `point`, as the message says it: `it returns error.Busy`,
 /// or `self.spawn fails`.
-fn what(arena: Allocator, tree: *const Ast, point: Node.Index) Allocator.Error![]const u8 {
+fn what(arena: Allocator, t: types.Types, point: Node.Index) Allocator.Error![]const u8 {
+    const tree = t.tree;
     if (tree.nodeTag(point) == .@"return") {
+        if (try returnsFailing(arena, t, point)) |fn_expr| return arena.print("{s} fails", .{tree.getNodeSource(fn_expr)});
         return arena.print("it returns {s}", .{tree.getNodeSource(tree.nodeData(point).opt_node.unwrap().?)});
     }
     var operand = tree.nodeData(point).node;
@@ -809,6 +874,33 @@ test "not reported: a plain return after it, another branch, a name assigned aga
         \\fn receiver(io: Io, dir: Dir, next: Dir) !void { var current = dir; errdefer current.close(io); current.close(io); current = next; try current.stat(io); }
         \\test "a test" { const b = try gpa.alloc(u8, 4); errdefer gpa.free(b); gpa.free(b); try expect(false); }
         \\fn pronged(gpa: Allocator, kind: Kind) !void { const b = try gpa.alloc(u8, 4); errdefer gpa.free(b); switch (kind) { .a => gpa.free(b), .b => {} } try more(); }
+    , "");
+}
+
+test "an errdefer's free written out by hand before a return of a call of the file that can fail (#375)" {
+    try expectTwice(
+        \\fn refuse() error{TooBig}![]u8 { return error.TooBig; }
+        \\fn label(gpa: Allocator, v: u32) ![]u8 { const d = try gpa.print("{d}", .{v}); errdefer gpa.free(d); if (v > 10) { gpa.free(d); return refuse(); } return d; }
+        \\fn grouped(gpa: Allocator) ![]u8 { const d = try gpa.alloc(u8, 4); errdefer gpa.free(d); gpa.free(d); return (refuse()); }
+        \\const Conn = struct { fn flush(c: *Conn) !void { try c.w.flush(); } fn close(c: *Conn, gpa: Allocator) !void { const b = try gpa.alloc(u8, 4); errdefer gpa.free(b); gpa.free(b); return c.flush(); } };
+        \\fn argument(gpa: Allocator) ![]u8 { const d = try gpa.alloc(u8, 4); errdefer gpa.free(d); gpa.free(d); return wrap(try more()); }
+        \\fn wrap(x: u8) ![]u8 { _ = x; return error.No; }
+    ,
+        \\2:116 gpa.free(d) <- refuse fails
+        \\3:90 gpa.free(d) <- refuse fails
+        \\4:166 gpa.free(b) <- c.flush fails
+        \\5:91 gpa.free(d) <- more fails
+        \\
+    );
+}
+
+test "not reported: a return of a call that cannot fail, or never does, or of a function the file does not declare (#375)" {
+    try expectTwice(
+        \\fn empty() []u8 { return &.{}; }
+        \\fn plain(gpa: Allocator) ![]u8 { const d = try gpa.alloc(u8, 4); errdefer gpa.free(d); gpa.free(d); return empty(); }
+        \\fn unknown(gpa: Allocator) ![]u8 { const d = try gpa.alloc(u8, 4); errdefer gpa.free(d); gpa.free(d); return other.make(); }
+        \\fn parts(gpa: Allocator, n: u64) Allocator.Error!Parts { const before: []u8 = &.{}; errdefer gpa.free(before); return .{ .before = before, .count = n }; }
+        \\fn never(gpa: Allocator) !Parts { const d = try gpa.alloc(u8, 4); errdefer gpa.free(d); gpa.free(d); return parts(gpa, 0); }
     , "");
 }
 

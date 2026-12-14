@@ -67,12 +67,16 @@ whitespace, written as a statement after it in its block, not in a `defer`
 or `errdefer`.
 
 Under an `errdefer`, when that statement is followed on its path by
-something that makes the function fail: a `try`, a `return error.X`, or a
-`return` of what a `catch` or an `else |err|` caught. Not when it is
-followed by a plain `return`, `break` or `continue`, which is correct,
+something that makes the function fail: a `try`, a `return error.X`, a
+`return` of what a `catch` or an `else |err|` caught, or a `return f()`
+with no `try`, where `f` is a function of the file declared to return an
+error union: its error is returned as any other, so the errdefer runs
+(#375). Not when `f`'s body has no way to fail (no `try`, no `error.X`,
+only literals returned), whatever it is declared to return. Not when it
+is followed by a plain `return`, `break` or `continue`, which is correct,
 since the errdefer does not run; nor for a failure on another branch, or
-one the syntax cannot see, such as `return f()` with no `try`; nor in a
-`test` block, where a failure ends the test.
+one the syntax cannot see, such as `return f()` of a function the file
+does not declare; nor in a `test` block, where a failure ends the test.
 
 Under a `defer`, each time it is written, when the way on from it leaves
 the defer's block: by its end, a `return`, or a `break` or `continue` out

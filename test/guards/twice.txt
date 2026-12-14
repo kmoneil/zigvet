@@ -117,3 +117,17 @@ file src/types.zig
 == the type behind an error union's error set
 -    if (tree.nodeTag(return_type) == .error_union) return tree.nodeData(return_type).node_and_node[1];
 +    if (false and tree.nodeTag(return_type) == .error_union) return tree.nodeData(return_type).node_and_node[1];
+
+file src/twice.zig
+
+== under an errdefer, a returned call of the file that cannot fail
+-    if (!types.canFail(tree, fn_decl) or !try mayFail(arena, tree, fn_decl)) return null;
++    if (!try mayFail(arena, tree, fn_decl)) return null;
+
+== under an errdefer, a returned call's arguments, which fail before it
+-                tree.lastToken(node)
++                tree.nodeMainToken(node)
+
+== under an errdefer, a returned call of the file whose body never fails
+-    if (!types.canFail(tree, fn_decl) or !try mayFail(arena, tree, fn_decl)) return null;
++    if (!types.canFail(tree, fn_decl) or (false and !try mayFail(arena, tree, fn_decl))) return null;
