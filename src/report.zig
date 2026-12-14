@@ -11,7 +11,7 @@ const Writer = std.Io.Writer;
 
 /// Every rule, by the one lowercase word that names it in reports and in
 /// allow comments.
-pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset };
+pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped };
 
 /// Where a value made on the stack leaves the function that made it, or,
 /// for `outer_local` and `branch_local`, the turn of the loop or the
@@ -87,6 +87,7 @@ pub const Finding = struct {
         unclosed: Unclosed,
         stale: Stale,
         unset: Unset,
+        skipped: Skipped,
         allow: Allow,
     };
 
@@ -592,6 +593,16 @@ pub const Finding = struct {
         more: usize,
     };
 
+    pub const Skipped = struct {
+        /// The call the `errdefer` makes, as written: `std.debug.print`.
+        call: []const u8,
+        /// The `errdefer`'s line, from 1.
+        line: usize,
+        /// Whether it logs an error, which the test runner counts a
+        /// failure.
+        fails: bool,
+    };
+
     /// An allow comment that suppresses nothing, and why.
     pub const Allow = union(enum) {
         /// Well formed, but nothing on the line below breaks the rule.
@@ -647,6 +658,7 @@ pub const Finding = struct {
             .unclosed => .unclosed,
             .stale => .stale,
             .unset => .unset,
+            .skipped => .skipped,
             .allow => null,
         };
     }
@@ -825,6 +837,7 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .unclosed => |u| try w.print("`{s}` is opened with `{s}` and never closed, returned, stored or handed on: {s} leaks a descriptor, and once enough are open an open fails with `error.ProcessFdQuotaExceeded`, far from here", .{ u.local, u.opener, if (u.looped) "each turn of the loop" else "each call" }),
         .stale => |s| try writeStale(w, s),
         .unset => |u| try writeUnset(w, u),
+        .skipped => |s| try writeSkipped(w, s),
         .remainder => |r| try w.print("`{s}` is `@mod({s}, {s})` by hand, and its product overflows for `{s}` near its type's minimum, where `@mod` gives the answer: a panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast", .{ r.expression, r.dividend, r.divisor, r.dividend }),
         .allow => |a| switch (a) {
             .stale => |r| try w.print("suppresses nothing: no {t} finding on the line below it", .{r}),
@@ -853,6 +866,16 @@ fn writeUnset(w: *Writer, u: Finding.Unset) Writer.Error!void {
     try w.print("`{s}` is made by `create({s})` and filled field by field, but `{s}.{s}` is never set: only a struct literal applies its default (`{s}`), so it holds whatever bytes the allocator gave", .{ u.local, u.made, u.local, u.field, u.default });
     if (u.more == 1) try w.writeAll(", as does 1 more field with a default");
     if (u.more > 1) try w.print(", as do {d} more fields with defaults", .{u.more});
+}
+
+/// skipped's message: the `errdefer` a skip runs, what it calls, and what
+/// that does to a run where the test only skips.
+fn writeSkipped(w: *Writer, s: Finding.Skipped) Writer.Error!void {
+    try w.print("`return error.SkipZigTest` runs the `errdefer` on line {d}, which calls `{s}`: a skip is an error return, ", .{ s.line, s.call });
+    try w.writeAll(if (s.fails)
+        "and the test runner fails a run that logs an error, so a test that only skips fails it"
+    else
+        "so a test that only skips prints what was meant for a failure, and `zig build test` shows it with a `failed command:` line on a run that passes");
 }
 
 fn writeFreed(w: *Writer, f: Finding.Freed) Writer.Error!void {
