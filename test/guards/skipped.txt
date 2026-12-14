@@ -1,0 +1,46 @@
+# skipped's guards.
+file src/skipped.zig
+
+== a skip, not another error returned
+-    return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(value) + 2), "SkipZigTest");
++    return true;
+
+== an errdefer in the function the skip returns from, not one around it
+-            .fn_decl, .test_decl => break,
++            .fn_decl, .test_decl => {},
+
+== an errdefer before the skip, not after it
+-        var before = at;
++        var before = @max(at, statements.len);
+
+== an errdefer, not a defer, which prints on a pass too
+-            if (tree.nodeTag(statements[before]) != .@"errdefer") continue;
++            if (false and tree.nodeTag(statements[before]) != .@"errdefer") continue;
+
+== an error logged named first, since it fails the run
+-            if (armed.fails) return armed;
++            if (false and armed.fails) return armed;
+
+== else the nearest that prints
+-            found = found orelse armed;
++            found = armed;
+
+== an error logged told from a print
+-            .err => return .{ .statement = statement, .callee = call.ast.fn_expr, .fails = true },
++            .err => return .{ .statement = statement, .callee = call.ast.fn_expr, .fails = false },
+
+== std imported, not another file
+-            return if (std.mem.eql(u8, tree.getNodeSource(path), "\"std\"")) .std else .other;
++            return if (tree.getNodeSource(path).len > 0) .std else .other;
+
+== a scope std.log.scoped makes, not any call's result
+-            return if (named(t, tree.fullCall(&buffer, n).?.ast.fn_expr, depth) == .scoped) .log else .other;
++            return if (tree.fullCall(&buffer, n) != null) .log else .other;
+
+== a name the file declares, followed
+-        .identifier => return named(t, declaredAs(t, n) orelse return .other, depth + 1),
++        .identifier => return .other,
+
+== err and warn, not info or debug, which print nothing at the default level
+-        .{ .log, "warn", .warn },
++        .{ .log, "warn", .warn }, .{ .log, "info", .warn }, .{ .log, "debug", .warn },

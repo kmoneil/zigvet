@@ -94,8 +94,7 @@ and the fix reports nothing.
 - buckets: a std `HashMap`'s `capacity()`, its buckets, tested as room
   for items before an insert that assumes capacity.
 - hollow: an optional given `@as(T, undefined)` of a pointer, slice or
-  error set, or any optional given a bare `undefined`, then unwrapped,
-  which tests bits left undefined.
+  error set, or any optional given a bare `undefined`, then unwrapped.
 - unset: a struct from `create` filled field by field, a field with a
   default never set, which only a struct literal applies.
 - nameless: `@tagName`, or a `{t}` that prints with it, on a value of an
@@ -126,6 +125,7 @@ and the fix reports nothing.
   analyses names it.
 - hoard: a fuzz target keeps memory past one input, from an allocator
   the test runner does not check.
+- skipped: an `errdefer` that prints, run by a test's skip.
 
 ### escape
 
@@ -1512,6 +1512,43 @@ fn one(_: void, smith: *std.testing.Smith) anyerror!void {
 
 test "fuzz: parse" {
     try std.testing.fuzz({}, one, .{});
+}
+```
+
+### skipped
+
+A skip is an error return, so an `errdefer` in scope runs on it. One that
+prints what a failure saw prints it for a test that only skipped, and
+`zig build test` shows that with a `failed command:` line on a run that
+passes; through `std.log.err`, the runner counts an error logged, and the
+run fails. Followed through names the file declares (`const log =
+std.log.scoped(.db);`).
+
+```zig
+const std = @import("std");
+
+test "the probe reports the limit" {
+    const out = try probe(std.testing.allocator);
+    defer std.testing.allocator.free(out);
+    errdefer std.debug.print("probe printed:\n{s}\n", .{out});
+    if (std.mem.startsWith(u8, out, "skipped")) return error.SkipZigTest;
+    try std.testing.expectEqualStrings("limit: 64\n", out);
+}
+```
+
+Test for the skip and return it before the `errdefer` is set: an
+`errdefer` has no capture of the error in Zig 0.17, so it cannot tell a
+skip from a failure.
+
+```zig
+const std = @import("std");
+
+test "the probe reports the limit" {
+    const out = try probe(std.testing.allocator);
+    defer std.testing.allocator.free(out);
+    if (std.mem.startsWith(u8, out, "skipped")) return error.SkipZigTest;
+    errdefer std.debug.print("probe printed:\n{s}\n", .{out});
+    try std.testing.expectEqualStrings("limit: 64\n", out);
 }
 ```
 

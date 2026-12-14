@@ -16,7 +16,7 @@ a buffered writer never flushed, tests that never run. `go vet` is the
 closest analog: not style, which `zig fmt` and the existing linters cover,
 but silent wrongness.
 
-- **Forty rules.** Thirty-one have found real bugs: in Zig's own standard
+- **Forty-one rules.** Thirty-two have found real bugs: in Zig's own standard
   library and compiler, in well-known open-source Zig projects, and in
   application code.
 - **Syntax only.** No build, no configuration. It reads Zig's standard
@@ -257,6 +257,7 @@ allocator copied while the original goes on allocating.
 | [cached](docs/rules/cached.md) | A build script that lists a directory, asks whether a path is there, or runs a program, to decide what to build, and never tells Zig's configure cache | A file added there, the path once it is made, or what the program would print now is not built until something else changes the build |
 | [unrun](docs/rules/unrun.md) | A file whose tests never run, because nothing the test build analyses refers to it | `zig build test` passes without them |
 | [hoard](docs/rules/hoard.md) | A fuzz target that keeps memory past one input, from an allocator the test runner does not check | It grows with every input until the run runs out of memory, and the leak check passes |
+| [skipped](docs/rules/skipped.md) | A `return error.SkipZigTest` with an `errdefer` in scope that prints or logs (`errdefer std.debug.print(...)`, then `if (...) return error.SkipZigTest;`) | A skip is an error return, so the `errdefer` runs: a run that passes prints a `failed command:` block, and through `std.log.err` the run fails |
 
 ## Allowing a report
 
