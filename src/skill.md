@@ -150,6 +150,13 @@ fn scopes(monitoring: bool, asked: []const []const u8) []const []const u8 {
 }
 ```
 
+A directory walker's entry is lent for one turn the same way: the next
+`next()` writes over `entry.path` and `entry.basename` and `deinit()`
+frees them, as the next `next()` of `dir.iterate()` writes over
+`entry.name`. One kept by a list or a map declared outside the loop
+(`try list.append(gpa, entry.path)`) is reported; keep a copy,
+`const copy = try gpa.dupe(u8, entry.path);`, freed with what holds it.
+
 ### freed
 
 A function returns what its own `defer` frees, so the caller gets freed

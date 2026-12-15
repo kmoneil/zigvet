@@ -165,6 +165,41 @@ inside the block, or only in another branch of the `if` or `switch` the
 block is one of; and the next turn of a loop around the block that reads
 it, which is not followed.
 
+An entry a directory walker or iterator hands out is lent for one turn of
+its loop ([#386](https://github.com/kmoneil/zigvet/issues/386)), though
+its memory is not on the stack: `std.Io.Dir.Walker`'s `next()` gives each
+entry's `path` and `basename` in the walker's own buffer, which its next
+call writes over and its `deinit()` frees, and `Dir.Iterator`'s gives its
+`name` the same way. One kept by a list or a map declared outside the
+loop is reported:
+
+```zig
+var walker = try dir.walk(gpa);
+defer walker.deinit();
+while (try walker.next(io)) |entry| try list.append(gpa, entry.path);
+```
+
+Every item of `list` reads freed memory once the function returns: in a
+test, each is all `0x55` bytes, and the test passes. Keep a copy,
+`const copy = try gpa.dupe(u8, entry.path);`, freed with what holds it.
+What keeps it is `append`, `appendAssumeCapacity`, `appendBounded`,
+`insert`, `insertAssumeCapacity`, `insertBounded`, `put`,
+`putAssumeCapacity`, `putNoClobber`, `putAssumeCapacityNoClobber`,
+`fetchPut` or `fetchPutAssumeCapacity` given the name, a field holding it
+(`.{ .path = entry.path }`), a local holding it, or a view of it
+(`std.mem.trimEnd(u8, entry.path, "/")`). The walker is the `while`'s
+condition's receiver of `next()`: a local made by `walk(gpa)` or
+`walkSelectively(gpa)`, called on a directory or through `Dir`
+(`std.Io.Dir.walk(dir, gpa)`), or a binding declared a `Walker` or
+`SelectiveWalker`; an iterator, a local made by `iterate()` or
+`iterateAssumeFirstIteration()`, or a binding declared a `Dir.Iterator`.
+Not reported: a type or a function of the file's own by those names; a
+list or a map declared in the loop's body, gone with the turn; a
+`std.BufMap` or `std.BufSet`, which keeps a copy, by its written type or
+its initializer; a method of the file's own; and the name passed to any
+other call, such as a function of the file's own that stores it, which is
+wrong or right by what the callee keeps.
+
 Not reported: the same passed to a call, such as
 `try map.put(gpa, topic.name.slice(), at)`, which is wrong or right by what
 the callee keeps (a `StringHashMap` keeps the key, a `BufMap` copies it);
@@ -251,7 +286,16 @@ or, for a loop's capture stored to a local declared outside the loop,
 for an `if`'s capture kept in a local that outlives the `if`,
 `<what> made here leaves its branch of the if through local '<name>'`, and
 for a block's own local kept in a local of a block around it,
-`<what> made here leaves its block through local '<name>'`.
+`<what> made here leaves its block through local '<name>'`. An entry's
+name kept by a list or a map is reported as:
+
+```
+path:line:col: escape: `entry.path` is kept by `list.append` past its turn of the loop, but `walker` writes over it on its next call to `next()` and frees it on `deinit()`: what is kept reads another path, or freed memory
+    hint: keep a copy: `const copy = try gpa.dupe(u8, entry.path);`, freed with what holds it
+```
+
+For an iterator's, what follows `next()` is `: what is kept reads another
+name`.
 
 ## Found in real code
 

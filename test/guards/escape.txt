@@ -82,3 +82,35 @@ file src/escape.zig
 == after the statement that holds the block, not another branch of it (#278)
 -        for (tree.lastToken(statement) + 1..tree.lastToken(outer)) |at| {
 +        for (tree.lastToken(block.unwrap().?) + 1..tree.lastToken(outer)) |at| {
+
+== a list or map declared in the loop's body goes with the turn (#386)
+-        return if (binding.kind == .local and holder > lent.entry) null else .container;
++        return if (false and binding.kind == .local and holder > lent.entry) null else .container;
+
+== a std.BufMap or std.BufSet keeps a copy
+-        if (r.types.callee(callee) != null or r.keepsCopies(receiver)) return;
++        if (r.types.callee(callee) != null) return;
+
+== the file's own append or put, not std's
+-        if (r.types.callee(callee) != null or r.keepsCopies(receiver)) return;
++        if (r.keepsCopies(receiver)) return;
+
+== only a walker's path and basename, and an iterator's name
+-            if (std.mem.eql(u8, name, field)) break;
++            if (true or std.mem.eql(u8, name, field)) break;
+
+== a walker or iterator type of the file's own, not Dir's
+-            if (r.types.containerOf(walked, 0) != null) return null;
++            if (false and r.types.containerOf(walked, 0) != null) return null;
+
+== the file's own walk or iterate, not Dir's
+-        if (tree.nodeTag(callee) != .field_access or r.types.callee(callee) != null) return null;
++        if (tree.nodeTag(callee) != .field_access) return null;
+
+== an Iterator only of Dir
+-    return if (std.mem.eql(u8, namespace, "Dir")) false else null;
++    return if (true or std.mem.eql(u8, namespace, "Dir")) false else null;
+
+== stack memory a list or a map keeps is not followed
+-            .container => return null,
++            .container => return if (!source.temporary and source.capture == null) null else site.sink,

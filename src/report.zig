@@ -27,6 +27,9 @@ pub const Sink = enum {
     branch_local,
     /// A local that outlives the block of the local it points into (#278).
     block_local,
+    /// A list or map that outlives the turn of the loop, through a call
+    /// that keeps what it is given: `list.append(gpa, entry.path)` (#386).
+    container,
 
     pub fn text(sink: Sink) []const u8 {
         return switch (sink) {
@@ -99,6 +102,13 @@ pub const Finding = struct {
         sink: Sink,
         /// The local it is stored to, for `Sink.outer_local`.
         local: []const u8 = "",
+        /// For `Sink.container`: the call that keeps it, as written
+        /// (`list.append`), the walker or iterator that lends it
+        /// (`walker`), and whether that frees it on `deinit()`, as a
+        /// walker does.
+        via: []const u8 = "",
+        lender: []const u8 = "",
+        frees: bool = false,
     };
 
     pub const Alias = struct {
@@ -754,6 +764,7 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
             .block_local => try w.print("{s} made here leaves its block through local '{s}'", .{
                 e.what, e.local,
             }),
+            .container => try writeLent(w, e),
             else => try w.print("{s} made here leaves {s} through {s}", .{
                 e.what, e.function, e.sink.text(),
             }),
@@ -866,6 +877,13 @@ fn writeUnset(w: *Writer, u: Finding.Unset) Writer.Error!void {
     try w.print("`{s}` is made by `create({s})` and filled field by field, but `{s}.{s}` is never set: only a struct literal applies its default (`{s}`), so it holds whatever bytes the allocator gave", .{ u.local, u.made, u.local, u.field, u.default });
     if (u.more == 1) try w.writeAll(", as does 1 more field with a default");
     if (u.more > 1) try w.print(", as do {d} more fields with defaults", .{u.more});
+}
+
+/// escape's message for an entry's name a walker or an iterator lends for
+/// one turn, kept by a list or a map past it (#386).
+fn writeLent(w: *Writer, e: Finding.Escape) Writer.Error!void {
+    const after = if (e.frees) " and frees it on `deinit()`: what is kept reads another path, or freed memory" else ": what is kept reads another name";
+    try w.print("`{s}` is kept by `{s}` past its turn of the loop, but `{s}` writes over it on its next call to `next()`{s}", .{ e.what, e.via, e.lender, after });
 }
 
 /// skipped's message: the `errdefer` a skip runs, what it calls, and what
