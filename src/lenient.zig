@@ -47,6 +47,17 @@
 //! before the call or after it
 //! (`for (text, 0..) |c, i| if (i != 4 and !std.ascii.isDigit(c))`).
 //!
+//! A field of a time split on `':'` has no fixed width, and is known by
+//! the split and a name: in base 10, a field an iterator made by
+//! `splitScalar` or `tokenizeScalar` on `':'` gives (`fields.next().?`,
+//! `fields.first()`, or a local or a capture made from one), where a
+//! name says time: the function's (`fn clock`), the iterator's (`hms`),
+//! the split text's, or, for any field of the same split, its local's or
+//! the name it is stored in (`t.hour = ...`), each a whole word, since a
+//! split on `':'` is as often a position (`file:line:col`). It takes a
+//! `_` read unsigned too (`0_5`). A check of the whole text split, before
+//! the call or after it, counts there.
+//!
 //! Not reported: text the function checks is digits before the call, the
 //! same tokens: a `for` over it whose body calls `isDigit` or `isHex`, or
 //! compares with `'0'` or `'9'`, or a call with it as an argument whose
@@ -105,12 +116,14 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
 /// starts at the token `call`, is digits: a check of the same tokens
 /// before the call (`checked`), an escape's or a date's bytes checked one
 /// by one (`bytesChecked`), a date's whole text checked (`wholeChecked`),
-/// or a slice up to an end found by scanning digits (`endScanned`).
+/// the text a time's fields are split from checked (`splitChecked`), or a
+/// slice up to an end found by scanning digits (`endScanned`).
 fn shownDigits(t: Types, text: Node.Index, field: Field, function: Node.Index, call: Ast.TokenIndex) bool {
     const tree = t.tree;
     if (checked(tree, tree.getNodeSource(text), function, call)) return true;
     if (byBytes(field) and bytesChecked(tree, text, function, call)) return true;
     if (dated(field) and wholeChecked(tree, text, function)) return true;
+    if (field == .split_time) return splitChecked(t, splitOnColon(t, text).?, function);
     return endScanned(t, text);
 }
 
@@ -123,6 +136,7 @@ fn hint(arena: Allocator, tree: *const Ast, text: Node.Index, field: Field) Allo
         .percent_escape => return "decode the two digits one at a time with `std.fmt.charToDigit(c, 16)`, which takes a hex digit alone, or check both with `std.ascii.isHex` first",
         .char_ref => .{ "digits", "if (!std.ascii.isDigit(c)) return error.InvalidCharacterReference;" },
         .hex_char_ref => .{ "hex digits", "if (!std.ascii.isHex(c)) return error.InvalidCharacterReference;" },
+        .split_time => .{ "digits", "if (!std.ascii.isDigit(c)) return error.InvalidTime;" },
         .date_time, .year => return arena.print("check that it is digits alone first: `for ({s}) |c| if (!std.ascii.isDigit(c)) return error.InvalidTimestamp;`, or every byte of the timestamp but its separators at once", .{tree.getNodeSource(text)}),
     };
     if (tree.nodeTag(ints.unparen(tree, text)) == .identifier) {
@@ -169,7 +183,7 @@ fn fieldOf(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, base:
 fn byBytes(field: Field) bool {
     return switch (field) {
         .content_length, .chunk_size => false,
-        .percent_escape, .char_ref, .hex_char_ref, .date_time, .year => true,
+        .percent_escape, .char_ref, .hex_char_ref, .date_time, .year, .split_time => true,
     };
 }
 
@@ -192,6 +206,7 @@ fn escaped(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, base:
     const radix = tree.tokenSlice(tree.nodeMainToken(bare));
     if (std.mem.eql(u8, radix, "16")) return hexEscaped(arena, t, call, text, function, signed);
     if (!std.mem.eql(u8, radix, "10")) return null;
+    if (splitOnColon(t, text)) |split| if (namedTime(t, split, function)) return .split_time;
     if (try dateTime(arena, t, call, text, function, signed)) |field| return field;
     const start = sliceStart(tree, text) orelse return null;
     const s = start.sliced;
@@ -243,6 +258,186 @@ fn dateTime(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, func
     if (try onTheWay(arena, t, call, function, start.sliced, after, separators)) return field;
     const before = start.place.before() orelse return null;
     if (try onTheWay(arena, t, call, function, start.sliced, before, separators)) return field;
+    return null;
+}
+
+/// A split on `':'`: the call that makes the iterator, and the iterator's
+/// name.
+const Split = struct { made: Node.Index, iterator: []const u8 };
+
+/// The split `text` is a field of, when it is one of a split on `':'`:
+/// an iterator's `next()` through `.?` or `orelse` (`fields.next().?`),
+/// its `first()`, or a local or a capture made from one
+/// (`if (fields.next()) |s|`),
+/// where the iterator is a local made by `splitScalar` or
+/// `tokenizeScalar` on `':'`, or by `splitSequence`, `splitAny`,
+/// `tokenizeSequence` or `tokenizeAny` on `":"`.
+fn splitOnColon(t: Types, text: Node.Index) ?Split {
+    const tree = t.tree;
+    const iterator = iteratorRead(t, text) orelse return null;
+    const made = ints.unparen(tree, t.localInit(iterator) orelse return null);
+    if (!colonSplit(tree, made)) return null;
+    return .{ .made = made, .iterator = tree.tokenSlice(tree.nodeMainToken(iterator)) };
+}
+
+/// The iterator `text` is a field read from, a name: `fields` of
+/// `fields.next().?`, `fields.next() orelse ...` and `fields.first()`, or
+/// of a local or a capture made from one.
+fn iteratorRead(t: Types, text: Node.Index) ?Node.Index {
+    const tree = t.tree;
+    var node = ints.unparen(tree, text);
+    if (tree.nodeTag(node) == .identifier) node = ints.unparen(tree, t.localInit(node) orelse captured(t, node) orelse return null);
+    node = switch (tree.nodeTag(node)) {
+        .unwrap_optional => tree.nodeData(node).node_and_token[0],
+        .@"orelse" => tree.nodeData(node).node_and_node[0],
+        else => node,
+    };
+    var buffer: [1]Node.Index = undefined;
+    const call = tree.fullCall(&buffer, ints.unparen(tree, node)) orelse return null;
+    if (call.ast.params.len != 0 or tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
+    const iterator, const method = tree.nodeData(call.ast.fn_expr).node_and_token;
+    const read = tree.tokenSlice(method);
+    if (!std.mem.eql(u8, read, "next") and !std.mem.eql(u8, read, "first")) return null;
+    return if (tree.nodeTag(iterator) == .identifier) iterator else null;
+}
+
+/// Whether `node` is a call that splits on `':'`: `splitScalar` or
+/// `tokenizeScalar` on `':'`, or `splitSequence`, `splitAny`,
+/// `tokenizeSequence` or `tokenizeAny` on `":"`, through any namespace.
+fn colonSplit(tree: *const Ast, node: Node.Index) bool {
+    var buffer: [1]Node.Index = undefined;
+    const call = tree.fullCall(&buffer, node) orelse return false;
+    if (call.ast.params.len != 3) return false;
+    const name = lastName(tree, call.ast.fn_expr) orelse return false;
+    const on = ints.unparen(tree, call.ast.params[2]);
+    const splits: []const []const u8, const colon = switch (tree.nodeTag(on)) {
+        .char_literal => .{ &.{ "splitScalar", "tokenizeScalar" }, "':'" },
+        .string_literal => .{ &.{ "splitSequence", "splitAny", "tokenizeSequence", "tokenizeAny" }, "\":\"" },
+        else => return false,
+    };
+    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(on)), colon)) return false;
+    for (splits) |split| if (std.mem.eql(u8, name, split)) return true;
+    return false;
+}
+
+/// Whether a name says `split` is of a time, since a split on `':'` is as
+/// often a position (`file:line:col`), an id or a spec: the function's
+/// (`fn clock`), the iterator's (`hms`), the split text's, or a field's
+/// (`fieldNamedTime`).
+fn namedTime(t: Types, split: Split, function: Node.Index) bool {
+    const tree = t.tree;
+    var buffer: [1]Node.Index = undefined;
+    const proto = tree.fullFnProto(&buffer, tree.nodeData(function).node_and_node[0]).?;
+    if (proto.name_token) |token| if (saysTime(tree.tokenSlice(token))) return true;
+    if (saysTime(split.iterator)) return true;
+    var made_buffer: [1]Node.Index = undefined;
+    const made = tree.fullCall(&made_buffer, split.made).?;
+    if (lastName(tree, ints.unparen(tree, made.ast.params[1]))) |name| if (saysTime(name)) return true;
+    return fieldNamedTime(t, split, function);
+}
+
+/// Whether, for any call in `function` that reads a field of `split`, the
+/// field's local or the name its result is stored in says time
+/// (`const hours = it.next().?`, `t.hour = ...`): then every field of the
+/// split is one of a time, `t.second` with `t.hour`.
+fn fieldNamedTime(t: Types, split: Split, function: Node.Index) bool {
+    const tree = t.tree;
+    const body = tree.nodeData(function).node_and_node[1];
+    for (0..tree.nodes.len) |n| {
+        const node: Node.Index = @fromBackingInt(@intCast(n));
+        if (!within(tree, node, body)) continue;
+        const field = parsedText(tree, node) orelse continue;
+        const of = splitOnColon(t, field) orelse continue;
+        if (of.made != split.made) continue;
+        if (tree.nodeTag(field) == .identifier and saysTime(tree.tokenSlice(tree.nodeMainToken(field)))) return true;
+        if (storedAsTime(t, node, function)) return true;
+    }
+    return false;
+}
+
+/// The text `node` reads, unparenthesized, when it is a call of
+/// `parseInt` or `parseUnsigned` with three arguments.
+fn parsedText(tree: *const Ast, node: Node.Index) ?Node.Index {
+    var buffer: [1]Node.Index = undefined;
+    const call = tree.fullCall(&buffer, node) orelse return null;
+    if (call.ast.params.len != 3) return null;
+    const name = lastName(tree, call.ast.fn_expr) orelse return null;
+    if (!std.mem.eql(u8, name, "parseInt") and !std.mem.eql(u8, name, "parseUnsigned")) return null;
+    return ints.unparen(tree, call.ast.params[1]);
+}
+
+/// Whether the result of `call`, in `function`, is stored in a name that
+/// says time (`t.hour = ...`, `const minutes = ...`).
+fn storedAsTime(t: Types, call: Node.Index, function: Node.Index) bool {
+    var child = call;
+    var up = t.parents[@backingInt(call)].unwrap();
+    while (up) |parent| : ({
+        child = parent;
+        up = t.parents[@backingInt(parent)].unwrap();
+    }) {
+        if (parent == function) return false;
+        if (storedIn(t.tree, parent, child)) |name| if (saysTime(name)) return true;
+    }
+    return false;
+}
+
+/// Whether a word of `name`, split at `_` and where a capital follows a
+/// small letter, says time: `hour` of `t.hour`, `time` of `timeOfDay`,
+/// `hms`, `clock`. Not `second` alone, which as often counts (`first`,
+/// `second`), nor `min`, which is as often a least value; not a word
+/// that holds one (`timeout`, `validate`).
+fn saysTime(name: []const u8) bool {
+    const words = [_][]const u8{ "time", "timestamp", "datetime", "date", "clock", "hms", "hour", "hours", "minute", "minutes", "seconds", "secs", "duration" };
+    var start: usize = 0;
+    for (0..name.len + 1) |i| {
+        const underscore = i < name.len and name[i] == '_';
+        const capital = i < name.len and i > start and std.ascii.isUpper(name[i]) and std.ascii.isLower(name[i - 1]);
+        if (i < name.len and !underscore and !capital) continue;
+        for (words) |word| if (std.ascii.eqlIgnoreCase(name[start..i], word)) return true;
+        start = if (underscore) i + 1 else i;
+    }
+    return false;
+}
+
+/// Whether `function`, anywhere, checks that the text split in `split` is
+/// digits: a `for` over it whose body calls `isDigit` (`if (c != ':' and
+/// !std.ascii.isDigit(c))`), or a call passed it whose name says digits.
+/// A field of it is then digits too.
+fn splitChecked(t: Types, split: Split, function: Node.Index) bool {
+    const tree = t.tree;
+    var buffer: [1]Node.Index = undefined;
+    const text = tree.getNodeSource(tree.fullCall(&buffer, split.made).?.ast.params[1]);
+    const body = tree.nodeData(function).node_and_node[1];
+    for (0..tree.nodes.len) |n| {
+        const node: Node.Index = @fromBackingInt(@intCast(n));
+        if (within(tree, node, body) and checksDigits(tree, node, text)) return true;
+    }
+    return false;
+}
+
+/// What `use`, an identifier, captures when it is the payload of an `if`
+/// or a `while` around it: the condition (`fields.next()` of
+/// `if (fields.next()) |s|`).
+fn captured(t: Types, use: Node.Index) ?Node.Index {
+    const tree = t.tree;
+    const name = tree.tokenSlice(tree.nodeMainToken(use));
+    var child = use;
+    var up = t.parents[@backingInt(use)].unwrap();
+    while (up) |parent| : ({
+        child = parent;
+        up = t.parents[@backingInt(parent)].unwrap();
+    }) {
+        const then, const cond, const capture = if (tree.fullIf(parent)) |full|
+            .{ full.ast.then_expr, full.ast.cond_expr, full.payload_token }
+        else if (tree.fullWhile(parent)) |full|
+            .{ full.ast.then_expr, full.ast.cond_expr, full.payload_token }
+        else switch (tree.nodeTag(parent)) {
+            .fn_decl, .test_decl => return null,
+            else => continue,
+        };
+        if (child != then) continue;
+        if (types.captureIndex(tree, capture orelse continue, name) == 0) return cond;
+    }
     return null;
 }
 
@@ -1000,6 +1195,55 @@ test "not a lenient date or time: checked, another width, separator or base, tes
         \\fn bounds(s: []const u8, a: usize, b: usize) ?u8 { if (s[a + 4] != '-') return null; return std.fmt.parseInt(u8, s[a + 5 .. b + 7], 10) catch null; }
         \\test "a test's" { if (s[4] != '-') return; _ = try std.fmt.parseInt(u8, s[5..7], 10); }
     ,
+        \\
+    );
+}
+
+test "a field of a time split on ':' read with parseInt (#389)" {
+    try expectLenient(
+        \\fn clock(t: *Time, text: []const u8) bool { var fields = std.mem.splitScalar(u8, text, ':'); t.hour = std.fmt.parseInt(u8, fields.next().?, 10) catch return false; t.minute = std.fmt.parseInt(u8, fields.next() orelse return false, 10) catch return false; if (fields.next()) |s| t.second = std.fmt.parseInt(u8, s, 10) catch return false; return true; }
+        \\fn read(t: *Time, text: []const u8) !void { var it = std.mem.splitScalar(u8, text, ':'); t.hour = try std.fmt.parseInt(u8, it.first(), 10); t.second = try std.fmt.parseInt(u8, it.next().?, 10); }
+        \\fn point(s: []const u8) !i64 { var hms = std.mem.tokenizeScalar(u8, s, ':'); var total: i64 = 0; for ([_]i64{ 3600, 60, 1 }) |unit| total += unit * try std.fmt.parseInt(i64, hms.next() orelse return error.Bad, 10); return total; }
+        \\fn split(time_text: []const u8) !u8 { var it = std.mem.splitSequence(u8, time_text, ":"); return std.fmt.parseInt(u8, it.next().?, 10); }
+        \\fn local(s: []const u8) !u8 { var it = std.mem.splitAny(u8, s, ":"); const hours = it.next().?; return std.fmt.parseInt(u8, hours, 10); }
+        \\fn timeOfDay(s: []const u8, out: []u8) !void { var it = std.mem.tokenizeAny(u8, s, ":"); var i: usize = 0; while (it.next()) |part| : (i += 1) out[i] = try std.fmt.parseInt(u8, part, 10); }
+        \\fn parseHMS(s: []const u8) !u32 { var it = std.mem.tokenizeSequence(u8, s, ":"); return try std.fmt.parseUnsigned(u32, it.next().?, 10) * 60; }
+        \\fn stamp(s: []const u8) !Stamp { var it = std.mem.splitScalar(u8, s, ':'); return .{ .minutes = try std.fmt.parseInt(u8, (it.next().?), 10) }; }
+    ,
+        \\1:103 std.fmt.parseInt(fields.next().?)
+        \\1:176 std.fmt.parseInt(fields.next() orelse return false)
+        \\1:290 std.fmt.parseInt(s)
+        \\2:103 std.fmt.parseInt(it.first())
+        \\2:156 std.fmt.parseInt(it.next().?)
+        \\3:153 std.fmt.parseInt(hms.next() orelse return error.Bad)
+        \\4:98 std.fmt.parseInt(it.next().?)
+        \\5:104 std.fmt.parseInt(hours)
+        \\6:157 std.fmt.parseInt(part)
+        \\7:93 std.fmt.parseUnsigned(it.next().?)
+        \\8:101 std.fmt.parseInt((it.next().?))
+        \\
+    );
+}
+
+test "not a lenient time split on ':': no name says time, checked, another separator, base or split" {
+    try expectLenient(
+        \\fn position(loc: []const u8, d: *Diag) !void { var parts = std.mem.splitScalar(u8, loc, ':'); d.file = parts.next().?; d.line = try std.fmt.parseInt(u32, parts.next().?, 10); d.col = try std.fmt.parseInt(u32, parts.next().?, 10); }
+        \\fn clock(s: []const u8) !u8 { var it = std.mem.splitScalar(u8, s, '.'); return std.fmt.parseInt(u8, it.next().?, 10); }
+        \\fn clockSequence(s: []const u8) !u8 { var it = std.mem.splitSequence(u8, s, "::"); return std.fmt.parseInt(u8, it.next().?, 10); }
+        \\fn clockChecked(s: []const u8) !u8 { var it = std.mem.splitScalar(u8, s, ':'); const h = it.next().?; for (h) |c| if (!std.ascii.isDigit(c)) return error.Bad; return std.fmt.parseInt(u8, h, 10); }
+        \\fn clockWhole(s: []const u8) !u8 { var it = std.mem.splitScalar(u8, s, ':'); const h = try std.fmt.parseInt(u8, it.next().?, 10); for (s) |c| if (c != ':' and !std.ascii.isDigit(c)) return error.Bad; return h; }
+        \\fn clockHex(s: []const u8) !u8 { var it = std.mem.splitScalar(u8, s, ':'); return std.fmt.parseInt(u8, it.next().?, 16); }
+        \\fn timeout(s: []const u8) !u8 { var it = std.mem.splitScalar(u8, s, ':'); return std.fmt.parseInt(u8, it.next().?, 10); }
+        \\fn validate(s: []const u8) !u8 { var it = std.mem.splitScalar(u8, s, ':'); return std.fmt.parseInt(u8, it.next().?, 10); }
+        \\fn pair(s: []const u8) !u8 { var it = std.mem.splitScalar(u8, s, ':'); _ = it.next(); const second = try std.fmt.parseInt(u8, it.next().?, 10); return second; }
+        \\fn twoSplits(s: []const u8, t: *Time) !void { var a = std.mem.splitScalar(u8, s, ':'); var b = std.mem.splitScalar(u8, s, ':'); t.hour = try std.fmt.parseInt(u8, a.next().?, 10); t.id = try std.fmt.parseInt(u8, b.next().?, 10); }
+        \\fn clockParam(it: *std.mem.SplitIterator(u8, .scalar)) !u8 { return std.fmt.parseInt(u8, it.next().?, 10); }
+        \\fn clockRest(s: []const u8) !u8 { var it = std.mem.splitScalar(u8, s, ':'); return std.fmt.parseInt(u8, it.rest(), 10); }
+        \\fn clockOwn(s: []const u8) !u8 { var it = Fields.init(u8, s, ':'); return std.fmt.parseInt(u8, it.next().?, 10); }
+        \\fn clockOther(s: []const u8, other: []const u8) !u8 { const it = other; var fields = std.mem.splitScalar(u8, s, ':'); _ = fields.next(); return std.fmt.parseInt(u8, it, 10); }
+        \\test "a test's" { var it = std.mem.splitScalar(u8, "9:00", ':'); const hour = try std.fmt.parseInt(u8, it.next().?, 10); _ = hour; }
+    ,
+        \\10:142 std.fmt.parseInt(a.next().?)
         \\
     );
 }

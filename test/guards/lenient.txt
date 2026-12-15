@@ -1,4 +1,4 @@
-# lenient's guards (#312, #332, #333, #362): each what keeps a report out, and the edit that
+# lenient's guards (#312, #332, #333, #362, #389): each what keeps a report out, and the edit that
 # takes it away. Run with scripts/guardcheck.sh; with any one of them
 # gone, a test must fail.
 file src/lenient.zig
@@ -190,3 +190,37 @@ file src/lenient.zig
 == searched for '%'
 -            if (tree.nodeTag(param) == .char_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(param)), char)) searched = true;
 +            if (tree.nodeTag(param) == .char_literal and (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(param)), char) or true)) searched = true;
+
+== a time's field split on ':' alone
+-    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(on)), colon)) return false;
++    if (false and !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(on)), colon)) return false;
+
+== a field of std's splits, by name
+-    for (splits) |split| if (std.mem.eql(u8, name, split)) return true;
+-    return false;
++    for (splits) |split| if (std.mem.eql(u8, name, split)) return true;
++    return true;
+
+== a field read with next() or first(), not the rest
+-    if (!std.mem.eql(u8, read, "next") and !std.mem.eql(u8, read, "first")) return null;
++    if (false and !std.mem.eql(u8, read, "next") and !std.mem.eql(u8, read, "first")) return null;
+
+== a split on ':' only where a name says time
+-    if (splitOnColon(t, text)) |split| if (namedTime(t, split, function)) return .split_time;
++    if (splitOnColon(t, text)) |split| if (true or namedTime(t, split, function)) return .split_time;
+
+== a time word whole, not inside another word
+-        for (words) |word| if (std.ascii.eqlIgnoreCase(name[start..i], word)) return true;
++        for (words) |word| if (std.ascii.findIgnoreCase(name, word) != null) return true;
+
+== not second alone, which counts as often
+-    const words = [_][]const u8{ "time", "timestamp", "datetime", "date", "clock", "hms", "hour", "hours", "minute", "minutes", "seconds", "secs", "duration" };
++    const words = [_][]const u8{ "time", "timestamp", "datetime", "date", "clock", "hms", "hour", "hours", "minute", "minutes", "second", "seconds", "secs", "duration" };
+
+== a field of the same split named a time
+-        if (of.made != split.made) continue;
++        if (false and of.made != split.made) continue;
+
+== the text a time is split from checked
+-    if (field == .split_time) return splitChecked(t, splitOnColon(t, text).?, function);
++    if (field == .split_time) return false;
