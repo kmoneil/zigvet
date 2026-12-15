@@ -63,6 +63,14 @@
 //! when that local is named after the statement that holds the block, in
 //! the block that declares it. Named only inside, or only in another
 //! branch of the `if` or `switch` the block is one of, it is not.
+//!
+//! An entry a directory walker or iterator hands out is lent for one turn
+//! of its loop the same way, though not on the stack (#386): the next
+//! `next()` writes over a `std.Io.Dir.Walker` entry's `path` and
+//! `basename`, and its `deinit()` frees them, and the next `next()` of a
+//! `Dir.Iterator` writes over an entry's `name`. One kept by a list or a
+//! map declared outside the loop, through `append`, `put` and the like
+//! (`std_keeping_methods`), is reported; stack memory kept so is not.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -320,24 +328,44 @@ const Rule = struct {
                 const sink = r.reportedSink(site, source) orelse continue;
                 const gop = try r.reported.getOrPut(r.arena, .{ source.token, sink });
                 if (gop.found_existing) continue;
-                try r.findings.append(r.arena, .{
-                    .offset = tree.tokenStart(source.token),
-                    .hint = if (source.capture) |capture| try r.captureHint(capture, sink, source.hint) else if (sink == .block_local) hint_block else source.hint,
-                    .detail = .{ .escape = .{
-                        .what = source.what,
-                        .function = r.function_name,
-                        .sink = sink,
-                        .local = if (site.local) |local| r.bindings.items[local].name else "",
-                    } },
-                });
+                try r.findings.append(r.arena, try r.finding(site, value, source, sink));
             }
         }
+    }
+
+    /// The report of `source`, found in `value`, which `site` stores, left
+    /// through `sink`.
+    fn finding(r: *Rule, site: SinkSite, value: Node.Index, source: Source, sink: Sink) Allocator.Error!Finding {
+        const tree = r.tree;
+        const hint = if (source.lent != null)
+            try r.arena.print("keep a copy: `const copy = try {s}.dupe(u8, {s});`, freed with what holds it", .{
+                if (site.allocator) |a| tree.getNodeSource(a) else "gpa", tree.getNodeSource(value),
+            })
+        else if (source.capture) |capture|
+            try r.captureHint(capture, sink, source.hint)
+        else if (sink == .block_local) hint_block else source.hint;
+        return .{
+            .offset = tree.tokenStart(source.token),
+            .hint = hint,
+            .detail = .{ .escape = .{
+                .what = source.what,
+                .function = r.function_name,
+                .sink = sink,
+                .local = if (site.local) |local| r.bindings.items[local].name else "",
+                .via = if (site.via) |via| tree.getNodeSource(via) else "",
+                .lender = if (source.lent) |lent| lent.lender else "",
+                .frees = if (source.lent) |lent| lent.walker else false,
+            } },
+        };
     }
 
     /// The sink `source`, a value `site` stores, is reported through, if
     /// it is reported at all.
     fn reportedSink(r: *const Rule, site: SinkSite, source: Source) ?Sink {
+        if (source.lent) |lent| return r.lentSink(site, lent);
         switch (site.sink) {
+            // Only a lent name is reported kept by a list or a map, so far.
+            .container => return null,
             .@"return" => return .@"return",
             // Only a capture of a loop or an `if` is gone before the local
             // is, and only when it is declared after the local, in scope at
@@ -361,6 +389,16 @@ const Rule = struct {
             // Returned, all are wrong.
             else => return if (!source.temporary and source.capture == null) null else site.sink,
         }
+    }
+
+    /// The sink an entry's name lent for one turn is reported through:
+    /// kept by a list or a map that outlives the turn, one not declared in
+    /// the loop's body.
+    fn lentSink(r: *const Rule, site: SinkSite, lent: Lent) ?Sink {
+        if (site.sink != .container) return null;
+        const holder = site.holder orelse return .container;
+        const binding = r.bindings.items[holder];
+        return if (binding.kind == .local and holder > lent.entry) null else .container;
     }
 
     /// Whether binding `index`, a local, is named after the statement
@@ -441,11 +479,7 @@ const Rule = struct {
                 if (full.payload_token) |t| try r.declareCaptures(t, false, &.{full.ast.cond_expr}, .@"if");
                 try r.walk(full.ast.then_expr);
                 r.scope.shrinkRetainingCapacity(outer);
-                if (full.ast.else_expr.unwrap()) |else_expr| {
-                    if (full.error_token) |t| try r.declareCaptures(t, false, &.{}, .other);
-                    try r.walk(else_expr);
-                    r.scope.shrinkRetainingCapacity(outer);
-                }
+                try r.walkElse(full.ast.else_expr, full.error_token);
             },
 
             .while_simple, .while_cont, .@"while" => {
@@ -456,11 +490,7 @@ const Rule = struct {
                 if (full.ast.cont_expr.unwrap()) |cont| try r.walk(cont);
                 try r.walk(full.ast.then_expr);
                 r.scope.shrinkRetainingCapacity(outer);
-                if (full.ast.else_expr.unwrap()) |else_expr| {
-                    if (full.error_token) |t| try r.declareCaptures(t, false, &.{}, .other);
-                    try r.walk(else_expr);
-                    r.scope.shrinkRetainingCapacity(outer);
-                }
+                try r.walkElse(full.ast.else_expr, full.error_token);
             },
 
             .for_simple, .@"for" => {
@@ -518,8 +548,22 @@ const Rule = struct {
                 try r.assignment(node, from);
             },
 
+            .call_one, .call_one_comma, .call, .call_comma => {
+                try r.walkChildren(node);
+                try r.keepingCall(node);
+            },
+
             else => try r.walkChildren(node),
         }
+    }
+
+    /// The `else` of an `if` or a `while`, with its error capture.
+    fn walkElse(r: *Rule, else_expr: Node.OptionalIndex, error_token: ?Ast.TokenIndex) Allocator.Error!void {
+        const expr = else_expr.unwrap() orelse return;
+        const outer = r.scope.items.len;
+        if (error_token) |t| try r.declareCaptures(t, false, &.{}, .other);
+        try r.walk(expr);
+        r.scope.shrinkRetainingCapacity(outer);
     }
 
     /// Declares the local `node` declares, after walking its initializer,
@@ -690,6 +734,45 @@ const Rule = struct {
             },
             .capture => {},
         }
+    }
+
+    /// Records each argument of a call that keeps what it is given, a
+    /// list's `append` or a map's `put` (`std_keeping_methods`), as kept by
+    /// what it is called on (#386). Not a method of the file's own, nor
+    /// one of a `std.BufMap` or `std.BufSet`, which keeps a copy.
+    fn keepingCall(r: *Rule, node: Node.Index) Allocator.Error!void {
+        if (r.comptime_depth > 0) return;
+        const tree = r.tree;
+        var buffer: [1]Node.Index = undefined;
+        const call = tree.fullCall(&buffer, node).?;
+        const callee = call.ast.fn_expr;
+        if (tree.nodeTag(callee) != .field_access) return;
+        const receiver, const name = tree.nodeData(callee).node_and_token;
+        const given = std_keeping_methods.get(tree.tokenSlice(name)) orelse return;
+        if (r.types.callee(callee) != null or r.keepsCopies(receiver)) return;
+        const root = rootOf(tree, receiver)[0];
+        const holder: ?u32 = if (tree.nodeTag(root) == .identifier) r.resolved.get(root) else null;
+        const arguments = call.ast.params;
+        for (arguments) |argument| try r.sinks.append(r.arena, .{
+            .value = argument,
+            .sink = .container,
+            .target = null,
+            .via = callee,
+            .holder = holder,
+            .allocator = if (arguments.len == given) arguments[0] else null,
+        });
+    }
+
+    /// Whether `receiver` is a `std.BufMap` or `std.BufSet`, as its type,
+    /// or the initializer of the local it names, writes it.
+    fn keepsCopies(r: *Rule, receiver: Node.Index) bool {
+        const tree = r.tree;
+        const written = if (r.typeOf(receiver, 0)) |t| tree.getNodeSource(t) else written: {
+            if (tree.nodeTag(receiver) != .identifier) return false;
+            const binding = r.bindings.items[r.resolved.get(receiver) orelse return false];
+            break :written tree.getNodeSource(binding.init.unwrap() orelse return false);
+        };
+        return std.mem.find(u8, written, "BufMap") != null or std.mem.find(u8, written, "BufSet") != null;
     }
 
     /// Records a store to `target` as one to a field of local `index`,
@@ -953,6 +1036,18 @@ const Rule = struct {
         /// there. A local holding the value then drops it when that field
         /// is stored to after (`out.headers = kept[0..n];`).
         field: ?[]const u8 = null,
+        /// The walker or iterator that lends it for one turn of a loop,
+        /// when it is an entry's name `next()` hands out (#386).
+        lent: ?Lent = null,
+    };
+
+    const Lent = struct {
+        /// The capture of the entry.
+        entry: u32,
+        /// The walker or iterator, as written.
+        lender: []const u8,
+        /// A walker, which frees the name on `deinit()` as well.
+        walker: bool,
     };
 
     /// Whether `node` evaluates to the address of, or a slice of, stack
@@ -970,6 +1065,7 @@ const Rule = struct {
                 const lhs, const field = tree.nodeData(node).node_and_token;
                 const name = tree.tokenSlice(field);
                 if (std.mem.eql(u8, name, "ptr")) return r.stackSource(lhs, depth);
+                if (r.lentSource(node, lhs, name)) |source| return source;
                 return r.heldSource(lhs, .{ .field = name }, depth);
             },
             // An element of a local array made with an initializer.
@@ -1099,6 +1195,76 @@ const Rule = struct {
             .address_of => if (try r.bufferHeld(tree.nodeData(value).node, depth + 1)) |source| return source,
             else => {},
         };
+        return null;
+    }
+
+    /// `node`, `holder.field`, when it is an entry's name lent for one
+    /// turn of a `while` loop over a directory walker or iterator (#386):
+    /// `entry.path` or `entry.basename` of `while (try walker.next(io))
+    /// |entry|` over a walker, `entry.name` over an iterator. The next call
+    /// to `next()` writes over it, and a walker's `deinit()` frees it.
+    fn lentSource(r: *Rule, node: Node.Index, holder: Node.Index, field: []const u8) ?Source {
+        const tree = r.tree;
+        if (tree.nodeTag(holder) != .identifier) return null;
+        const index = r.resolved.get(holder) orelse return null;
+        const binding = r.bindings.items[index];
+        if (binding.copy != .@"while") return null;
+        const lender, const walker = r.lenderOf(binding.init.unwrap() orelse return null) orelse return null;
+        const names: []const []const u8 = if (walker) &.{ "path", "basename" } else &.{"name"};
+        for (names) |name| {
+            if (std.mem.eql(u8, name, field)) break;
+        } else return null;
+        return .{
+            .token = tree.firstToken(node),
+            .what = tree.getNodeSource(node),
+            .hint = "",
+            .temporary = false,
+            .lent = .{ .entry = index, .lender = tree.getNodeSource(lender), .walker = walker },
+        };
+    }
+
+    /// The walker or iterator a `while` loop's condition calls `next()` on
+    /// (`try walker.next(io)`, `it.next(io) catch null`), and whether it is
+    /// a walker: a binding declared a `Walker` or `SelectiveWalker`, or a
+    /// `Dir.Iterator`, or a local made by `walk(gpa)` or
+    /// `walkSelectively(gpa)`, or by `iterate()` or
+    /// `iterateAssumeFirstIteration()`, called on a directory or through
+    /// `Dir`. Not a type or a function of the file's own.
+    fn lenderOf(r: *Rule, condition: Node.Index) ?struct { Node.Index, bool } {
+        const tree = r.tree;
+        var buffer: [1]Node.Index = undefined;
+        const call = tree.fullCall(&buffer, unwrappedCall(tree, condition)) orelse return null;
+        const callee = call.ast.fn_expr;
+        if (call.ast.params.len > 1 or tree.nodeTag(callee) != .field_access) return null;
+        const receiver, const name = tree.nodeData(callee).node_and_token;
+        if (!std.mem.eql(u8, tree.tokenSlice(name), "next") or tree.nodeTag(receiver) != .identifier) return null;
+        const binding = r.bindings.items[r.resolved.get(receiver) orelse return null];
+        if (binding.type_expr.unwrap()) |type_expr| {
+            const walked = pointee(tree, type_expr) orelse type_expr;
+            if (r.types.containerOf(walked, 0) != null) return null;
+            return .{ receiver, lenderType(tree, walked) orelse return null };
+        }
+        if (binding.kind != .local) return null;
+        return .{ receiver, r.lenderMade(binding.init.unwrap() orelse return null) orelse return null };
+    }
+
+    /// Whether `init`, a local's initializer, makes a walker (true) or an
+    /// iterator (false) of `std.Io.Dir`, or neither (null).
+    fn lenderMade(r: *Rule, init: Node.Index) ?bool {
+        const tree = r.tree;
+        var buffer: [1]Node.Index = undefined;
+        const call = tree.fullCall(&buffer, unwrappedCall(tree, init)) orelse return null;
+        const callee = call.ast.fn_expr;
+        if (tree.nodeTag(callee) != .field_access or r.types.callee(callee) != null) return null;
+        const receiver, const name_token = tree.nodeData(callee).node_and_token;
+        const name = tree.tokenSlice(name_token);
+        // `Dir.walk(dir, gpa)` passes the directory the method form is
+        // called on.
+        const through_dir = std.mem.eql(u8, lastName(tree, receiver) orelse "", "Dir");
+        if (through_dir and call.ast.params.len == 0) return null;
+        const given = call.ast.params.len - @intFromBool(through_dir);
+        if (std.mem.eql(u8, name, "walk") or std.mem.eql(u8, name, "walkSelectively")) return if (given == 1) true else null;
+        if (std.mem.eql(u8, name, "iterate") or std.mem.eql(u8, name, "iterateAssumeFirstIteration")) return if (given == 0) false else null;
         return null;
     }
 
@@ -2054,6 +2220,38 @@ fn lastName(tree: *const Ast, node: Node.Index) ?[]const u8 {
     };
 }
 
+/// `node` without the parentheses, `try` or `catch` around the call in it:
+/// `try walker.next(io)`, `it.next(io) catch null`.
+fn unwrappedCall(tree: *const Ast, node: Node.Index) Node.Index {
+    var at = node;
+    while (true) switch (tree.nodeTag(at)) {
+        .grouped_expression => at = tree.nodeData(at).node_and_token[0],
+        .@"try" => at = tree.nodeData(at).node,
+        .@"catch" => at = tree.nodeData(at).node_and_node[0],
+        else => return at,
+    };
+}
+
+/// Whether `type_expr`, a type written for a walker or an iterator, is a
+/// `std.Io.Dir` walker (true) or iterator (false): `Walker` or
+/// `SelectiveWalker` by any path, or `Dir.Iterator`.
+fn lenderType(tree: *const Ast, type_expr: Node.Index) ?bool {
+    const name = lastName(tree, type_expr) orelse return null;
+    if (std.mem.eql(u8, name, "Walker") or std.mem.eql(u8, name, "SelectiveWalker")) return true;
+    if (!std.mem.eql(u8, name, "Iterator") or tree.nodeTag(type_expr) != .field_access) return null;
+    const namespace = lastName(tree, tree.nodeData(type_expr).node_and_token[0]) orelse return null;
+    return if (std.mem.eql(u8, namespace, "Dir")) false else null;
+}
+
+/// `std` lists' and maps' methods that keep what they are given, and how
+/// many arguments each takes when the first is an allocator (0: never).
+const std_keeping_methods: std.StaticStringMap(usize) = .initComptime(.{
+    .{ "append", 2 },                     .{ "appendAssumeCapacity", 0 }, .{ "appendBounded", 0 },
+    .{ "insert", 3 },                     .{ "insertAssumeCapacity", 0 }, .{ "insertBounded", 0 },
+    .{ "put", 3 },                        .{ "putAssumeCapacity", 0 },    .{ "putNoClobber", 3 },
+    .{ "putAssumeCapacityNoClobber", 0 }, .{ "fetchPut", 3 },             .{ "fetchPutAssumeCapacity", 0 },
+});
+
 /// What a source names as the buffer itself: `local 'buf'` of
 /// `address of local 'buf'`.
 fn bufferNamed(what: []const u8) []const u8 {
@@ -2155,6 +2353,12 @@ const SinkSite = struct {
     /// the local is: one declared after the local and in scope at the
     /// store, or one declared in the value its initializer gives it.
     since: u32 = 0,
+    /// For `.container`: the call's callee as written (`list.append`), the
+    /// binding what it is called on is reached from (null for a
+    /// container-level variable), and the allocator it is given, if any.
+    via: ?Node.Index = null,
+    holder: ?u32 = null,
+    allocator: ?Node.Index = null,
 };
 
 /// Whether `node` names memory that outlives the statement it is in: a
@@ -2521,6 +2725,8 @@ fn expectEscapes(source: [:0]const u8, expected: []const u8) !void {
             try out.writer.print("{d}:{d} {s} -> an if in {s} through local '{s}'\n", .{ loc.line + 1, loc.column + 1, e.what, e.function, e.local });
         } else if (e.sink == .outer_local) {
             try out.writer.print("{d}:{d} {s} -> a loop in {s} through local '{s}'\n", .{ loc.line + 1, loc.column + 1, e.what, e.function, e.local });
+        } else if (e.sink == .container) {
+            try out.writer.print("{d}:{d} {s} -> kept by {s}, lent by {s}{s}\n", .{ loc.line + 1, loc.column + 1, e.what, e.via, e.lender, if (e.frees) ", freed" else "" });
         } else {
             try out.writer.print("{d}:{d} {s} -> {s} through {s}\n", .{ loc.line + 1, loc.column + 1, e.what, e.function, e.sink.text() });
         }
@@ -3187,6 +3393,36 @@ test "a block's own local, kept past the block in a local of an outer one (#278)
         \\3:104 slice of local 'buf' -> a block in inIf through local 's'
         \\4:100 address of local 'y' -> a block in perTurn through local 'last'
         \\5:82 slice of local 'a' -> a block in arrayInit through local 's'
+        \\
+    );
+}
+
+test "a directory entry's name kept past its turn (#386)" {
+    try expectEscapes(
+        \\fn walked(gpa: Allocator, io: Io, dir: Dir, list: *List) !void { var w = try dir.walk(gpa); defer w.deinit(); while (try w.next(io)) |e| try list.append(gpa, e.path); }
+        \\fn old(gpa: Allocator, dir: std.fs.Dir, list: *List) !void { var w = try dir.walk(gpa); while (try w.next()) |e| try list.append(gpa, e.basename); }
+        \\fn iterated(gpa: Allocator, io: Io, dir: Dir, map: *Map) !void { var it = dir.iterate(); while (it.next(io) catch null) |e| try map.putNoClobber(gpa, e.name, 1); }
+        \\fn managed(io: Io, dir: Dir, map: *std.StringHashMap(u8)) !void { var it = Dir.iterate(dir); while (try it.next(io)) |e| _ = try map.fetchPut(e.name, 1); }
+        \\fn typed(gpa: Allocator, io: Io, w: *std.Io.Dir.SelectiveWalker, list: *List) !void { while (try w.next(io)) |e| { const p = e.path; if (p.len > 0) try list.insert(gpa, 0, p); } }
+        \\fn through(gpa: Allocator, io: Io, it: *Dir.Iterator) !void { while (try it.next(io)) |e| try self_names.append(gpa, std.mem.trim(u8, e.name, " ")); }
+        \\fn field(gpa: Allocator, io: Io, dir: Dir, s: *State) !void { var w = try dir.walk(gpa); while (try w.next(io)) |e| try s.files.append(gpa, .{ .path = e.path }); }
+        \\fn copied(gpa: Allocator, io: Io, dir: Dir, list: *List) !void { var w = try dir.walk(gpa); while (try w.next(io)) |e| { const c = try gpa.dupe(u8, e.path); try list.append(gpa, c); } }
+        \\fn kind(gpa: Allocator, io: Io, dir: Dir, list: *Kinds) !void { var w = try dir.walk(gpa); while (try w.next(io)) |e| try list.append(gpa, e.kind); }
+        \\fn wrongField(gpa: Allocator, io: Io, dir: Dir, list: *List) !void { var it = dir.iterate(); while (try it.next(io)) |e| try list.append(gpa, e.path); }
+        \\fn inTurn(gpa: Allocator, io: Io, dir: Dir) !usize { var w = try dir.walk(gpa); var n: usize = 0; while (try w.next(io)) |e| { var l: List = .empty; try l.append(gpa, e.path); n += l.items.len; } return n; }
+        \\fn bufMap(gpa: Allocator, io: Io, dir: Dir, env: *std.BufMap) !void { var w = try dir.walk(gpa); while (try w.next(io)) |e| try env.put(e.basename, e.path); }
+        \\fn notNext(gpa: Allocator, io: Io, dir: Dir, list: *List) !void { var w = try dir.walk(gpa); while (try w.peek(io)) |e| try list.append(gpa, e.path); }
+        \\fn notDir(gpa: Allocator, it: *Tokens.Iterator, list: *List) !void { while (it.next()) |e| try list.append(gpa, e.name); }
+        \\fn walkTwo(gpa: Allocator, io: Io, t: Tree, list: *List) !void { var w = t.walk(gpa, 2); while (try w.next(io)) |e| try list.append(gpa, e.path); }
+        \\fn byFor(gpa: Allocator, entries: []const Entry, list: *List) !void { for (entries) |e| try list.append(gpa, e.path); }
+    ,
+        \\1:159 e.path -> kept by list.append, lent by w, freed
+        \\2:135 e.basename -> kept by list.append, lent by w, freed
+        \\3:151 e.name -> kept by map.putNoClobber, lent by it
+        \\4:143 e.name -> kept by map.fetchPut, lent by it
+        \\5:126 e.path -> kept by list.insert, lent by w, freed
+        \\6:135 e.name -> kept by self_names.append, lent by it
+        \\7:152 e.path -> kept by s.files.append, lent by w, freed
         \\
     );
 }

@@ -9,11 +9,11 @@ src/cancel.zig	leavesOnCanceled	17	42	22	5	2	2
 src/children.zig	append	33	3	244	2	3	3
 src/escape.zig	Rule.addressSource	17	21	22	2	2	2
 src/escape.zig	Rule.assignment	18	24	33	3	2	2
-src/escape.zig	Rule.function	19	31	46	3	1	1
+src/escape.zig	Rule.function	16	24	39	3	1	1
 src/escape.zig	Rule.heldSource	24	52	27	5	3	3
 src/escape.zig	Rule.isComptime	39	62	124	4	1	1
 src/escape.zig	Rule.ownViewSource	30	62	39	5	2	2
-src/escape.zig	Rule.walk	31	39	101	3	1	1
+src/escape.zig	Rule.walk	28	29	98	3	1	1
 src/escape.zig	countsAtComptime	11	26	14	5	2	2
 src/fit.zig	Placeholders.parse	24	27	38	2	1	1
 src/fit.zig	Rule.bounded	18	30	29	3	2	2
