@@ -1,0 +1,94 @@
+# moot's guards (#390): each what keeps a report out, and the edit that
+# takes it away. Run with scripts/guardcheck.sh; with any one of them
+# gone, a test must fail.
+file src/moot.zig
+
+== a name or a place, not an expression
+-        if (!isPlace(tree, operand)) continue;
++        if (false and !isPlace(tree, operand)) continue;
+
+== nothing assigned to it between, or in a loop around the operation
+-        if (wrap.changedBetween(tree, t.?.parents, function, ruled.statement, node, operand, null)) continue;
++        if (false and wrap.changedBetween(tree, t.?.parents, function, ruled.statement, node, operand, null)) continue;
+
+== no call between for a place that is not a name
+-        if (tree.nodeTag(operand) != .identifier and calledBetween(tree, ruled.statement, node)) continue;
++        if (false and tree.nodeTag(operand) != .identifier and calledBetween(tree, ruled.statement, node)) continue;
+
+== a test before the operation, not after it
+-        var before = at;
++        var before = @max(at, statements.len);
+
+== an assert, not a call of another name
+-    if (!std.mem.eql(u8, name, "assert")) return null;
++    if (false and !std.mem.eql(u8, name, "assert")) return null;
+
+== an assert of one argument
+-    if (call.ast.params.len != 1) return null;
++    if (call.ast.params.len == 0) return null;
+
+== not an assert the file declares
+-    if (t.callee(call.ast.fn_expr) != null) return null;
++    if (false and t.callee(call.ast.fn_expr) != null) return null;
+
+== an assert's terms joined by and, not or
+-        const term = holding(tree, condition, .bool_and, false, sat) orelse return null;
++        const term = holding(tree, condition, .bool_or, false, sat) orelse return null;
+
+== an if's terms joined by or, not and
+-    const term = holding(tree, full.ast.cond_expr, .bool_or, true, sat) orelse return null;
++    const term = holding(tree, full.ast.cond_expr, .bool_and, true, sat) orelse return null;
+
+== an if's condition the other way round
+-    const term = holding(tree, full.ast.cond_expr, .bool_or, true, sat) orelse return null;
++    const term = holding(tree, full.ast.cond_expr, .bool_or, false, sat) orelse return null;
+
+== an if with no else
+-    if (full.ast.else_expr != .none or !isUnreachable(tree, full.ast.then_expr)) return null;
++    if (!isUnreachable(tree, full.ast.then_expr)) return null;
+
+== an if whose then is unreachable
+-    if (full.ast.else_expr != .none or !isUnreachable(tree, full.ast.then_expr)) return null;
++    if (full.ast.else_expr != .none) return null;
+
+== a test of the same operand
+-    if (wrap.sameTokens(tree, a, sat.operand) and bounds(tree, rel, b, sat)) return n;
++    if ((true or wrap.sameTokens(tree, a, sat.operand)) and bounds(tree, rel, b, sat)) return n;
+
+== != 0 for an operand not shown signed, before -| 1 alone
+-            .ne => !sat.signed and m == 0 and k == 1,
++            .ne => m == 0,
+
+== at least the amount
+-            .ge => m >= k,
++            .ge => true,
+
+== above one less than the amount
+-            .gt => m + 1 >= k,
++            .gt => true,
+
+== only !=, > and >= before -|
+-            else => false,
+-        };
+-    }
+-    return !sat.signed and (rel == .ge or rel == .gt) and wrap.sameTokens(tree, bound, sat.amount);
++            else => true,
++        };
++    }
++    return !sat.signed and (rel == .ge or rel == .gt) and wrap.sameTokens(tree, bound, sat.amount);
+
+== an amount that is no number, for an operand not shown signed
+-    return !sat.signed and (rel == .ge or rel == .gt) and wrap.sameTokens(tree, bound, sat.amount);
++    return (rel == .ge or rel == .gt) and wrap.sameTokens(tree, bound, sat.amount);
+
+== +| 1 alone below maxInt
+-    if (number(tree, sat.amount) == 1 and (rel == .ne or rel == .lt) and isMaxInt(tree, bound)) return true;
++    if ((rel == .ne or rel == .lt) and isMaxInt(tree, bound)) return true;
+
+== below maxInt, not another bound
+-    if (number(tree, sat.amount) == 1 and (rel == .ne or rel == .lt) and isMaxInt(tree, bound)) return true;
++    if (number(tree, sat.amount) == 1 and (rel == .ne or rel == .lt)) return true;
+
+== room for the same amount
+-    return isMaxInt(tree, ints.unparen(tree, max)) and wrap.sameTokens(tree, ints.unparen(tree, less), sat.amount);
++    return isMaxInt(tree, ints.unparen(tree, max)) and (true or wrap.sameTokens(tree, ints.unparen(tree, less), sat.amount));
