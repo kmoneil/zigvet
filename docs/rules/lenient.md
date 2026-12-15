@@ -78,6 +78,16 @@ for (text[0..19], 0..) |c, i| switch (i) {
 };
 ```
 
+A time split on `':'` and read field by field is the same, and its
+fields have no fixed width to leave a `_` out:
+`parseInt(u8, fields.next().?, 10)` over `std.mem.splitScalar(u8, text, ':')`
+takes `+9:0_5:-0` as 9:05:00. Its fix checks each field, or the whole
+text, before reading it:
+
+```zig
+for (text) |c| if (c != ':' and !std.ascii.isDigit(c)) return error.InvalidTime;
+```
+
 ## What lenient reports
 
 A call named `parseInt` or `parseUnsigned`, through any namespace, with
@@ -132,6 +142,24 @@ whose byte just before or just after is tested against `'-'`, `':'`,
 four bytes beside a `'-'` is a year (`text[0..4]` after
 `text[4] != '-'`).
 
+A field of a time split on `':'` is known by the split and a name
+([#389](https://github.com/kmoneil/zigvet/issues/389)). In base 10, a
+field an iterator made by `splitScalar` or `tokenizeScalar` on `':'`
+(or `splitSequence`, `splitAny`, `tokenizeSequence` or `tokenizeAny` on
+`":"`) gives, through `.?` or `orelse` (`fields.next().?`), its
+`first()`, or a local or a capture made from one
+(`if (fields.next()) |s|`), is reported where a name says time: the
+function's (`fn clock`, `fn parseTime`), the iterator's (`hms`), the
+split text's (`time_text`), or, for any field of the same split, its
+local's (`const hours = ...`) or the name it is stored in
+(`t.hour = ...`). Then every field of that split is reported, `t.second`
+with `t.hour`. The words are `time`, `timestamp`, `datetime`, `date`,
+`clock`, `hms`, `hour`, `hours`, `minute`, `minutes`, `seconds`, `secs`
+and `duration`, each a whole word of the name, split at `_` and where a
+capital follows a small letter (`timeOfDay`, `parseHMS`). A field of a
+split has no width to leave a `_` out, so one read with `parseUnsigned`
+is reported too, naming `0_5`.
+
 Not reported:
 
 - text the function checks is digits before the call, the same tokens:
@@ -158,6 +186,17 @@ Not reported:
   13-digit time and 5-digit count between `'-'`s, a bcrypt cost between
   `'$'`s, four bytes before a `':'`; and a separator tested after the
   call;
+- a field of a split on `':'` where no name says time: a position
+  (`file:line:col`), an id (`uid:seq:delivery`), LLVM's data layout spec
+  or a resolver's option (`ndots:5`), the most of such splits; `second`
+  alone, which as often counts (`first`, `second`), and `min`, as often a
+  least value; and a word that holds a time word (`timeout`, `runtime`,
+  `validate`);
+- a field of a time split on `':'` whose text the function checks is
+  digits, before the call or after it: a `for` over the text split whose
+  body calls `isDigit` (`if (c != ':' and !std.ascii.isDigit(c))`), or a
+  call passed it whose name says digits; and a field read from an
+  iterator the function did not make (a parameter), or with `rest()`;
 - a slice up to an end that a function of the file, passed the same text,
   finds by scanning digits: `reference[2..]` of
   `const reference = text[amp + 1 .. end]`, with `end` from
@@ -203,6 +242,16 @@ path:line:col: lenient: `<callee>` reads `<text>`, a year, and takes `+226` and 
 ```
 
 A year read with `parseUnsigned` names `2_26` alone.
+
+A field of a time split on `':'`:
+
+```
+path:line:col: lenient: `<callee>` reads `<text>`, a field of a time split on `:`, and takes `+9`, `0_5` and `-0` as well as digits, where it is digits alone (RFC 3339): `+9:0_5` reads as 9:05 and `-0:00` as midnight, where a reader that refuses them, as RFC 3339 has it, finds no time in the same text
+    hint: take it into a local, `v`, and check that it is digits alone first: `for (v) |c| if (!std.ascii.isDigit(c)) return error.InvalidTime;`, with an empty one refused too
+```
+
+When the text is a name (a capture, `s`), the hint checks it in place.
+With `parseUnsigned` the report names `0_5` alone, and `9:0_5` as 9:05.
 
 ## Found in real code
 
@@ -261,5 +310,18 @@ timestamps. A fake object store's date check, which reads its fields with
 between `'$'`s and a log's file names of a 13-digit time and a 5-digit
 count are not reported. Over Zig 0.17.1's standard library and the public
 projects, none.
+
+The field of a time split on `':'` came from
+[#389](https://github.com/kmoneil/zigvet/issues/389), an application's
+date reader whose ISO date was reported and whose clock, split on `':'`,
+took `+9:00` as nine o'clock. Over the application repos it reports one
+more: a tool that reads `zdump`'s `h:m:s` through an iterator named
+`hms`. A split on `':'` with no name of a time is left alone, and is
+most of them: without the name the rule would report twenty-three fields
+more (forty, with two other copies of Zig's LLVM builder), none a time:
+LLVM's data layout spec and a resolver's `ndots:5` option in Zig's
+standard library, an ack id's `uid:seq:delivery`, an editor's script
+arguments, and the `file:line:col` positions of a test runner, a
+language server and an editor. Over the public projects, none.
 
 [All rules](index.md)
