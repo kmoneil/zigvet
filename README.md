@@ -16,7 +16,7 @@ a buffered writer never flushed, tests that never run. `go vet` is the
 closest analog: not style, which `zig fmt` and the existing linters cover,
 but silent wrongness.
 
-- **Forty-one rules.** Thirty-two have found real bugs: in Zig's own standard
+- **Forty-two rules.** Thirty-two have found real bugs: in Zig's own standard
   library and compiler, in well-known open-source Zig projects, and in
   application code.
 - **Syntax only.** No build, no configuration. It reads Zig's standard
@@ -242,6 +242,7 @@ allocator copied while the original goes on allocating.
 | [remainder](docs/rules/remainder.md) | A remainder taken by hand from a floor division of a signed parameter (`t - @divFloor(t, 86400) * 86400`) | The product overflows for a `t` near the type's minimum, where `@mod` gives the answer: a panic, or undefined behavior in ReleaseFast, one odd timestamp away |
 | [parsed](docs/rules/parsed.md) | An `i64`, `isize` or `i128` from `parseInt` in a plain `-` or `+` with nothing bounding it first (`now_s - at`, `at` parsed from a header) | One of the type's two ends overflows whatever the other operand is, and the text's writer picks it: a remote panic, or a wrapped result in ReleaseFast |
 | [capped](docs/rules/capped.md) | `+`, `*` or `<<` by a constant or `@sizeOf(T)` straight on `@min(x, N)` (`2 * @min(h, 11)`, with N a number or an array's `.len`), or on a `const` set to it with no type written | `@min` types it as the narrowest unsigned integer that holds N, a `u4` for 11, so `2 *` it overflows from 8: a panic, or a wrong value in ReleaseFast; a shift drops bits in every mode |
+| [moot](docs/rules/moot.md) | A saturating `-\|` or `+\|` after an assert that rules out the case it saturates in (`x -\| 1` after `std.debug.assert(x != 0)`, or after `if (x == 0) unreachable;`) | The assert panics first in Debug and ReleaseSafe, and in ReleaseFast it is a promise the optimizer keeps by dropping the saturation: the case wraps, where the operator says 0 |
 
 ### Portability
 

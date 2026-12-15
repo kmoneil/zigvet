@@ -113,6 +113,7 @@ and the fix reports nothing.
   bounding it first, which overflows for a value the text's writer picks.
 - capped: arithmetic on `@min(x, N)` past the narrow type it gives
   (`u4` for 11).
+- moot: `x -| 1` after `assert(x != 0)`, which wraps in ReleaseFast.
 - lenient: a Content-Length read with `parseInt`, which takes `+5`.
 - opath: a directory opened without `.iterate = true`, then listed,
   synced or given new permissions, which Linux refuses.
@@ -1311,6 +1312,40 @@ pub fn weigh(histogram: *[256]u32) void {
 }
 ```
 
+### moot
+
+A saturating `x -| 1` after `std.debug.assert(x != 0)` (or `x > 0`, or
+`if (x == 0) unreachable;`), or `x +| 1` after an assert that `x` is
+below its type's maximum. The saturation is written for the case the
+assert says never comes, and loses in every build mode: in Debug and
+ReleaseSafe the assert panics first, and in ReleaseFast and ReleaseSmall
+it is a promise the optimizer keeps by dropping the saturation, so the
+case wraps (`0 -| 1` of a `u16` gives 65535).
+
+```zig
+const std = @import("std");
+
+/// An index plus one as an index.
+pub fn indexOf(found: u16) u8 {
+    std.debug.assert(found != 0);
+    return @intCast(found -| 1);
+}
+```
+
+Decide which is meant. If 0 never comes, keep the assert and write the
+plain operator, which panics on the same case in a build with safety; if
+it can, drop the assert and keep `-|`, or handle 0 with an `if`.
+
+```zig
+const std = @import("std");
+
+/// An index plus one as an index.
+pub fn indexOf(found: u16) u8 {
+    std.debug.assert(found != 0);
+    return @intCast(found - 1);
+}
+```
+
 ### lenient
 
 A Content-Length read with `parseInt` or `parseUnsigned` and no check
@@ -1668,8 +1703,6 @@ what it could read.
   as when only the files a change touched are given, is taken as reached,
   so such a run reports no unrun; a directory is read as all there is, so
   one without its test root can report a file the root reaches.
-- A clean run prints nothing. `--summary` says how many files were
-  checked.
 - Hidden files and directories, `zig-out` and `zig-pkg` are skipped.
   `--exclude <path>` skips more, named as zigvet prints paths: relative
   to the current directory. A file named outright is checked whatever its

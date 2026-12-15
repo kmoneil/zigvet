@@ -11,7 +11,7 @@ const Writer = std.Io.Writer;
 
 /// Every rule, by the one lowercase word that names it in reports and in
 /// allow comments.
-pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped };
+pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot };
 
 /// Where a value made on the stack leaves the function that made it, or,
 /// for `outer_local` and `branch_local`, the turn of the loop or the
@@ -91,6 +91,7 @@ pub const Finding = struct {
         stale: Stale,
         unset: Unset,
         skipped: Skipped,
+        moot: Moot,
         allow: Allow,
     };
 
@@ -603,6 +604,23 @@ pub const Finding = struct {
         more: usize,
     };
 
+    pub const Moot = struct {
+        /// The saturating operation, as written: `found -| 1`.
+        expression: []const u8,
+        /// Its operator: `-|`, `-|=`, `+|` or `+|=`.
+        operator: []const u8,
+        /// The test that rules its saturating case out, as written:
+        /// `found != 0` of the assert, `found == 0` of
+        /// `if (found == 0) unreachable;`.
+        condition: []const u8,
+        /// The assert's or the `if`'s line, from 1.
+        line: usize,
+        /// Whether it is `if (...) unreachable;` rather than an assert.
+        unreachable_if: bool,
+        /// Whether it saturates at its type's maximum (`+|`), not 0.
+        up: bool,
+    };
+
     pub const Skipped = struct {
         /// The call the `errdefer` makes, as written: `std.debug.print`.
         call: []const u8,
@@ -669,6 +687,7 @@ pub const Finding = struct {
             .stale => .stale,
             .unset => .unset,
             .skipped => .skipped,
+            .moot => .moot,
             .allow => null,
         };
     }
@@ -849,6 +868,7 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .stale => |s| try writeStale(w, s),
         .unset => |u| try writeUnset(w, u),
         .skipped => |s| try writeSkipped(w, s),
+        .moot => |m| try writeMoot(w, m),
         .remainder => |r| try w.print("`{s}` is `@mod({s}, {s})` by hand, and its product overflows for `{s}` near its type's minimum, where `@mod` gives the answer: a panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast", .{ r.expression, r.dividend, r.divisor, r.dividend }),
         .allow => |a| switch (a) {
             .stale => |r| try w.print("suppresses nothing: no {t} finding on the line below it", .{r}),
@@ -884,6 +904,17 @@ fn writeUnset(w: *Writer, u: Finding.Unset) Writer.Error!void {
 fn writeLent(w: *Writer, e: Finding.Escape) Writer.Error!void {
     const after = if (e.frees) " and frees it on `deinit()`: what is kept reads another path, or freed memory" else ": what is kept reads another name";
     try w.print("`{s}` is kept by `{s}` past its turn of the loop, but `{s}` writes over it on its next call to `next()`{s}", .{ e.what, e.via, e.lender, after });
+}
+
+/// moot's message: the saturating case, the test that rules it out, and
+/// what each build mode does with the two.
+fn writeMoot(w: *Writer, m: Finding.Moot) Writer.Error!void {
+    const stop = if (m.up) "its type's maximum" else "0";
+    if (m.unreachable_if) {
+        try w.print("`{s}` stops at {s}, a case `if ({s}) unreachable` on line {d} rules out: in ReleaseFast and ReleaseSmall `unreachable` is a promise the optimizer keeps by dropping the saturation, so where `{s}` was written to stop, it wraps, and in Debug and ReleaseSafe it panics first", .{ m.expression, stop, m.condition, m.line, m.operator });
+    } else {
+        try w.print("`{s}` stops at {s}, a case the assert on line {d} rules out (`{s}`): in ReleaseFast and ReleaseSmall an assert is a promise the optimizer keeps by dropping the saturation, so where `{s}` was written to stop, it wraps, and in Debug and ReleaseSafe the assert panics first", .{ m.expression, stop, m.line, m.condition, m.operator });
+    }
 }
 
 /// skipped's message: the `errdefer` a skip runs, what it calls, and what
