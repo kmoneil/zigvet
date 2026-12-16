@@ -845,6 +845,7 @@ test {
     _ = @import("skipped.zig");
     _ = @import("moot.zig");
     _ = @import("unseen.zig");
+    _ = @import("shallow.zig");
     _ = @import("leak.zig");
     _ = @import("owner.zig");
     _ = @import("refill.zig");

@@ -16,7 +16,7 @@ a buffered writer never flushed, tests that never run. `go vet` is the
 closest analog: not style, which `zig fmt` and the existing linters cover,
 but silent wrongness.
 
-- **Forty-three rules.** Thirty-two have found real bugs: in Zig's own standard
+- **Forty-four rules.** Thirty-two have found real bugs: in Zig's own standard
   library and compiler, in well-known open-source Zig projects, and in
   application code.
 - **Syntax only.** No build, no configuration. It reads Zig's standard
@@ -201,6 +201,7 @@ allocator copied while the original goes on allocating.
 | [sweep](docs/rules/sweep.md) | A loop that frees what a list holds, can fail part way, and empties the list only after it | The list still holds what was freed |
 | [unlock](docs/rules/unlock.md) | A lock taken, then something that can fail before the unlock, with no `defer` | The lock stays held, and the next `lock` waits for good |
 | [leak](docs/rules/leak.md) | A local released later in its block, by hand or by a `defer` or `errdefer` written there, with something that can fail between | The release never runs |
+| [shallow](docs/rules/shallow.md) | `errdefer gpa.destroy(p)`, then `p.* = try f(gpa, ...)` (or `p.x = ...`), a fill given the same allocator, then a step that can fail before any `errdefer` that releases what `p` holds | The errdefer frees the box `create` made, not what the fill put in it: when the later step fails, everything the value owns leaks |
 | [unclosed](docs/rules/unclosed.md) | A file or directory opened into a local and never closed, returned, stored or handed to a call (`const file = try dir.openFile(io, name, .{});` in a loop) | Each call leaks a descriptor, and once enough are open an open somewhere else fails with `error.ProcessFdQuotaExceeded` |
 | [stale](docs/rules/stale.md) | An `ArenaAllocator` or `FixedBufferAllocator` copied by value, then allocated from through the original (`.{ .arena = arena, .keys = try keysOf(a) }` with `a` from `arena.allocator()`) | The copy never learns of it: freeing the copy leaks an arena's new buffer, and a fixed buffer allocator's copy hands out the same bytes again |
 | [orphan](docs/rules/orphan.md) | An allocation made in the arguments of a call that can fail (`try list.append(gpa, try gpa.dupe(u8, s))`), or in an initializer with a failure after it (`.{ .a = try gpa.dupe(u8, x), .b = try gpa.dupe(u8, y) }`) | When what follows fails nothing has a name for it, and an `errdefer` after the initializer never runs: the copy leaks, and a thread spawned that way is left neither joined nor detached |

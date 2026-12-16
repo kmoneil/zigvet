@@ -1,0 +1,342 @@
+//! Rule forty-four, shallow: an `errdefer` that destroys a box made with
+//! `create`, armed while something filled into the box with the same
+//! allocator can still be left behind by a later failure.
+//!
+//!     const t = try gpa.create(Tree);
+//!     errdefer gpa.destroy(t);
+//!     t.* = try Tree.build(gpa);
+//!     try check(gpa); // fails: the errdefer frees the box, not t's arena
+//!
+//! `gpa.destroy(t)` frees the memory `create` made for the `Tree`, and only
+//! that: what `Tree.build` allocated and put in it, an arena, a list, a
+//! copied name, is reached only through the box. When `check` fails, the
+//! errdefer runs, the box is freed, and everything the value owns leaks.
+//! It compiles clean in every build mode and goes wrong only when the step
+//! after the fill fails, the path tests seldom take; the debugging
+//! allocator says "leaked" only in a test that makes that step fail
+//! (#396). The fix is an `errdefer` that releases what the value holds,
+//! right after the fill (`errdefer t.deinit();`): errdefers run in reverse,
+//! so it runs before the destroy.
+//!
+//! What is reported is a statement of a block, after `errdefer A.destroy(p)`
+//! or `errdefer A.free(p)` in it, with `p` a name, and after a statement
+//! there that fills the box or a field of it, `p.* = try f(...)` or `p.x =
+//! try f(...)`, where the call is given the same allocator `A`, as an
+//! argument (`Tree.build(gpa)`) or as what it is called on (`gpa.dupe(u8,
+//! name)`): the first point after the fill, in the block, that makes the
+//! function fail, a `try` or a `return error.X`. A fill given the allocator
+//! nearly always owns memory from it. The report is on what fails, and
+//! when a `defer` or `errdefer` naming `p` is written after it, the hint
+//! says to move that up (Roc's checker, which arms `errdefer
+//! checker.deinit();` only after a loop of steps that can fail).
+//!
+//! Not reported: a `defer` or `errdefer` between the box's and the failure
+//! that names `p` (`errdefer t.deinit();`, `errdefer gpa.free(p.name)`),
+//! which releases what it holds; a fill not given the allocator, or not
+//! under `try`; an allocator with `arena` in its name, which frees all it
+//! made at once; and code in a `test` block, where a failure ends the
+//! test.
+
+const std = @import("std");
+const Ast = std.zig.Ast;
+const Node = Ast.Node;
+const Allocator = std.mem.Allocator;
+
+const expect = @import("expect.zig");
+const kept = @import("kept.zig");
+const report = @import("report.zig");
+const Finding = report.Finding;
+const types = @import("types.zig");
+const Types = types.Types;
+const unlock = @import("unlock.zig");
+
+/// Appends a finding for every failure that leaves what was filled into a
+/// box behind, with only the box freed. Everything is allocated with
+/// `arena`.
+pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    var parents: ?[]const Node.OptionalIndex = null;
+    for (0..tree.nodes.len) |i| {
+        const block: Node.Index = @fromBackingInt(@intCast(i));
+        var buffer: [2]Node.Index = undefined;
+        const statements = tree.blockStatements(&buffer, block) orelse continue;
+        for (statements, 0..) |statement, at| {
+            const box = boxRelease(tree, statement) orelse continue;
+            const fill = filled(tree, statements[at + 1 ..], box) orelse continue;
+            if (parents == null) parents = (try Types.init(arena, tree)).parents;
+            if (unlock.inTest(tree, parents.?, statement)) continue;
+            const after = statements[at + 1 + fill.at + 1 ..];
+            const point, const failing = try failsAfter(arena, tree, parents.?, after, box) orelse continue;
+            try findings.append(arena, .{
+                .offset = tree.tokenStart(tree.firstToken(point)),
+                .hint = try hintFor(arena, tree, after[failing + 1 ..], box, fill),
+                .detail = .{ .shallow = .{
+                    .box = box.name,
+                    .release = tree.getNodeSource(box.call),
+                    .fill = tree.getNodeSource(fill.function),
+                    .place = tree.getNodeSource(fill.place),
+                    .fails = try kept.failureText(arena, tree, parents.?, point),
+                } },
+            });
+        }
+    }
+}
+
+/// An `errdefer A.destroy(p)` or `errdefer A.free(p)`: the call, the
+/// allocator `A` and the name `p`.
+const Box = struct { call: Node.Index, allocator: Node.Index, name: []const u8 };
+
+/// `statement` as `Box` reads it, with an allocator that is not an arena.
+fn boxRelease(tree: *const Ast, statement: Node.Index) ?Box {
+    if (tree.nodeTag(statement) != .@"errdefer") return null;
+    const deferred = tree.nodeData(statement).node;
+    var buffer: [1]Node.Index = undefined;
+    const call = tree.fullCall(&buffer, deferred) orelse return null;
+    if (call.ast.params.len != 1 or tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
+    const allocator, const method = tree.nodeData(call.ast.fn_expr).node_and_token;
+    const name = tree.tokenSlice(method);
+    if (!std.mem.eql(u8, name, "destroy") and !std.mem.eql(u8, name, "free")) return null;
+    if (std.ascii.findIgnoreCase(tree.getNodeSource(allocator), "arena") != null) return null;
+    const operand = call.ast.params[0];
+    if (tree.nodeTag(operand) != .identifier) return null;
+    return .{ .call = deferred, .allocator = allocator, .name = tree.tokenSlice(tree.nodeMainToken(operand)) };
+}
+
+/// The first of `statements` that fills `box`, or a field of it, with what
+/// a call given its allocator makes: `p.* = try f(..., A, ...)` or `p.x =
+/// try f(..., A, ...)`. Null when a `defer` or `errdefer` naming `p` comes first.
+/// A fill: its statement's place, the function it calls, and the place it
+/// stores to, `p.*` or a field of `p`.
+const Fill = struct { at: usize, function: Node.Index, place: Node.Index };
+
+fn filled(tree: *const Ast, statements: []const Node.Index, box: Box) ?Fill {
+    for (statements, 0..) |statement, at| {
+        if (releases(tree, statement, box.name)) return null;
+        if (tree.nodeTag(statement) != .assign) continue;
+        const place, const value = tree.nodeData(statement).node_and_node;
+        if (!intoBox(tree, place, box.name) or tree.nodeTag(value) != .@"try") continue;
+        var buffer: [1]Node.Index = undefined;
+        const call = tree.fullCall(&buffer, tree.nodeData(value).node) orelse continue;
+        if (givenAllocator(tree, call, box.allocator)) return .{ .at = at, .function = call.ast.fn_expr, .place = place };
+    }
+    return null;
+}
+
+/// Whether `place` is `p.*` or a field of `p`, with `p` named `name`.
+fn intoBox(tree: *const Ast, place: Node.Index, name: []const u8) bool {
+    return switch (tree.nodeTag(place)) {
+        .deref => isName(tree, tree.nodeData(place).node, name),
+        .field_access => isName(tree, tree.nodeData(place).node_and_token[0], name),
+        else => false,
+    };
+}
+
+/// Whether `call` is given `allocator`, the same tokens, as an argument or
+/// as what it is called on.
+fn givenAllocator(tree: *const Ast, call: Ast.full.Call, allocator: Node.Index) bool {
+    for (call.ast.params) |arg| if (sameTokens(tree, arg, allocator)) return true;
+    if (tree.nodeTag(call.ast.fn_expr) != .field_access) return false;
+    return sameTokens(tree, tree.nodeData(call.ast.fn_expr).node_and_token[0], allocator);
+}
+
+/// The first point in `statements` that makes the function fail, before
+/// any `defer` or `errdefer` that names the box, and the place of the
+/// statement it is in.
+fn failsAfter(arena: Allocator, tree: *const Ast, parents: []const Node.OptionalIndex, statements: []const Node.Index, box: Box) Allocator.Error!?struct { Node.Index, usize } {
+    for (statements, 0..) |statement, at| {
+        if (releases(tree, statement, box.name)) return null;
+        if (try kept.failure(arena, tree, parents, statement, tree.firstToken(statement) - 1)) |point| return .{ point, at };
+    }
+    return null;
+}
+
+/// What to do about `box`, with `later` the statements after the one that
+/// fails: move up a `defer` or `errdefer` written there that names it, or
+/// write one right after the fill.
+fn hintFor(arena: Allocator, tree: *const Ast, later: []const Node.Index, box: Box, fill: Fill) Allocator.Error![]const u8 {
+    for (later) |statement| {
+        if (!releases(tree, statement, box.name)) continue;
+        return arena.print("move `{s};` up to right after the fill, so a failure before it cannot skip it", .{tree.getNodeSource(statement)});
+    }
+    const holder = if (tree.nodeTag(fill.place) == .deref) box.name else tree.getNodeSource(fill.place);
+    return arena.print("release what it holds in an `errdefer` right after the fill (`errdefer {s}.deinit();`), which runs before `{s}`", .{ holder, tree.getNodeSource(box.call) });
+}
+
+/// Whether `statement` is a `defer` or `errdefer` whose expression names
+/// `name`.
+fn releases(tree: *const Ast, statement: Node.Index, name: []const u8) bool {
+    switch (tree.nodeTag(statement)) {
+        .@"defer", .@"errdefer" => {},
+        else => return false,
+    }
+    const deferred = tree.nodeData(statement).node;
+    for (tree.firstToken(deferred)..tree.lastToken(deferred) + 1) |token| {
+        if (tree.tokenTag(@intCast(token)) == .identifier and std.mem.eql(u8, tree.tokenSlice(@intCast(token)), name)) return true;
+    }
+    return false;
+}
+
+fn isName(tree: *const Ast, node: Node.Index, name: []const u8) bool {
+    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
+}
+
+/// Whether `a` and `b` are the same tokens.
+fn sameTokens(tree: *const Ast, a: Node.Index, b: Node.Index) bool {
+    const a_first = tree.firstToken(a);
+    const b_first = tree.firstToken(b);
+    const len = tree.lastToken(a) - a_first;
+    if (tree.lastToken(b) - b_first != len) return false;
+    for (0..len + 1) |k| {
+        const x: Ast.TokenIndex = @intCast(a_first + k);
+        const y: Ast.TokenIndex = @intCast(b_first + k);
+        if (tree.tokenTag(x) != tree.tokenTag(y)) return false;
+        if (!std.mem.eql(u8, tree.tokenSlice(x), tree.tokenSlice(y))) return false;
+    }
+    return true;
+}
+
+/// Runs the rule over `source` and compares one line per finding,
+/// `line:col box <- fill into place, fails`, in source order, with `move it up` when
+/// the hint says to move a release written too late.
+fn expectShallow(source: [:0]const u8, expected: []const u8) !void {
+    const gpa = std.testing.allocator;
+    var tree = try Ast.parse(gpa, source, .{});
+    defer tree.deinit(gpa);
+    try std.testing.expectEqual(0, tree.errors.len);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var findings: std.ArrayList(Finding) = .empty;
+    try check(arena_state.allocator(), &tree, &findings);
+    std.mem.sort(Finding, findings.items, {}, struct {
+        fn before(_: void, a: Finding, b: Finding) bool {
+            return a.offset < b.offset;
+        }
+    }.before);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for (findings.items) |finding| {
+        const loc = report.location(source, finding.offset);
+        const s = finding.detail.shallow;
+        try out.writer.print("{d}:{d} {s} <- {s} into {s}, {s}{s}\n", .{ loc.line + 1, loc.column + 1, s.box, s.fill, s.place, s.fails, if (std.mem.startsWith(u8, finding.hint, "move")) ", move it up" else "" });
+    }
+    try expect.findings(@src(), expected, out.written());
+}
+
+test "a failure after a fill given the allocator, with only the box freed (#396)" {
+    try expectShallow(
+        \\fn make(gpa: Allocator) !*Tree {
+        \\    const t = try gpa.create(Tree);
+        \\    {
+        \\        errdefer gpa.destroy(t);
+        \\        t.* = try Tree.build(gpa);
+        \\        try check(gpa);
+        \\    }
+        \\    return t;
+        \\}
+        \\fn flat(self: *App, s: []const u8) !*[]u8 {
+        \\    const p = try self.gpa.create([]u8);
+        \\    errdefer self.gpa.destroy(p);
+        \\    p.* = try self.gpa.dupe(u8, s);
+        \\    if (s.len == 0) return error.Empty;
+        \\    return p;
+        \\}
+        \\fn later(gpa: Allocator, list: *List) !void {
+        \\    const t = try gpa.create(Tree);
+        \\    errdefer gpa.destroy(t);
+        \\    t.* = try Tree.init(gpa, 4);
+        \\    log("made");
+        \\    try list.append(gpa, t);
+        \\}
+        \\fn named(gpa: Allocator, s: []const u8) !*Node {
+        \\    const node = try gpa.create(Node);
+        \\    errdefer gpa.destroy(node);
+        \\    node.name = try gpa.dupe(u8, s);
+        \\    try node.children.ensureTotalCapacity(gpa, 4);
+        \\    return node;
+        \\}
+        \\fn tooLate(gpa: Allocator) !*Tree {
+        \\    const t = try gpa.create(Tree);
+        \\    errdefer gpa.destroy(t);
+        \\    t.* = try Tree.build(gpa);
+        \\    try t.add(1);
+        \\    errdefer t.deinit();
+        \\    try check(gpa);
+        \\    return t;
+        \\}
+    ,
+        \\6:9 t <- Tree.build into t.*, check fails
+        \\14:21 p <- self.gpa.dupe into p.*, it returns error.Empty
+        \\22:5 t <- Tree.init into t.*, list.append fails
+        \\28:5 node <- gpa.dupe into node.name, node.children.ensureTotalCapacity fails
+        \\35:5 t <- Tree.build into t.*, t.add fails, move it up
+        \\
+    );
+}
+
+test "not reported: released after the fill, nothing fails after it, another allocator, an arena, a test" {
+    try expectShallow(
+        \\fn fixed(gpa: Allocator) !*Tree {
+        \\    const t = try gpa.create(Tree);
+        \\    errdefer gpa.destroy(t);
+        \\    t.* = try Tree.build(gpa);
+        \\    errdefer t.deinit();
+        \\    try check(gpa);
+        \\    return t;
+        \\}
+        \\fn last(gpa: Allocator) !*Tree {
+        \\    const t = try gpa.create(Tree);
+        \\    errdefer gpa.destroy(t);
+        \\    t.* = try Tree.build(gpa);
+        \\    return t;
+        \\}
+        \\fn other(gpa: Allocator, arena: Allocator) !*Tree {
+        \\    const t = try gpa.create(Tree);
+        \\    errdefer gpa.destroy(t);
+        \\    t.* = try Tree.build(arena);
+        \\    try check(gpa);
+        \\    return t;
+        \\}
+        \\fn arenaBox(arena: Allocator) !*Tree {
+        \\    const t = try arena.create(Tree);
+        \\    errdefer arena.destroy(t);
+        \\    t.* = try Tree.build(arena);
+        \\    try check(arena);
+        \\    return t;
+        \\}
+        \\fn plain(gpa: Allocator) !*Tree {
+        \\    const t = try gpa.create(Tree);
+        \\    errdefer gpa.destroy(t);
+        \\    t.* = Tree.empty(gpa);
+        \\    try check(gpa);
+        \\    return t;
+        \\}
+        \\fn field(gpa: Allocator) !*Tree {
+        \\    const t = try gpa.create(Tree);
+        \\    errdefer gpa.destroy(t);
+        \\    t.* = try Tree.build(gpa);
+        \\    errdefer gpa.free(t.name);
+        \\    try check(gpa);
+        \\    return t;
+        \\}
+        \\fn namedFreed(gpa: Allocator, s: []const u8) !*Node {
+        \\    const node = try gpa.create(Node);
+        \\    errdefer gpa.destroy(node);
+        \\    node.name = try gpa.dupe(u8, s);
+        \\    errdefer gpa.free(node.name);
+        \\    try node.children.ensureTotalCapacity(gpa, 4);
+        \\    return node;
+        \\}
+        \\fn local(gpa: Allocator, other: *Tree) !*Tree {
+        \\    const t = try gpa.create(Tree);
+        \\    errdefer gpa.destroy(t);
+        \\    other.* = try Tree.build(gpa);
+        \\    try check(gpa);
+        \\    return t;
+        \\}
+        \\test "a failure ends the test" {
+        \\    const t = try gpa.create(Tree);
+        \\    errdefer gpa.destroy(t);
+        \\    t.* = try Tree.build(gpa);
+        \\    try check(gpa);
+        \\}
+    , "");
+}

@@ -5,8 +5,8 @@ description: Finds Zig code that compiles clean in every build mode and is still
 
 # zigvet: Zig that compiles and is wrong
 
-zigvet reads Zig source with the compiler's own parser, with no build and
-no configuration, and reports code the compiler accepts in every build
+zigvet reads Zig source with the compiler's own parser, with no build or
+configuration, and reports code the compiler accepts in every build
 mode that is almost certainly a bug. It reads Zig's standard library and
 compiler in under a second, so run it after every change.
 
@@ -34,8 +34,7 @@ until it is silent. Fix the bug the finding names, not the shape the rule
 saw: code moved about until the report goes away still has the bug.
 
 `--summary` ends the run with a line on stderr saying how many files were
-checked and what each rule found, which tells a clean run over 300 files
-from one over 3.
+checked and what each rule found.
 
 ## The rules
 
@@ -72,6 +71,7 @@ and the fix reports nothing.
   with no `defer`.
 - leak: a local released by hand later, with something that can fail in
   between and no `defer`.
+- shallow: an errdefer that frees a box, not what a fill put in it.
 - unclosed: a file or directory opened, never closed.
 - stale: an `ArenaAllocator` or `FixedBufferAllocator` copied by value,
   then allocated from through the original.
@@ -669,6 +669,38 @@ fn insert(conn: *Conn, rows: []const Row) !void {
     var stmt = try conn.prepare("insert into t values (?)");
     defer stmt.finalize();
     for (rows) |row| try stmt.bind(row);
+}
+```
+
+### shallow
+
+`errdefer gpa.destroy(p)` (or `free`), then `p.* = try f(gpa, ...)` (or
+`p.x = ...`), a fill given the same allocator, then a step that can fail. The errdefer
+frees the box `create` made, not what the fill put in it, so on that
+failure everything the value owns leaks.
+
+```zig
+fn make(gpa: Allocator, name: []const u8) !*Tree {
+    const t = try gpa.create(Tree);
+    errdefer gpa.destroy(t);
+    t.* = try Tree.build(gpa);
+    try t.rename(name);
+    return t;
+}
+```
+
+Release what it holds in an `errdefer` right after the fill. Errdefers
+run in reverse, so it runs before the destroy. If one is written already
+but after the step that can fail, move it up.
+
+```zig
+fn make(gpa: Allocator, name: []const u8) !*Tree {
+    const t = try gpa.create(Tree);
+    errdefer gpa.destroy(t);
+    t.* = try Tree.build(gpa);
+    errdefer t.deinit();
+    try t.rename(name);
+    return t;
 }
 ```
 
