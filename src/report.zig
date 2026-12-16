@@ -11,7 +11,7 @@ const Writer = std.Io.Writer;
 
 /// Every rule, by the one lowercase word that names it in reports and in
 /// allow comments.
-pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot };
+pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot, unseen };
 
 /// Where a value made on the stack leaves the function that made it, or,
 /// for `outer_local` and `branch_local`, the turn of the loop or the
@@ -92,6 +92,7 @@ pub const Finding = struct {
         unset: Unset,
         skipped: Skipped,
         moot: Moot,
+        unseen: Unseen,
         allow: Allow,
     };
 
@@ -624,6 +625,19 @@ pub const Finding = struct {
         up: bool,
     };
 
+    pub const Unseen = struct {
+        /// What is reported, as written: the `@hasDecl`, or a call of the
+        /// generic function it is in.
+        call: []const u8,
+        /// The declaration it names, which is not `pub`.
+        name: []const u8,
+        /// The declaration's line, from 1.
+        line: usize,
+        /// For a call of a generic function: the `@hasDecl` in it, as
+        /// written, and its line.
+        through: ?struct { check: []const u8, line: usize },
+    };
+
     pub const Skipped = struct {
         /// The call the `errdefer` makes, as written: `std.debug.print`.
         call: []const u8,
@@ -691,6 +705,7 @@ pub const Finding = struct {
             .unset => .unset,
             .skipped => .skipped,
             .moot => .moot,
+            .unseen => .unseen,
             .allow => null,
         };
     }
@@ -878,6 +893,7 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .unset => |u| try writeUnset(w, u),
         .skipped => |s| try writeSkipped(w, s),
         .moot => |m| try writeMoot(w, m),
+        .unseen => |u| try writeUnseen(w, u),
         .remainder => |r| try w.print("`{s}` is `@mod({s}, {s})` by hand, and its product overflows for `{s}` near its type's minimum, where `@mod` gives the answer: a panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast", .{ r.expression, r.dividend, r.divisor, r.dividend }),
         .allow => |a| switch (a) {
             .stale => |r| try w.print("suppresses nothing: no {t} finding on the line below it", .{r}),
@@ -924,6 +940,16 @@ fn writeMoot(w: *Writer, m: Finding.Moot) Writer.Error!void {
     } else {
         try w.print("`{s}` stops at {s}, a case the assert on line {d} rules out (`{s}`): in ReleaseFast and ReleaseSmall an assert is a promise the optimizer keeps by dropping the saturation, so where `{s}` was written to stop, it wraps, and in Debug and ReleaseSafe the assert panics first", .{ m.expression, stop, m.line, m.condition, m.operator });
     }
+}
+
+/// unseen's message: the `@hasDecl` that is always false, and why.
+fn writeUnseen(w: *Writer, u: Finding.Unseen) Writer.Error!void {
+    if (u.through) |through| {
+        try w.print("`{s}` makes `{s}` on line {d} always false: ", .{ u.call, through.check, through.line });
+    } else {
+        try w.print("`{s}` is always false: ", .{u.call});
+    }
+    try w.print("`{s}` on line {d} is not `pub`, and `@hasDecl` sees only `pub` declarations, in its own file too, so what it guards never runs", .{ u.name, u.line });
 }
 
 /// skipped's message: the `errdefer` a skip runs, what it calls, and what

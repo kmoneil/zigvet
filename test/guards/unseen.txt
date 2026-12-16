@@ -1,0 +1,32 @@
+# unseen's guards: each what keeps a report out, and the edit that takes it
+# away. Run with scripts/guardcheck.sh; with any one of them gone, a test
+# must fail.
+file src/unseen.zig
+
+== a pub declaration is seen
+-        return if (visib == null) name_token else null;
++        return if (visib == null or true) name_token else null;
+
+== only the declaration the @hasDecl names
+-        if (!std.mem.eql(u8, tree.tokenSlice(name_token), name)) continue;
++        if (false and !std.mem.eql(u8, tree.tokenSlice(name_token), name)) continue;
+
+== a check that the declaration is private
+-        if (checked(t.?, node)) continue;
++        if (false and checked(t.?, node)) continue;
+
+== only an assert or an expect is a check
+-            return std.mem.eql(u8, name, "assert") or std.mem.startsWith(u8, name, "expect");
++            return name.len > 0;
+
+== only a call of the generic the @hasDecl is in
+-        if (callee != fn_decl or param < offset or param - offset >= call.ast.params.len) continue;
++        if ((false and callee != fn_decl) or param < offset or param - offset >= call.ast.params.len) continue;
+
+== a @hasDecl the compiler answers with a @compileError
+-            return compileError(tree, branch);
++            return compileError(tree, branch) and false;
+
+== a `!` picks the branch for false
+-        .bool_not => negated = !negated,
++        .bool_not => negated = false,
