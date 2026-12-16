@@ -72,10 +72,14 @@ offset into a slice that can be longer than its type counts:
 
 For a call's argument, also where the function takes `x` alone for a
 length: as a slice's start or end (`buf[0..len]`), or as an argument of a
-call that is not declared narrow (`hsd.slice(len)`). And only where the
-call may widen the sum: a function the file declares, whose parameter is
-declared wider than `x` (`fn ensure(amt: usize)`), or a call the file
-does not declare (`hsd.ensure`, of a type from another file).
+call that is not declared narrow (`hsd.slice(len)`), but not a test's
+`expect...`, which only compares it. And only where the call may widen
+the sum: a function whose parameter is declared wider than `x`
+(`fn ensure(amt: usize)`), or a call nothing shows (`hsd.ensure`, of a
+type from the standard library). A function is read where it is
+declared: in the file, or in another file checked in the same run,
+reached through the constants that import it (`table.parse(...)`) or as
+a method of a type the receiver is declared with (`d: *Decoder`).
 
 Not reported:
 
@@ -91,7 +95,11 @@ Not reported:
   first. So `try ensure(len + 2 + 1);` alone in its function is not
   reported, while the same call beside `buf[0..len]` is;
 - a parameter declared no wider than `x`, or `anytype`, where the sum is
-  narrow by design;
+  narrow by design, in this file or another checked with it
+  (`table.parse(data, held + 2)` with `count: u16`;
+  [#395](https://github.com/kmoneil/zigvet/issues/395));
+- a function of a file imported by path that is not among those checked,
+  whose parameter cannot be read: the rule misses rather than reports;
 - a call given `x`'s type as an argument, generic over it
   (`r.intRangeLessThan(u8, index + 1, count)`), but for an allocation
   (`gpa.alloc(u8, len + 1)`), whose type is what it allocates;

@@ -40,6 +40,13 @@
 //! Not a parameter declared no wider, a call generic over `x`'s type
 //! (`intRangeLessThan(u8, x + 1, n)`), or a sum the function also gives a
 //! narrow parameter, where it must fit anyway.
+//!
+//! A function another file checked in the same run declares is read there
+//! (#395): `table.parse(data, held + 2)` with `count: u16` in table.zig is
+//! narrow by design. One of a file imported by path that is not among
+//! those checked cannot be read, and is left: the rule misses rather than
+//! reports. Nor is `x` a length where a test's `expect...` takes it alone,
+//! which only compares it.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -52,12 +59,14 @@ const report = @import("report.zig");
 const Finding = report.Finding;
 const types = @import("types.zig");
 const Types = types.Types;
+const unrun = @import("unrun.zig");
 
 /// Appends a finding for every narrow sum or product of a constant that
-/// slices, indexes or is passed to a wider parameter. Everything is
-/// allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var r: Rule = .{ .arena = arena, .tree = tree, .findings = findings };
+/// slices, indexes or is passed to a wider parameter, reading a function
+/// another file declares in `elsewhere` when the run has one. Everything
+/// is allocated with `arena`.
+pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding), elsewhere: ?Elsewhere) Allocator.Error!void {
+    var r: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .elsewhere = elsewhere };
     var candidates: std.ArrayList(Node.Index) = .empty;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
@@ -92,6 +101,7 @@ const Rule = struct {
     arena: Allocator,
     tree: *const Ast,
     findings: *std.ArrayList(Finding),
+    elsewhere: ?Elsewhere,
     /// Made at the first candidate, as most files have none.
     types: ?Types = null,
 
@@ -108,6 +118,7 @@ const Rule = struct {
             const x, const k = withConstant(tree, candidate) orelse continue;
             if (r.types == null) r.types = try .init(r.arena, tree);
             const t = r.types.?;
+            const c: Calls = .{ .t = t, .arena = r.arena, .elsewhere = r.elsewhere };
             const narrow = narrowType(t, x) orelse continue;
             if (narrow.bits >= 32) continue;
             const function = enclosingFn(tree, t.parents, candidate) orelse continue;
@@ -116,7 +127,7 @@ const Rule = struct {
             const top, const constant = chain(tree, t.parents, candidate, k);
             const into: Finding.Narrow.Into, const target = switch (site) {
                 .index => if (uses.offset != null) .{ .index, "usize" } else continue,
-                .argument => |a| argument(t, function, a.call, a.index, top, x, narrow, uses) orelse continue,
+                .argument => |a| try argument(c, function, a.call, a.index, top, x, narrow, uses) orelse continue,
             };
             try r.findings.append(r.arena, .{
                 .offset = tree.tokenStart(tree.firstToken(top)),
@@ -133,35 +144,40 @@ const Rule = struct {
     }
 };
 
+/// What the rule reads a call's parameters with: the file's types, and
+/// what the other files checked declare, when the run has them.
+const Calls = struct {
+    t: Types,
+    arena: Allocator,
+    elsewhere: ?Elsewhere,
+};
+
 /// Where `sum`, passed as argument `index` of `call` with `x` its narrow
 /// operand, is widened, and the type it is widened to: a parameter of a
-/// function the file declares, declared wider than `x`; or an argument of
-/// a call the file does not declare. Either only where the function also
-/// takes `x` itself for a length or an offset, which says it ranges over
-/// its whole type (`uses.offset`, `lengthUse`). Null for a parameter the
-/// file declares no wider, a call generic over `x`'s type
-/// (`intRangeLessThan(u8, x + 1, n)`), a sum the function also passes to a
-/// parameter declared no wider, which keeps it narrow by design (`indent +
-/// 4` to the function's own `indent: u8`), or nothing that says `x` is a
-/// length.
-fn argument(t: Types, function: Node.Index, call_node: Node.Index, index: usize, sum: Node.Index, x: Node.Index, narrow: Width, uses: Uses) ?struct { Finding.Narrow.Into, []const u8 } {
-    const tree = t.tree;
+/// function the file or another file checked declares, declared wider than
+/// `x`; or an argument of a call nothing shows. Either only where the
+/// function also takes `x` itself for a length or an offset, which says it
+/// ranges over its whole type (`uses.offset`, `lengthUse`). Null for a
+/// parameter declared no wider, a function of a file that is not checked,
+/// a call generic over `x`'s type (`intRangeLessThan(u8, x + 1, n)`), a sum
+/// the function also passes to a parameter declared no wider, which keeps
+/// it narrow by design (`indent + 4` to the function's own `indent: u8`),
+/// or nothing that says `x` is a length.
+fn argument(c: Calls, function: Node.Index, call_node: Node.Index, index: usize, sum: Node.Index, x: Node.Index, narrow: Width, uses: Uses) Allocator.Error!?struct { Finding.Narrow.Into, []const u8 } {
+    const tree = c.t.tree;
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, call_node).?;
     if (takesType(tree, call, narrow.name)) return null;
     const callee = tree.getNodeSource(call.ast.fn_expr);
-    var parameter: ?struct { name: []const u8, type: Node.Index } = null;
-    if (parameterOf(t, call, index)) |resolved| {
-        const param = resolved orelse return null;
-        const type_expr = param.type_expr orelse return null;
-        if (!wider(tree, type_expr, narrow.bits)) return null;
-        parameter = .{ .name = if (param.name_token) |token| tree.tokenSlice(token) else "_", .type = type_expr };
-    }
-    if (keptNarrow(t, function, sum, narrow.bits)) return null;
-    const use = tree.getNodeSource(uses.offset orelse lengthUse(t, function, x, narrow) orelse return null);
+    const parameter: ?Declared = switch (try parameterOf(c, call, index)) {
+        .unknown => null,
+        .other => return null,
+        .declared => |declared| if (declared.bits > narrow.bits) declared else return null,
+    };
+    if (try keptNarrow(c, function, sum, narrow.bits)) return null;
+    const use = tree.getNodeSource(uses.offset orelse try lengthUse(c, function, x, narrow) orelse return null);
     const p = parameter orelse return .{ .{ .argument = .{ .callee = callee, .use = use } }, "usize" };
-    const type_name = tree.getNodeSource(p.type);
-    return .{ .{ .parameter = .{ .function = callee, .name = p.name, .type = type_name, .use = use } }, type_name };
+    return .{ .{ .parameter = .{ .function = callee, .name = p.name, .type = p.type, .use = use } }, p.type };
 }
 
 /// Whether `call` is given the type `name` as an argument, as a generic
@@ -178,11 +194,11 @@ fn takesType(tree: *const Ast, call: Ast.full.Call, name: []const u8) bool {
     return false;
 }
 
-/// Whether `function` passes `sum`, the same tokens, to a parameter the
-/// file declares no wider than `bits`: there it must fit the narrow type
+/// Whether `function` passes `sum`, the same tokens, to a parameter
+/// declared no wider than `bits`: there it must fit the narrow type
 /// anyway, so widening one use of it fixes nothing.
-fn keptNarrow(t: Types, function: Node.Index, sum: Node.Index, bits: u16) bool {
-    const tree = t.tree;
+fn keptNarrow(c: Calls, function: Node.Index, sum: Node.Index, bits: u16) Allocator.Error!bool {
+    const tree = c.t.tree;
     const first = tree.firstToken(function);
     const last = tree.lastToken(function);
     for (0..tree.nodes.len) |i| {
@@ -197,50 +213,81 @@ fn keptNarrow(t: Types, function: Node.Index, sum: Node.Index, bits: u16) bool {
         const call = tree.fullCall(&buffer, node).?;
         for (call.ast.params, 0..) |arg, index| {
             if (!sameTokens(tree, ints.unparen(tree, arg), sum)) continue;
-            if (widens(t, call, index, bits) == .narrow) return true;
+            if (try widens(c, call, index, bits) == .narrow) return true;
         }
     }
     return false;
 }
 
-/// The parameter argument `index` of `call` is given to, when `call` names
-/// a function the file declares (`Types.callee`), a method's receiver
-/// counted; null within when it has no such parameter, and null for a
-/// call the file does not declare.
-fn parameterOf(t: Types, call: Ast.full.Call, index: usize) ??Ast.full.FnProto.Param {
+/// What takes an argument of a call, as far as the files show.
+const Parameter = union(enum) {
+    /// Nothing shows the function: one of the standard library, or a
+    /// method of a type the file does not write.
+    unknown,
+    /// No parameter of an unsigned integer type: none at that place,
+    /// `anytype` or another type, or a function of a file imported by
+    /// path that is not checked, which cannot be read.
+    other,
+    /// A parameter declared an unsigned integer type.
+    declared: Declared,
+};
+
+/// A parameter declared an unsigned integer type: its name and type as
+/// written, and that type's bits, `usize` taken as 64.
+const Declared = struct { name: []const u8, type: []const u8, bits: u16 };
+
+/// The parameter argument `index` of `call` is given to, a method's
+/// receiver counted: of a function the file declares (`Types.callee`), or
+/// of one another file checked declares (`Elsewhere`).
+fn parameterOf(c: Calls, call: Ast.full.Call, index: usize) Allocator.Error!Parameter {
+    const t = c.t;
     const tree = t.tree;
-    const fn_decl, const offset = t.callee(call.ast.fn_expr) orelse return null;
+    const fn_decl, const offset = t.callee(call.ast.fn_expr) orelse {
+        const e = c.elsewhere orelse return .unknown;
+        return e.parameter(c.arena, t, call.ast.fn_expr, index);
+    };
     var buffer: [1]Node.Index = undefined;
     const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
     var params = proto.iterate(tree);
     var i: usize = 0;
     while (params.next()) |param| : (i += 1) {
-        if (i == index + offset) return param;
+        if (i == index + offset) return declaredAs(tree, param);
     }
-    return @as(?Ast.full.FnProto.Param, null);
+    return .other;
+}
+
+/// `param` as `Parameter` reads it.
+fn declaredAs(tree: *const Ast, param: Ast.full.FnProto.Param) Parameter {
+    const type_expr = param.type_expr orelse return .other;
+    return .{ .declared = .{
+        .name = if (param.name_token) |token| tree.tokenSlice(token) else "_",
+        .type = tree.getNodeSource(type_expr),
+        .bits = widthOf(tree, type_expr) orelse return .other,
+    } };
 }
 
 /// Where `function` uses `x`, the same tokens, alone as a length or an
 /// offset: a slice's start or end (`buf[0..len]`), or an argument of a
-/// call, to a parameter declared wider, or to a call the file does not
-/// declare (`hsd.slice(len)`) and that is not generic over `x`'s type.
-fn lengthUse(t: Types, function: Node.Index, x: Node.Index, narrow: Width) ?Node.Index {
-    const tree = t.tree;
+/// call, to a parameter declared wider, or to a call nothing shows
+/// (`hsd.slice(len)`) that is not generic over `x`'s type.
+fn lengthUse(c: Calls, function: Node.Index, x: Node.Index, narrow: Width) Allocator.Error!?Node.Index {
+    const tree = c.t.tree;
     const first = tree.firstToken(function);
     const last = tree.lastToken(function);
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         const at = tree.nodeMainToken(node);
         if (at < first or at > last) continue;
-        if (lengthAt(t, node, x, narrow)) return node;
+        if (try lengthAt(c, node, x, narrow)) return node;
     }
     return null;
 }
 
 /// Whether `node` takes `x`, the same tokens, alone for a length or an
-/// offset, as `lengthUse` says.
-fn lengthAt(t: Types, node: Node.Index, x: Node.Index, narrow: Width) bool {
-    const tree = t.tree;
+/// offset, as `lengthUse` says. Not a test's `expect...`, which only
+/// compares it (`try testing.expectEqual(held, glyph.id)`).
+fn lengthAt(c: Calls, node: Node.Index, x: Node.Index, narrow: Width) Allocator.Error!bool {
+    const tree = c.t.tree;
     switch (tree.nodeTag(node)) {
         .slice_open, .slice, .slice_sentinel => {
             const full = tree.fullSlice(node).?;
@@ -252,9 +299,10 @@ fn lengthAt(t: Types, node: Node.Index, x: Node.Index, narrow: Width) bool {
             var buffer: [1]Node.Index = undefined;
             const call = tree.fullCall(&buffer, node).?;
             if (takesType(tree, call, narrow.name)) return false;
+            if (std.mem.startsWith(u8, calleeName(tree, call) orelse "", "expect")) return false;
             for (call.ast.params, 0..) |arg, index| {
                 if (!sameTokens(tree, ints.unparen(tree, arg), x)) continue;
-                if (widens(t, call, index, narrow.bits) != .narrow) return true;
+                if (try widens(c, call, index, narrow.bits) != .narrow) return true;
             }
             return false;
         },
@@ -263,13 +311,133 @@ fn lengthAt(t: Types, node: Node.Index, x: Node.Index, narrow: Width) bool {
 }
 
 /// What the parameter argument `index` of `call` is given to does with a
-/// value `bits` wide: `unknown` for a call the file does not declare,
-/// `wider` for a parameter declared wider, and `narrow` for one declared no
-/// wider, an `anytype` and an argument past the last parameter.
-fn widens(t: Types, call: Ast.full.Call, index: usize, bits: u16) enum { unknown, wider, narrow } {
-    const resolved = parameterOf(t, call, index) orelse return .unknown;
-    const param = resolved orelse return .narrow;
-    return if (wider(t.tree, param.type_expr orelse return .narrow, bits)) .wider else .narrow;
+/// value `bits` wide: `unknown` for a call nothing shows, `wider` for a
+/// parameter declared wider, and `narrow` for one declared no wider, an
+/// `anytype`, an argument past the last parameter, and a function of a
+/// file that is not checked.
+fn widens(c: Calls, call: Ast.full.Call, index: usize, bits: u16) Allocator.Error!enum { unknown, wider, narrow } {
+    return switch (try parameterOf(c, call, index)) {
+        .unknown => .unknown,
+        .other => .narrow,
+        .declared => |declared| if (declared.bits > bits) .wider else .narrow,
+    };
+}
+
+/// What the run knows of the other files checked with this one: the
+/// parameters of an unsigned integer type each file's functions declare,
+/// by the file's place among them, where a name written in this one
+/// leads, and this file's place.
+pub const Elsewhere = struct {
+    params: []const []const Param,
+    resolver: *unrun.Resolver,
+    file: usize,
+
+    /// The parameter argument `index` of the function `fn_expr` calls,
+    /// which is no function of this file, takes: as another file checked
+    /// declares it, reached through the constants that import it
+    /// (`table.parse(...)`), or a method of a type another file declares,
+    /// the receiver's type as this file writes it (`d: *Decoder`). `other`
+    /// for one of a file imported by path that is not among those checked,
+    /// which cannot be read: the rule misses rather than reports.
+    fn parameter(e: Elsewhere, arena: Allocator, t: Types, fn_expr: Node.Index, index: usize) Allocator.Error!Parameter {
+        const tree = t.tree;
+        if (try e.resolver.leadElsewhere(arena, e.file, tree, fn_expr)) |lead| return switch (lead) {
+            .unchecked => .other,
+            .place => |place| switch (place.names.len) {
+                1 => e.find(place.file, "", place.names[0], index),
+                2 => e.find(place.file, place.names[0], place.names[1], index),
+                else => .other,
+            },
+        };
+        if (tree.nodeTag(fn_expr) != .field_access) return .unknown;
+        const receiver, const name = tree.nodeData(fn_expr).node_and_token;
+        const type_expr = t.typeOf(receiver, 0) orelse return .unknown;
+        const lead = try e.resolver.leadElsewhere(arena, e.file, tree, types.pointee(tree, type_expr) orelse type_expr) orelse return .unknown;
+        const place = switch (lead) {
+            .unchecked => return .other,
+            .place => |place| place,
+        };
+        // A method: the receiver is its first parameter.
+        return switch (place.names.len) {
+            0 => e.find(place.file, "", tree.tokenSlice(name), index + 1),
+            1 => e.find(place.file, place.names[0], tree.tokenSlice(name), index + 1),
+            else => .other,
+        };
+    }
+
+    /// Parameter `index` of the function `name` that `file` declares in
+    /// `container`, where it is of an unsigned integer type.
+    fn find(e: Elsewhere, file: usize, container: []const u8, name: []const u8, index: usize) Parameter {
+        for (e.params[file]) |p| {
+            if (p.index != index or !std.mem.eql(u8, p.function, name) or !std.mem.eql(u8, p.container, container)) continue;
+            return .{ .declared = .{ .name = p.name, .type = p.type, .bits = p.bits } };
+        }
+        return .other;
+    }
+};
+
+/// A parameter of an unsigned integer type that a function of a file
+/// declares, for a call written in another file.
+pub const Param = struct {
+    /// The type, declared at the top of the file, that the function is a
+    /// member of. Empty for a function of the file itself.
+    container: []const u8,
+    function: []const u8,
+    /// Its place among the function's parameters, a receiver first.
+    index: usize,
+    name: []const u8,
+    /// Its type as written, and that type's bits, `usize` taken as 64.
+    type: []const u8,
+    bits: u16,
+};
+
+/// The parameters of an unsigned integer type of the functions `tree`
+/// declares at its top and in the types it declares there, copied into
+/// `arena`, for `Elsewhere`.
+pub fn parameters(arena: Allocator, tree: *const Ast) Allocator.Error![]const Param {
+    if (tree.errors.len > 0) return &.{};
+    var found: std.ArrayList(Param) = .empty;
+    try paramsOf(arena, tree, .root, "", &found);
+    for (tree.rootDecls()) |member| {
+        const decl = tree.fullVarDecl(member) orelse continue;
+        const value = decl.ast.init_node.unwrap() orelse continue;
+        var buffer: [2]Node.Index = undefined;
+        if (tree.fullContainerDecl(&buffer, value) == null) continue;
+        try paramsOf(arena, tree, value, tree.tokenSlice(decl.ast.mut_token + 1), &found);
+    }
+    return found.items;
+}
+
+/// Appends to `found` the parameters of an unsigned integer type of each
+/// function of `container`, named `container_name`.
+fn paramsOf(arena: Allocator, tree: *const Ast, container: Node.Index, container_name: []const u8, found: *std.ArrayList(Param)) Allocator.Error!void {
+    var name: ?[]const u8 = null;
+    var buffer: [2]Node.Index = undefined;
+    for (tree.fullContainerDecl(&buffer, container).?.ast.members) |member| {
+        if (tree.nodeTag(member) != .fn_decl) continue;
+        var proto_buffer: [1]Node.Index = undefined;
+        const proto = tree.fullFnProto(&proto_buffer, tree.nodeData(member).node_and_node[0]).?;
+        const function = tree.tokenSlice(proto.name_token orelse continue);
+        var copied: ?[]const u8 = null;
+        var iterator = proto.iterate(tree);
+        var index: usize = 0;
+        while (iterator.next()) |param| : (index += 1) {
+            const declared = switch (declaredAs(tree, param)) {
+                .declared => |declared| declared,
+                else => continue,
+            };
+            if (name == null) name = try arena.dupe(u8, container_name);
+            if (copied == null) copied = try arena.dupe(u8, function);
+            try found.append(arena, .{
+                .container = name.?,
+                .function = copied.?,
+                .index = index,
+                .name = try arena.dupe(u8, declared.name),
+                .type = try arena.dupe(u8, declared.type),
+                .bits = declared.bits,
+            });
+        }
+    }
 }
 
 /// A narrow unsigned type: its bits, and its name as written.
@@ -488,9 +656,16 @@ fn againstLen(tree: *const Ast, side: Node.Index, other: Node.Index, x: Node.Ind
 /// Whether `type_expr` is `usize` or an unsigned type of more than `bits`
 /// bits.
 fn wider(tree: *const Ast, type_expr: Node.Index, bits: u16) bool {
-    if (ints.unsignedBits(tree, type_expr)) |b| return b > bits;
+    return (widthOf(tree, type_expr) orelse return false) > bits;
+}
+
+/// The bits of `type_expr`, an unsigned integer type, `usize` taken as 64;
+/// null for any other type.
+fn widthOf(tree: *const Ast, type_expr: Node.Index) ?u16 {
+    if (ints.unsignedBits(tree, type_expr)) |b| return b;
     const n = ints.unparen(tree, type_expr);
-    return tree.nodeTag(n) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(n)), "usize");
+    if (tree.nodeTag(n) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(n)), "usize")) return 64;
+    return null;
 }
 
 /// Whether `a` and `b` are the same tokens.
@@ -526,7 +701,7 @@ fn expectNarrows(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), &tree, &findings, null);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;
@@ -640,4 +815,103 @@ test "not a narrow sum to widen: a narrow parameter, a generic call, kept narrow
         \\fn genericUse(r: *Random, len: u8) !void { _ = r.intRangeLessThan(u8, len, 9); try ensure(len + 1); }
         \\fn otherLength(buf: []const u8, len: u8, n: u8) !void { try ensure(len + 1); _ = buf[0..n]; }
     , "");
+}
+
+/// Runs the rule over `sources`, each a path and its source, checked
+/// together as one run checks them, and compares one line per finding,
+/// `path:line:col expression -> what widens it`, in their order.
+fn expectNarrowsAcross(sources: []const [2][:0]const u8, expected: []const u8) !void {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const trees = try arena.alloc(Ast, sources.len);
+    const summaries = try arena.alloc(unrun.Summary, sources.len);
+    const declared = try arena.alloc([]const Param, sources.len);
+    var parsed: usize = 0;
+    defer for (trees[0..parsed]) |*tree| tree.deinit(gpa);
+    for (sources, trees, summaries, declared) |file, *tree, *summary, *found| {
+        tree.* = try Ast.parse(gpa, file[1], .{});
+        parsed += 1;
+        try std.testing.expectEqual(0, tree.errors.len);
+        summary.* = try unrun.summarize(gpa, arena, try std.Io.Dir.path.resolveAlloc(arena, &.{file[0]}), tree);
+        found.* = try parameters(arena, tree);
+    }
+    var resolver: unrun.Resolver = try .init(arena, summaries);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for (sources, trees, 0..) |file, *tree, f| {
+        var findings: std.ArrayList(Finding) = .empty;
+        try check(arena, tree, &findings, .{ .params = declared, .resolver = &resolver, .file = f });
+        std.mem.sort(Finding, findings.items, {}, struct {
+            fn before(_: void, a: Finding, b: Finding) bool {
+                return a.offset < b.offset;
+            }
+        }.before);
+        for (findings.items) |finding| {
+            const loc = report.location(file[1], finding.offset);
+            const n = finding.detail.narrow;
+            try out.writer.print("{s}:{d}:{d} {s} -> ", .{ file[0], loc.line + 1, loc.column + 1, n.expression });
+            switch (n.into) {
+                .index => try out.writer.writeAll("index\n"),
+                .parameter => |p| try out.writer.print("{s}'s {s}: {s}\n", .{ p.function, p.name, p.type }),
+                .argument => |a| try out.writer.print("{s}\n", .{a.callee}),
+            }
+        }
+    }
+    try expect.findings(@src(), expected, out.written());
+}
+
+test "a parameter another file checked declares is read there, and one of a file not checked is left (#395)" {
+    try expectNarrowsAcross(&.{
+        .{
+            "table.zig",
+            \\pub fn parse(raw: []const u8, count: u16) error{Short}!usize { return raw.len + count; }
+            \\pub fn ensure(buf: []const u8, amt: usize) error{Short}!void { if (amt > buf.len) return error.Short; }
+            \\pub const Decoder = struct {
+            \\    pub fn need(d: *Decoder, amt: usize) error{Short}!void { _ = d; _ = amt; }
+            \\    pub fn small(d: *Decoder, n: u16) void { _ = d; _ = n; }
+            \\};
+            \\
+        },
+        .{
+            "Reader.zig",
+            \\const Reader = @This();
+            \\pub fn skip(r: *Reader, n: usize) void { _ = r; _ = n; }
+            \\
+        },
+        .{
+            "use.zig",
+            \\const table = @import("table.zig");
+            \\const Decoder = @import("table.zig").Decoder;
+            \\const Reader = @import("Reader.zig");
+            \\const gone = @import("gone.zig");
+            \\fn narrowParam(buf: []const u8, held: u16) !usize { _ = buf[0..held]; return table.parse(buf, held + 2); }
+            \\fn wideParam(buf: []const u8, len: u8) !void { try table.ensure(buf, len + 1); _ = buf[0..len]; }
+            \\fn method(d: *Decoder, buf: []const u8, len: u8) !void { try d.need(len + 1); _ = buf[0..len]; }
+            \\fn fileType(r: *Reader, buf: []const u8, len: u8) void { r.skip(len + 1); _ = buf[0..len]; }
+            \\fn narrowMethod(d: *Decoder, buf: []const u8, n: u16) void { d.small(n + 1); _ = buf[0..n]; }
+            \\fn unread(buf: []const u8, len: u8) !void { try gone.ensure(buf, len + 1); _ = buf[0..len]; }
+            \\fn unreadMethod(g: *gone.Gone, buf: []const u8, len: u8) void { g.skip(len + 1); _ = buf[0..len]; }
+            \\fn narrowUse(len: u16) !void { try table.ensure("", len + 1); _ = try table.parse("", len); }
+            \\fn wideUse(len: u8) !void { try table.ensure("", len + 1); _ = try table.parse("", len); }
+            \\
+        },
+    },
+        \\use.zig:6:70 len + 1 -> table.ensure's amt: usize
+        \\use.zig:7:69 len + 1 -> d.need's amt: usize
+        \\use.zig:8:65 len + 1 -> r.skip's n: usize
+        \\use.zig:13:50 len + 1 -> table.ensure's amt: usize
+        \\
+    );
+}
+
+test "a test's expect is no length: it only compares the operand (#395)" {
+    try expectNarrows(
+        \\fn check(hsd: *Decoder, held: u16) !void { try testing.expectEqual(held, 5); try hsd.ensure(held + 2); }
+        \\fn sliced(hsd: *Decoder, held: u16) !void { try std.testing.expectEqual(held, 5); try hsd.ensure(held + 2); _ = hsd.slice(held); }
+    ,
+        \\2:98 held + 2 (held u16, overflows at 65534)
+        \\
+    );
 }
