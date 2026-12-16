@@ -1,0 +1,30 @@
+# shallow's guards (#396): each what keeps a report out, and the edit that
+# takes it away. Run with scripts/guardcheck.sh; with any one of them
+# gone, a test must fail.
+file src/shallow.zig
+
+== an arena frees all it made at once
+-    if (std.ascii.findIgnoreCase(tree.getNodeSource(allocator), "arena") != null) return null;
++    if (false and std.ascii.findIgnoreCase(tree.getNodeSource(allocator), "arena") != null) return null;
+
+== the fill is given the box's allocator
+-        if (givenAllocator(tree, call, box.allocator)) return .{ .at = at, .function = call.ast.fn_expr, .place = place };
++        if (true or givenAllocator(tree, call, box.allocator)) return .{ .at = at, .function = call.ast.fn_expr, .place = place };
+
+== the fill stores into the box
+-        if (!intoBox(tree, place, box.name) or tree.nodeTag(value) != .@"try") continue;
++        if (tree.nodeTag(value) != .@"try") continue;
+
+== a release that names the box, after the fill and before the failure
+-        if (releases(tree, statement, box.name)) return null;
+-        if (try kept.failure(arena, tree, parents, statement, tree.firstToken(statement) - 1)) |point| return .{ point, at };
++        if (false and releases(tree, statement, box.name)) return null;
++        if (try kept.failure(arena, tree, parents, statement, tree.firstToken(statement) - 1)) |point| return .{ point, at };
+
+== a failure in a test ends the test
+-            if (unlock.inTest(tree, parents.?, statement)) continue;
++            if (false and unlock.inTest(tree, parents.?, statement)) continue;
+
+== the hint moves up only a release that names the box
+-        if (!releases(tree, statement, box.name)) continue;
++        if (false and !releases(tree, statement, box.name)) continue;

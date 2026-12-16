@@ -11,7 +11,7 @@ const Writer = std.Io.Writer;
 
 /// Every rule, by the one lowercase word that names it in reports and in
 /// allow comments.
-pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot, unseen };
+pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot, unseen, shallow };
 
 /// Where a value made on the stack leaves the function that made it, or,
 /// for `outer_local` and `branch_local`, the turn of the loop or the
@@ -93,6 +93,7 @@ pub const Finding = struct {
         skipped: Skipped,
         moot: Moot,
         unseen: Unseen,
+        shallow: Shallow,
         allow: Allow,
     };
 
@@ -625,6 +626,19 @@ pub const Finding = struct {
         up: bool,
     };
 
+    pub const Shallow = struct {
+        /// The name the box is held by: `t`.
+        box: []const u8,
+        /// The errdefer's release, as written: `gpa.destroy(t)`.
+        release: []const u8,
+        /// The function the fill called, as written: `Tree.build`.
+        fill: []const u8,
+        /// Where the fill stored, as written: `t.*`, `self.vx`.
+        place: []const u8,
+        /// What fails, as kept says it: `check fails`.
+        fails: []const u8,
+    };
+
     pub const Unseen = struct {
         /// What is reported, as written: the `@hasDecl`, or a call of the
         /// generic function it is in.
@@ -706,6 +720,7 @@ pub const Finding = struct {
             .skipped => .skipped,
             .moot => .moot,
             .unseen => .unseen,
+            .shallow => .shallow,
             .allow => null,
         };
     }
@@ -894,6 +909,7 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .skipped => |s| try writeSkipped(w, s),
         .moot => |m| try writeMoot(w, m),
         .unseen => |u| try writeUnseen(w, u),
+        .shallow => |s| try w.print("`{s}` frees the box `{s}` points to, not what `{s}` put in `{s}`: when {s} here, that leaks", .{ s.release, s.box, s.fill, s.place, s.fails }),
         .remainder => |r| try w.print("`{s}` is `@mod({s}, {s})` by hand, and its product overflows for `{s}` near its type's minimum, where `@mod` gives the answer: a panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast", .{ r.expression, r.dividend, r.divisor, r.dividend }),
         .allow => |a| switch (a) {
             .stale => |r| try w.print("suppresses nothing: no {t} finding on the line below it", .{r}),
