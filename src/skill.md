@@ -33,7 +33,6 @@ catches, an example and the fix), change the code, and run zigvet again
 until it is silent. Fix the bug the finding names, not the shape the rule
 saw: code moved about until the report goes away still has the bug.
 
-For many findings, `--format json` gives one object per finding.
 `--summary` ends the run with a line on stderr saying how many files were
 checked and what each rule found, which tells a clean run over 300 files
 from one over 3.
@@ -115,6 +114,7 @@ and the fix reports nothing.
   (`u4` for 11).
 - moot: `x -| 1` after `assert(x != 0)`, which wraps in ReleaseFast.
 - lenient: a Content-Length read with `parseInt`, which takes `+5`.
+- unseen: `@hasDecl` of a non-`pub` declaration, always false.
 - opath: a directory opened without `.iterate = true`, then listed,
   synced or given new permissions, which Linux refuses.
 - tail: `@call(.always_tail, ...)` with nothing that tests the backend,
@@ -1380,6 +1380,46 @@ pub fn contentLength(value: []const u8) ?u64 {
     if (value.len == 0) return null;
     for (value) |c| if (!std.ascii.isDigit(c)) return null;
     return std.fmt.parseInt(u64, value, 10) catch null;
+}
+```
+
+### unseen
+
+`@hasDecl(T, "name")` where `T`, a type of the file or one a generic of
+the file is given, declares `name` without `pub`. In Zig 0.17 `@hasDecl`
+sees only `pub` declarations, in its own file and inside the type too (0.16
+saw its own file's), so the test is always false and what it guards
+never runs.
+
+```zig
+const Shape = struct {
+    fn neoSize() u32 {
+        return 2;
+    }
+    pub fn size() u32 {
+        return 1;
+    }
+};
+
+pub fn pick() u32 {
+    return if (@hasDecl(Shape, "neoSize")) Shape.neoSize() else Shape.size();
+}
+```
+
+Declare it `pub`.
+
+```zig
+const Shape = struct {
+    pub fn neoSize() u32 {
+        return 2;
+    }
+    pub fn size() u32 {
+        return 1;
+    }
+};
+
+pub fn pick() u32 {
+    return if (@hasDecl(Shape, "neoSize")) Shape.neoSize() else Shape.size();
 }
 ```
 

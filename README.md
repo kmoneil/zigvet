@@ -16,7 +16,7 @@ a buffered writer never flushed, tests that never run. `go vet` is the
 closest analog: not style, which `zig fmt` and the existing linters cover,
 but silent wrongness.
 
-- **Forty-two rules.** Thirty-two have found real bugs: in Zig's own standard
+- **Forty-three rules.** Thirty-two have found real bugs: in Zig's own standard
   library and compiler, in well-known open-source Zig projects, and in
   application code.
 - **Syntax only.** No build, no configuration. It reads Zig's standard
@@ -225,6 +225,7 @@ allocator copied while the original goes on allocating.
 | [unset](docs/rules/unset.md) | A struct made by `create` and filled field by field, a field with a default never set (`const t = try gpa.create(Thing); t.count = n; return t;` with `extra: ?Extra = null` in `Thing`) | Only a struct literal applies a default, so the field holds whatever bytes the allocator gave: Debug's 0xaa fill reads as `null` and tests pass, while ReleaseFast reads the old bytes |
 | [nameless](docs/rules/nameless.md) | `@tagName`, or a `{t}` that prints with it, on a value of an enum left open with `_` (`@tagName(code)` with `Code = enum(u8) { ok = 0, cancel = 8, _ }`) | A value the enum has no name for, which the `_` is there to hold, panics with `invalid enum value`; in ReleaseFast `{t}` prints another tag's name |
 | [lenient](docs/rules/lenient.md) | A Content-Length, a chunk size, a percent-escape, an XML character reference or a field of a date or a time read with `parseInt` and no check that it is digits (`parseInt(u64, header_value, 10)` after `eqlIgnoreCase(name, "content-length")`, `parseInt(u8, s[i + 1 .. i + 3], 16)` after `s[i] == '%'`, `parseInt(i64, text[5..7], 10)` after `text[4] != '-'`) | It takes `+5`, `0_5` and `-0` where the standard allows digits alone, so a reader beside it that refuses them or reads them otherwise sees another message, URL, document or time: request smuggling, for HTTP |
+| [unseen](docs/rules/unseen.md) | `@hasDecl(T, "name")` where `T`, a type of the file (`@This()`, `Shape`) or one a generic of the file is given (`Sized(Shape)`), declares `name` without `pub` | Since Zig 0.17 `@hasDecl` sees only `pub` declarations, in its own file and inside the type too: the test is always false and what it guards never runs, with nothing said |
 
 ### Data races
 
