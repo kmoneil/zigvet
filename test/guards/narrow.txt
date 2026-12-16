@@ -28,24 +28,24 @@ file src/narrow.zig
 +    if (false and takesType(tree, call, narrow.name)) return null;
 
 == a parameter the file declares no wider takes the sum narrow
--        if (!wider(tree, type_expr, narrow.bits)) return null;
-+        if (false and !wider(tree, type_expr, narrow.bits)) return null;
+-        .declared => |declared| if (declared.bits > narrow.bits) declared else return null,
++        .declared => |declared| declared,
 
 == a sum the function also passes to a narrow parameter is narrow by design
--    if (keptNarrow(t, function, sum, narrow.bits)) return null;
-+    if (false and keptNarrow(t, function, sum, narrow.bits)) return null;
+-    if (try keptNarrow(c, function, sum, narrow.bits)) return null;
++    if (false and try keptNarrow(c, function, sum, narrow.bits)) return null;
 
 == a call's argument only where the operand is a length or an offset
--    const use = tree.getNodeSource(uses.offset orelse lengthUse(t, function, x, narrow) orelse return null);
-+    const use = tree.getNodeSource(uses.offset orelse lengthUse(t, function, x, narrow) orelse sum);
+-    const use = tree.getNodeSource(uses.offset orelse try lengthUse(c, function, x, narrow) orelse return null);
++    const use = tree.getNodeSource(uses.offset orelse try lengthUse(c, function, x, narrow) orelse sum);
 
 == the operand alone to a generic call is no length
 -            if (takesType(tree, call, narrow.name)) return false;
 +            if (false and takesType(tree, call, narrow.name)) return false;
 
 == the operand alone to a narrow parameter is no length
--                if (widens(t, call, index, narrow.bits) != .narrow) return true;
-+                if (true or widens(t, call, index, narrow.bits) != .narrow) return true;
+-                if (try widens(c, call, index, narrow.bits) != .narrow) return true;
++                if (true or try widens(c, call, index, narrow.bits) != .narrow) return true;
 
 == the chain of constants stops at another operator
 -        if (tree.nodeTag(parent) != op) break;
@@ -54,3 +54,15 @@ file src/narrow.zig
 == the chain of constants stops at an operand that is not a literal
 -        if (tree.nodeTag(other) != .number_literal) break;
 +        if (false and tree.nodeTag(other) != .number_literal) break;
+
+== a test's expect only compares the operand
+-            if (std.mem.startsWith(u8, calleeName(tree, call) orelse "", "expect")) return false;
++            if (false and std.mem.startsWith(u8, calleeName(tree, call) orelse "", "expect")) return false;
+
+== a function of a file not checked cannot be read
+-            .unchecked => .other,
++            .unchecked => .unknown,
+
+== a method of a type of a file not checked cannot be read
+-            .unchecked => return .other,
++            .unchecked => return .unknown,

@@ -70,6 +70,10 @@ pub const Across = struct {
     /// call in this one may hand them, and how this file's names reach
     /// them.
     takers: ?orphan.Elsewhere = null,
+    /// For narrow: the parameters the files' functions declare that a
+    /// call in this one may widen a sum to, and how this file's names
+    /// reach them.
+    parameters: ?narrow.Elsewhere = null,
 };
 
 /// Writes `source`'s parse errors or, if it parses, its findings to `out`,
@@ -129,7 +133,7 @@ pub fn findings(arena: Allocator, tree: *const Ast, across: Across) Allocator.Er
     try positional.check(arena, tree, &all);
     try race.check(arena, tree, &all);
     try wrap.check(arena, tree, &all);
-    try narrow.check(arena, tree, &all);
+    try narrow.check(arena, tree, &all, across.parameters);
     try counter.check(arena, tree, &all);
     try opath.check(arena, tree, &all);
     try tail.check(arena, tree, &all);

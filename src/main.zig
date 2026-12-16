@@ -8,6 +8,7 @@ const Io = std.Io;
 const build_options = @import("build_options");
 const test_options = @import("test_options");
 const hoard = @import("hoard.zig");
+const narrow = @import("narrow.zig");
 const orphan = @import("orphan.zig");
 const report = @import("report.zig");
 const skill = @import("skill.zig");
@@ -65,6 +66,9 @@ const Survey = struct {
     /// For orphan: what each file's functions take whatever happens, that
     /// a call written in another may hand them.
     takers: [][]const orphan.Taker,
+    /// For narrow: the parameters of an unsigned integer type each file's
+    /// functions declare, that a call written in another may widen a sum to.
+    parameters: [][]const narrow.Param,
     /// Whether any file declares a wrapper: most runs have none, and
     /// hoard then has no call to look for.
     wraps: bool,
@@ -78,13 +82,15 @@ const Survey = struct {
         const fuzz_wrappers = try arena.alloc([]const hoard.Wrapper, paths.len);
         const functions = try arena.alloc([]const twice_rule.Fn, paths.len);
         const takers = try arena.alloc([]const orphan.Taker, paths.len);
+        const parameters = try arena.alloc([]const narrow.Param, paths.len);
         var any = false;
-        for (paths, summaries, fuzz_wrappers, functions, takers) |path, *summary, *wrappers, *declared, *taking| {
+        for (paths, summaries, fuzz_wrappers, functions, takers, parameters) |path, *summary, *wrappers, *declared, *taking, *params| {
             summary.* = .{ .path = path, .unparsed = true };
             defer summary.named = !walked.contains(path);
             wrappers.* = &.{};
             declared.* = &.{};
             taking.* = &.{};
+            params.* = &.{};
             const source = cwd.readFileAllocOptions(io, path, gpa, .limited(max_source_bytes), .of(u8), 0) catch |err| switch (err) {
                 error.OutOfMemory => |e| return e,
                 else => continue,
@@ -96,6 +102,7 @@ const Survey = struct {
             wrappers.* = try hoard.wrappers(arena, &tree);
             if (tree.errors.len == 0) declared.* = try twice_rule.functions(gpa, arena, &tree);
             taking.* = try orphan.takers(gpa, arena, &tree);
+            params.* = try narrow.parameters(arena, &tree);
             any = any or wrappers.len > 0;
         }
         return .{
@@ -103,6 +110,7 @@ const Survey = struct {
             .fuzz_wrappers = fuzz_wrappers,
             .functions = functions,
             .takers = takers,
+            .parameters = parameters,
             .wraps = any,
             .resolver = try .init(arena, summaries),
         };
@@ -115,6 +123,7 @@ const Survey = struct {
             .wrapped = if (s.wraps) .{ .wrappers = s.fuzz_wrappers, .resolver = &s.resolver, .file = f } else null,
             .elsewhere = .{ .functions = s.functions, .resolver = &s.resolver, .file = f },
             .takers = .{ .takers = s.takers, .resolver = &s.resolver, .file = f },
+            .parameters = .{ .params = s.parameters, .resolver = &s.resolver, .file = f },
         };
     }
 };
