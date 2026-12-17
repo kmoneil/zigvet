@@ -26,6 +26,24 @@ reported.
 The fix is to copy the old value first and read the copy, or to assign the
 fields one at a time, each read before it is overwritten.
 
+## A destructuring assignment
+
+A destructuring assignment of an anonymous initializer is written the same
+way: Zig takes the targets' addresses, then evaluates each element and
+stores it into its target before the next one.
+
+```zig
+lo, hi = .{ n - 1 - hi, n - 1 - lo };
+```
+
+This stores into `lo` first, so the second element reads the new `lo`:
+mirroring columns 0..1 of 4 gives `{ 2, 1 }`, not `{ 2, 3 }`. A swap,
+`a, b = .{ b, a }`, leaves both holding `b`. Measured on 0.17.1, in
+every build mode
+([#405](https://github.com/kmoneil/zigvet/issues/405)). A typed
+initializer (`[2]u8{ b, a }`), a vector and a call are built aside first,
+so they are safe and not reported.
+
 ## A union's tag, and an optional's or error union's mark
 
 A union is given its tag, an optional is marked not null, and an error
@@ -59,7 +77,13 @@ An element of an anonymous initializer assigned with `=` that reads, by the
 same path, a field or literal index an earlier element stored (by field name,
 in the order written, or by position), or reads the whole place, or a part
 of it holding a stored slot (`f(p.*)`), after an element has stored into it.
-Nested anonymous initializers are followed field by field.
+Nested anonymous initializers are followed field by field. In a
+destructuring assignment each target is a place of its own, and an element
+is checked against what every earlier element stored, by the same rules; a
+target's index read anew counts too (`j, a[j] = .{ 2, a[j] }` stores into
+the old `a[j]` and reads the new one). A target declared there
+(`const t, x = ...`) is not in scope in the initializer, so nothing reads
+it.
 
 For a union, an optional or an error union, any element reading the whole
 place, or a part of it holding the place (`h` for `h.e = ...`), is
