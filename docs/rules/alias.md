@@ -73,7 +73,9 @@ left = .{ .pair = combined };
 
 ## What alias reports
 
-An element of an anonymous initializer assigned with `=` that reads, by the
+An element of an anonymous initializer assigned with `=`, in parentheses or
+not (`p.* = (.{ .x = p.y, .y = p.x })` is written in place too,
+[#407](https://github.com/kmoneil/zigvet/issues/407)), that reads, by the
 same path, a field or literal index an earlier element stored (by field name,
 in the order written, or by position), or reads the whole place, or a part
 of it holding a stored slot (`f(p.*)`), after an element has stored into it.
