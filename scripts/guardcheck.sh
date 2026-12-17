@@ -49,8 +49,8 @@ for list in "$@"; do
 done
 root=$(git rev-parse --show-toplevel)
 # Each guard is a run of the tests, which fills .zig-cache: start under
-# its cap.
-"$root/scripts/cache_trim.sh" >&2
+# its cap. A build running here keeps it (exit 2), and the guards go on.
+"$root/scripts/cache_trim.sh" >&2 || [ $? -eq 2 ]
 
 tmp=$(mktemp -d)
 saved=

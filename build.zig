@@ -111,6 +111,15 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&fmt.step);
     if (b.graph.host.result.os.tag != .windows) test_step.dependOn(&zigdep.step);
 
+    // scripts/cache_trim.sh against a scratch repo: above all that it
+    // refuses while a build runs. A shell script, so not on Windows.
+    if (b.graph.host.result.os.tag != .windows) {
+        const trim = b.addSystemCommand(&.{ "sh", "scripts/cache_trim_test.sh" });
+        trim.setCwd(b.path("."));
+        trim.has_side_effects = true;
+        test_step.dependOn(&trim.step);
+    }
+
     // `zig build release`: every release binary, ReleaseSafe so the checks
     // that make a crash a report rather than a wrong answer stay in, into
     // zig-out/release/. CI builds it on every change, so a release never
