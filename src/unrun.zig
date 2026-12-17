@@ -336,7 +336,7 @@ const Scan = struct {
         const inner = nested or tree.fullContainerDecl(&buffer, node) != null;
         var kids: std.ArrayList(Node.Index) = .empty;
         defer kids.deinit(scan.scratch);
-        try children.append(scan.scratch, tree, node, &kids);
+        try walked(scan.scratch, tree, node, &kids);
         for (kids.items) |kid| try scan.walk(set, kid, .whole, inner);
     }
 
@@ -433,6 +433,30 @@ fn literal(tree: *const Ast, node: Node.Index) ?[]const u8 {
     const text = tree.tokenSlice(tree.nodeMainToken(node));
     if (std.mem.findScalar(u8, text, '\\') != null) return null;
     return text[1 .. text.len - 1];
+}
+
+/// Appends to `out` the nodes under `node` that `Scan.walk` reads: its
+/// children, save that a field of an enum, or a union's field written with
+/// no type, gives only its alignment and value. The AST holds such a
+/// field's name (`xml` of `enum { xml }`) as its type, as it holds a
+/// tuple's `u8` in `struct { u8 }`, but the name names nothing.
+fn walked(gpa: Allocator, tree: *const Ast, node: Node.Index, out: *std.ArrayList(Node.Index)) Allocator.Error!void {
+    var buffer: [2]Node.Index = undefined;
+    const decl = tree.fullContainerDecl(&buffer, node) orelse return children.append(gpa, tree, node, out);
+    switch (tree.tokenTag(decl.ast.main_token)) {
+        .keyword_enum, .keyword_union => {},
+        else => return children.append(gpa, tree, node, out),
+    }
+    if (decl.ast.arg.unwrap()) |arg| try out.append(gpa, arg);
+    for (decl.ast.members) |member| {
+        if (tree.fullContainerField(member)) |field| if (field.ast.tuple_like) {
+            for ([_]Node.OptionalIndex{ field.ast.align_expr, field.ast.value_expr }) |part| {
+                if (part.unwrap()) |n| try out.append(gpa, n);
+            }
+            continue;
+        };
+        try out.append(gpa, member);
+    }
 }
 
 /// The last name in `node`: `refAllDecls` of `std.testing.refAllDecls`.
@@ -1305,6 +1329,41 @@ test "@This() in a type the file declares is the type, not the file" {
         .{ "s3.zig", s3_source },
     },
         \\s3.zig:4:1 1 | add `_ = s3;` to a test block in a.zig
+        \\
+    );
+}
+
+test "an enum's field, or a union's with no type, named like an import names nothing (#401)" {
+    // The AST holds such a field's name as its type, as it does a tuple's
+    // type. zig test (0.17.1) runs the tests of tuple.zig and valued.zig
+    // only.
+    const file = "pub const f = 1;\npub const code = 1;\ntest \"t\" {}\n";
+    try expectUnrun(&.{
+        .{
+            "root.zig",
+            \\const plain = @import("plain.zig");
+            \\const sized = @import("sized.zig");
+            \\const tagged = @import("tagged.zig");
+            \\const tuple = @import("tuple.zig");
+            \\const valued = @import("valued.zig");
+            \\pub const Plain = enum { plain, other };
+            \\pub const Sized = enum(u8) { sized = 1, other = 2 };
+            \\pub const Tagged = union(enum) { tagged, other: u8 };
+            \\pub const Tuple = struct { tuple };
+            \\pub const Valued = enum(u8) { a = valued.code };
+            \\pub fn use() void { _ = plain.f; _ = sized.f; _ = tagged.f; }
+            \\test { _ = Plain.other; _ = Sized.other; _ = Tagged.other; _ = Tuple; _ = Valued.a; }
+            \\
+        },
+        .{ "plain.zig", file },
+        .{ "sized.zig", file },
+        .{ "tagged.zig", file },
+        .{ "tuple.zig", file },
+        .{ "valued.zig", file },
+    },
+        \\plain.zig:3:1 1 | add `_ = plain;` to a test block in root.zig
+        \\sized.zig:3:1 1 | add `_ = sized;` to a test block in root.zig
+        \\tagged.zig:3:1 1 | add `_ = tagged;` to a test block in root.zig
         \\
     );
 }
