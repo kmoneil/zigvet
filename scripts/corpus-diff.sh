@@ -70,8 +70,9 @@ for i in "${!dirs[@]}"; do
 	dirs[$i]=$(cd "${dirs[$i]}" && pwd)
 done
 # The working tree builds in .zig-cache, and a ref's zigvet is kept
-# there: start under its cap. A ref emptied with it is built again.
-"$root/scripts/cache_trim.sh" >&2
+# there: start under its cap. A ref emptied with it is built again; a
+# build running here keeps it (exit 2), and the diff goes on.
+"$root/scripts/cache_trim.sh" >&2 || [ $? -eq 2 ]
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
