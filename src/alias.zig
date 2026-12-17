@@ -6,7 +6,9 @@
 //! `d.rate = .{ new, d.rate[0] }` stores `new` into `d.rate[0]` and then
 //! reads it back: `{ new, new }`. A typed one, `T{...}` or `[_]T{...}`, is
 //! built aside and then copied, so it is read whole as one element (measured
-//! on 0.17.0, in every build mode).
+//! on 0.17.0, in every build mode). Parentheses change nothing:
+//! `p.* = (.{ .x = p.y, .y = p.x })` is written in place too (measured on
+//! 0.17.1).
 //!
 //! A destructuring assignment of one, `lo, hi = .{ n - 1 - hi, n - 1 - lo }`,
 //! is written the same way: the targets' addresses are taken, then each
@@ -306,7 +308,8 @@ const Rule = struct {
     /// Checks `node`, an assignment, if it assigns an anonymous initializer.
     fn assign(r: *Rule, node: Node.Index, findings: *std.ArrayList(Finding)) Allocator.Error!void {
         const tree = r.tree;
-        const lhs, const rhs = tree.nodeData(node).node_and_node;
+        const lhs, const written = tree.nodeData(node).node_and_node;
+        const rhs = unparen(tree, written);
         if (!isAnonymousInit(tree.nodeTag(rhs))) return;
         const target = try r.path(lhs) orelse return;
         try r.begin(tree.getNodeSource(lhs));
@@ -327,7 +330,7 @@ const Rule = struct {
     fn destructure(r: *Rule, node: Node.Index, findings: *std.ArrayList(Finding)) Allocator.Error!void {
         const tree = r.tree;
         const full = tree.assignDestructure(node);
-        const rhs = full.ast.value_expr;
+        const rhs = unparen(tree, full.ast.value_expr);
         var buffer: [2]Node.Index = undefined;
         if (!isAnonymousInit(tree.nodeTag(rhs))) return;
         const init = tree.fullArrayInit(&buffer, rhs) orelse return;
@@ -420,8 +423,9 @@ const Rule = struct {
         };
         // A nested anonymous initializer is written in place too, a field at
         // a time; anything else is evaluated whole, then stored.
-        if (isAnonymousInit(r.tree.nodeTag(value))) {
-            try r.initializer(slot, slot_type, value, stored);
+        const init = unparen(r.tree, value);
+        if (isAnonymousInit(r.tree.nodeTag(init))) {
+            try r.initializer(slot, slot_type, init, stored);
         } else {
             try r.reads(value, stored.items);
         }
@@ -584,9 +588,15 @@ fn fieldName(tree: *const Ast, value: Node.Index) []const u8 {
 
 /// Whether `node`'s outermost access, under any parentheses, is `.?`.
 fn endsInUnwrap(tree: *const Ast, node: Node.Index) bool {
+    return tree.nodeTag(unparen(tree, node)) == .unwrap_optional;
+}
+
+/// `node` under any parentheses: Zig writes `(.{...})` in place as it
+/// writes `.{...}`.
+fn unparen(tree: *const Ast, node: Node.Index) Node.Index {
     var n = node;
     while (tree.nodeTag(n) == .grouped_expression) n = tree.nodeData(n).node_and_token[0];
-    return tree.nodeTag(n) == .unwrap_optional;
+    return n;
 }
 
 /// What `?T` holds, or null for any other type.
@@ -877,4 +887,21 @@ test "not reported in a destructuring assignment: own target, built aside, the p
         \\fn declared(x: u8, y: u8) [2]u8 { const a, const b = .{ y, x }; return .{ a, b }; }
         \\fn first(b: *u8, c: u8) u8 { const t, b.* = .{ b.*, c }; return t; }
     , "");
+}
+
+test "an initializer in parentheses is written in place, as without them" {
+    try expectAliases(
+        \\fn swap(p: *P) void { p.* = (.{ .x = p.y, .y = p.x }); }
+        \\fn double(p: *P) void { p.* = ((.{ .x = p.y, .y = p.x })); }
+        \\fn nested(n: *N) void { n.* = .{ .a = (.{ .x = n.a.y, .y = n.a.x }), .b = n.b }; }
+        \\fn pair(a: *u32, b: *u32) void { a.*, b.* = (.{ b.*, a.* }); }
+        \\fn typed(p: *P) void { p.* = (P{ .x = p.y, .y = p.x }); }
+        \\fn chain(self: *B, a: Allocator) void { self.* = (.{ .arena = .init(a), .allocator = self.arena.allocator() }); }
+    ,
+        \\1:48 p.x -> p.*, p.x
+        \\2:51 p.x -> p.*, p.x
+        \\3:60 n.a.x -> n.*, n.a.x
+        \\4:54 a.* -> a.*, b.*, a.*
+        \\
+    );
 }
