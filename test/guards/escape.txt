@@ -138,3 +138,11 @@ file src/escape.zig
 == a labeled block's break value is what the block gives, not a temporary of it (#410)
 -            if (tag == .@"break") leaving = breakLabel(tree, parent);
 +            if (false and tag == .@"break") leaving = breakLabel(tree, parent);
+
+== a named local kept by a parameter's list, usually pushed for the call and popped (#411)
+-        if (!source.temporary and source.capture == null) return null;
++        if (false and !source.temporary and source.capture == null) return null;
+
+== a list reached through a parameter, not the function's own (#411)
+-        return if (r.bindings.items[holder].kind == .parameter) .outward_container else null;
++        return if (true or r.bindings.items[holder].kind == .parameter) .outward_container else null;
