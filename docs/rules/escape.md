@@ -165,6 +165,36 @@ inside the block, or only in another branch of the `if` or `switch` the
 block is one of; and the next turn of a loop around the block that reads
 it, which is not followed.
 
+A temporary, an initializer of runtime values or a call's result taken by
+address (`&.{ y, y + 1 }`, `&f()`), is gone with the block it is made in
+the same way, and in a loop with the turn, its body written in braces or
+not ([#410](https://github.com/kmoneil/zigvet/issues/410)). One kept in a
+local of a block around it is reported as a block's own local is, when
+that local is named after the statement that holds the block or the loop:
+
+```zig
+var kept: [2][]const f32 = undefined;
+for (ys, 0..) |y, i| {
+    kept[i] = &.{ y, y + 1 };
+}
+```
+
+Every turn's temporary has the same stack slot, so `kept[0]` and
+`kept[1]` both read the last turn's values, in Debug and in ReleaseFast.
+Outside a loop it works while the temporary has a slot of its own, as a
+block's local does. Declare the array in the block of what points into it
+(`var rows: [2][2]f32`, one for each turn), or copy what it points at. Not
+reported: an array whose elements are all comptime-known, which is static;
+one kept in a local of its own block, where the branch of an `if` or the
+prong of a `switch` written without braces is not a block; one used only
+inside its block or turn; and the value a labeled block breaks with
+(`const s = blk: { ...; break :blk &.{ a, b }; };`), which is what the
+block gives, not a temporary of it or of a loop's turn the break leaves.
+Over fourteen public projects that form was fourteen of fifteen reports,
+in code that works, and the language reference says nothing of how long a
+temporary lives; one made in a loop's turn and given by a block in that
+turn is still the turn's.
+
 An entry a directory walker or iterator hands out is lent for one turn of
 its loop ([#386](https://github.com/kmoneil/zigvet/issues/386)), though
 its memory is not on the stack: `std.Io.Dir.Walker`'s `next()` gives each
@@ -200,12 +230,41 @@ its initializer; a method of the file's own; and the name passed to any
 other call, such as a function of the file's own that stores it, which is
 wrong or right by what the callee keeps.
 
-Not reported: the same passed to a call, such as
-`try map.put(gpa, topic.name.slice(), at)`, which is wrong or right by what
-the callee keeps (a `StringHashMap` keeps the key, a `BufMap` copies it);
-what points into a capture used only inside its branch or turn; and a
-capture whose type is declared in another file or made by a type function
-(`name: Small(249)`), whose fields the file cannot show.
+Stack memory made in a turn of a loop is kept past it the same way by a
+list or a map that outlives the turn
+([#410](https://github.com/kmoneil/zigvet/issues/410)): a temporary made in
+the turn, a local declared in it, or what points into a capture held by
+value of the loop or of an `if` in it, given to the same calls:
+
+```zig
+for (ys) |y| try lines.append(gpa, .{ .points = &.{ .{ 0, y }, .{ 8, y } } });
+```
+
+Every line points at the last turn's points. Copy what it points at into
+memory that outlives the loop, freed with what keeps it. The list or the
+map is std's by the type the file writes for it, an `ArrayList`, a
+`MultiArrayList`, a `HashMap` or an `ArrayHashMap` of any kind, or one
+named through its namespace (`std.array_hash_map.Auto`): the type of the
+binding it is called through, the initializer of that local
+(`std.StringHashMap(u32).init(gpa)`), or, for a capture, its input's
+(`lists: []std.ArrayList(T)`). Another type's
+`insert` or `put` may keep nothing, as a database's writes a row. A local
+list or map is reported when it is declared outside the loop and named
+after the statement that holds it, as for a block's local, so one emptied
+each turn and read only within it is not; one reached through a
+parameter, a capture or a container-level variable outlives the function.
+Not reported: stack memory kept past a block that is not a loop's body, or
+outside any loop, such as a temporary appended to a list the caller passes
+in ([#411](https://github.com/kmoneil/zigvet/issues/411)), which are not
+followed.
+
+Not reported: what points into a capture passed to any other call than
+those of a std list or map (above), such as a function of the file's own,
+which is wrong or right by what the callee keeps, or to a `std.BufMap`'s
+`put`, which copies it; what points into a capture used only inside its
+branch or turn; and a capture whose type is declared in another file or
+made by a type function (`name: Small(249)`), whose fields the file
+cannot show.
 
 Comptime-known memory is static and never reported: literals, `comptime`
 expressions, container-level declarations, `comptime` parameters, and calls
@@ -281,13 +340,16 @@ path:line:col: escape: <what> made here leaves <function> through <return | fiel
     hint: <one line on how to fix it>
 ```
 
-or, for a loop's capture stored to a local declared outside the loop,
+or, for a loop's capture, or a temporary made in a loop's body written
+without braces, stored to a local declared outside the loop,
 `<what> made here leaves its turn of the loop through local '<name>'`, and
 for an `if`'s capture kept in a local that outlives the `if`,
 `<what> made here leaves its branch of the if through local '<name>'`, and
-for a block's own local kept in a local of a block around it,
-`<what> made here leaves its block through local '<name>'`. An entry's
-name kept by a list or a map is reported as:
+for a block's own local or temporary kept in a local of a block around it,
+`<what> made here leaves its block through local '<name>'`. Stack memory
+of a loop's turn kept by a list or a map is reported as
+``<what> made here is kept by `<call>` past its turn of the loop``. An
+entry's name kept by a list or a map is reported as:
 
 ```
 path:line:col: escape: `entry.path` is kept by `list.append` past its turn of the loop, but `walker` writes over it on its next call to `next()` and frees it on `deinit()`: what is kept reads another path, or freed memory

@@ -30,6 +30,9 @@ pub const Sink = enum {
     /// A list or map that outlives the turn of the loop, through a call
     /// that keeps what it is given: `list.append(gpa, entry.path)` (#386).
     container,
+    /// The same, keeping stack memory made in the turn:
+    /// `list.append(gpa, &.{ x, y })` (#410).
+    turn_container,
 
     pub fn text(sink: Sink) []const u8 {
         return switch (sink) {
@@ -37,6 +40,7 @@ pub const Sink = enum {
             .outer_local => "outer local",
             .branch_local => "branch local",
             .block_local => "block local",
+            .turn_container => "turn container",
             else => @tagName(sink),
         };
     }
@@ -105,8 +109,9 @@ pub const Finding = struct {
         sink: Sink,
         /// The local it is stored to, for `Sink.outer_local`.
         local: []const u8 = "",
-        /// For `Sink.container`: the call that keeps it, as written
-        /// (`list.append`), the walker or iterator that lends it
+        /// For `Sink.container` and `Sink.turn_container`: the call that
+        /// keeps it, as written (`list.append`). For `Sink.container`,
+        /// also the walker or iterator that lends it
         /// (`walker`), and whether that frees it on `deinit()`, as a
         /// walker does.
         via: []const u8 = "",
@@ -823,6 +828,9 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
                 e.what, e.local,
             }),
             .container => try writeLent(w, e),
+            .turn_container => try w.print("{s} made here is kept by `{s}` past its turn of the loop", .{
+                e.what, e.via,
+            }),
             else => try w.print("{s} made here leaves {s} through {s}", .{
                 e.what, e.function, e.sink.text(),
             }),

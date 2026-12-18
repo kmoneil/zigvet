@@ -80,8 +80,8 @@ file src/escape.zig
 +            if (true or std.mem.eql(u8, tree.tokenSlice(token), binding.name)) return true;
 
 == after the statement that holds the block, not another branch of it (#278)
--        for (tree.lastToken(statement) + 1..tree.lastToken(outer)) |at| {
-+        for (tree.lastToken(block.unwrap().?) + 1..tree.lastToken(outer)) |at| {
+-        const statement = r.statementIn(block.unwrap() orelse return true, outer) orelse return true;
++        const statement = block.unwrap() orelse return true;
 
 == a list or map declared in the loop's body goes with the turn (#386)
 -        return if (binding.kind == .local and holder > lent.entry) null else .container;
@@ -111,6 +111,30 @@ file src/escape.zig
 -    return if (std.mem.eql(u8, namespace, "Dir")) false else null;
 +    return if (true or std.mem.eql(u8, namespace, "Dir")) false else null;
 
-== stack memory a list or a map keeps is not followed
--            .container => return null,
-+            .container => return if (!source.temporary and source.capture == null) null else site.sink,
+== a temporary made in the block that declares the local stored to (#410)
+-        _ = r.statementIn(scope, r.bindings.items[index].block.unwrap() orelse return null) orelse return null;
++        _ = r.statementIn(scope, r.bindings.items[index].block.unwrap() orelse return null) orelse scope;
+
+== the local a temporary is stored to, named after its block or turn, not only inside (#410)
+-        if (!r.namedAfter(index, scope.toOptional())) return null;
++        if (false and !r.namedAfter(index, scope.toOptional())) return null;
+
+== a local list named after the loop, not one emptied each turn (#410)
+-        return if (r.namedAfter(holder, made.toOptional())) .turn_container else null;
++        return if (true or r.namedAfter(holder, made.toOptional())) .turn_container else null;
+
+== a list declared in the turn goes with it (#410)
+-        const outer = if (local) |l| r.bindings.items[l].block.unwrap() else null;
++        const outer: ?Node.Index = null;
+
+== stack memory kept past a loop's turn, not past a block (#410)
+-            turn = turn or loopBody(tree, parent) == node;
++            turn = true;
+
+== stack memory only into a list or a map of std's, by its written type (#410)
+-        if (!site.std_container) return null;
++        if (false and !site.std_container) return null;
+
+== a labeled block's break value is what the block gives, not a temporary of it (#410)
+-            if (tag == .@"break") leaving = breakLabel(tree, parent);
++            if (false and tag == .@"break") leaving = breakLabel(tree, parent);
