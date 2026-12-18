@@ -131,8 +131,9 @@ and the fix reports nothing.
 ### escape
 
 A pointer or slice into stack memory leaves the function that made it:
-returned, stored through a parameter, or stored to a global. The caller
-reads memory the next call writes over.
+returned, stored through a parameter or to a global, or kept by a std
+list or map the caller passed in. The caller reads memory the next call
+writes over.
 
 ```zig
 fn scopes(monitoring: bool, asked: []const []const u8) []const []const u8 {

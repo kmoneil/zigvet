@@ -55,7 +55,9 @@
 //! outward, and kept in a local that outlives it: one declared outside the
 //! loop or the `if`, or one whose initializer is the `if` (`const text = if
 //! (said) |g| g.buf[0..g.len] else "";`). A store through a pointer capture
-//! is a store into what its loop or `if` walks.
+//! is a store into what its loop or `if` walks. What a std list or map
+//! reached through a parameter keeps (`out.append(gpa, &.{ y, y + 1 })`)
+//! is reported as a store through it is (#411).
 //!
 //! A local declared in a block is gone at the block's `}` the same way
 //! (#278): what points into its own memory, kept in a local of a block
@@ -380,8 +382,7 @@ const Rule = struct {
     fn reportedSink(r: *const Rule, site: SinkSite, source: Source) ?Sink {
         if (source.lent) |lent| return r.lentSink(site, lent);
         switch (site.sink) {
-            // Stack memory, only past the turn of the loop it is made in.
-            .container => return r.turnSink(site, source),
+            .container => return r.containerSink(site, source),
             .@"return" => return .@"return",
             // Only a capture of a loop or an `if` is gone before the local
             // is, and only when it is declared after the local, in scope at
@@ -398,7 +399,7 @@ const Rule = struct {
                 if (r.bindings.items[local].depth <= r.bindings.items[site.local.?].depth) return null;
                 return if (r.namedAfter(site.local.?, r.bindings.items[local].block)) .block_local else null;
             },
-            .branch_local, .block_local, .turn_container => unreachable,
+            .branch_local, .block_local, .turn_container, .outward_container => unreachable,
             // A named local stored outward is often deliberate: a context
             // pointer for the length of a call, a thread's `current`, `argv`
             // just before `execve`. A temporary stored outward never is, nor
@@ -483,12 +484,26 @@ const Rule = struct {
     }
 
     /// The sink of stack memory `source`, which `site`'s call keeps in a
+    /// list or a map of std's: past its turn of the loop (`turnSink`), or
+    /// out of the function, when the list or the map is reached through a
+    /// parameter and `source` is a temporary or points into an `if`'s
+    /// capture, as a store through a parameter reports (#411). A named
+    /// local kept so is usually pushed for the length of a call, and popped
+    /// by a `defer`.
+    fn containerSink(r: *const Rule, site: SinkSite, source: Source) ?Sink {
+        if (!site.std_container) return null;
+        if (r.turnSink(site, source)) |sink| return sink;
+        if (!source.temporary and source.capture == null) return null;
+        const holder = site.holder orelse return null;
+        return if (r.bindings.items[holder].kind == .parameter) .outward_container else null;
+    }
+
+    /// The sink of stack memory `source`, which `site`'s call keeps in a
     /// list or a map: past its turn of the loop, when it is made in a turn
     /// that the list or the map outlives (#410). A local one is declared
     /// outside the loop and named after the statement that holds it, as for
     /// a block's own local (#278); any other outlives the function.
     fn turnSink(r: *const Rule, site: SinkSite, source: Source) ?Sink {
-        if (!site.std_container) return null;
         const made = r.madeIn(source) orelse return null;
         const local: ?u32 = if (site.holder) |h| (if (r.bindings.items[h].kind == .local) h else null) else null;
         const outer = if (local) |l| r.bindings.items[l].block.unwrap() else null;

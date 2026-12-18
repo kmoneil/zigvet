@@ -81,7 +81,14 @@ Leaving the function:
   or to a container-level variable. Stores report temporaries and the
   captures of loops and `if`s only (below): a named local stored outward is usually
   deliberate (a context pointer for the length of a call, a thread's
-  `current`), and a store a `defer` undoes is not reported at all.
+  `current`), and a store a `defer` undoes is not reported at all;
+- kept by a list or a map of std's reached through a parameter, given to
+  its `append`, `put` and the like (`try out.append(gpa, &.{ y, y + 1 })`),
+  for the same temporaries and captures as a store through a parameter
+  ([#411](https://github.com/kmoneil/zigvet/issues/411)). A named local
+  kept so is usually pushed for the length of a call and popped by a
+  `defer` (`try stack.append(gpa, &frame); defer _ = stack.pop();`). The
+  list or the map is std's by its written type, as below.
 
 A `std.heap.FixedBufferAllocator` or `BufferFirstAllocator` keeps the
 buffer it is given, so what it hands out over the function's own memory is
@@ -253,10 +260,9 @@ list or map is reported when it is declared outside the loop and named
 after the statement that holds it, as for a block's local, so one emptied
 each turn and read only within it is not; one reached through a
 parameter, a capture or a container-level variable outlives the function.
-Not reported: stack memory kept past a block that is not a loop's body, or
-outside any loop, such as a temporary appended to a list the caller passes
-in ([#411](https://github.com/kmoneil/zigvet/issues/411)), which are not
-followed.
+Not reported: stack memory kept past a block that is not a loop's body,
+which is not followed. Outside any loop, a list or a map reached through a
+parameter reports a temporary it keeps as leaving the function (above).
 
 Not reported: what points into a capture passed to any other call than
 those of a std list or map (above), such as a function of the file's own,
@@ -348,8 +354,10 @@ for an `if`'s capture kept in a local that outlives the `if`,
 for a block's own local or temporary kept in a local of a block around it,
 `<what> made here leaves its block through local '<name>'`. Stack memory
 of a loop's turn kept by a list or a map is reported as
-``<what> made here is kept by `<call>` past its turn of the loop``. An
-entry's name kept by a list or a map is reported as:
+``<what> made here is kept by `<call>` past its turn of the loop``, and a
+temporary kept by a list or a map reached through a parameter as
+`` <what> made here leaves <function> through `<call>` ``. An entry's name
+kept by a list or a map is reported as:
 
 ```
 path:line:col: escape: `entry.path` is kept by `list.append` past its turn of the loop, but `walker` writes over it on its next call to `next()` and frees it on `deinit()`: what is kept reads another path, or freed memory
