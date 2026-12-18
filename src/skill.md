@@ -158,6 +158,13 @@ frees them, as the next `next()` of `dir.iterate()` writes over
 (`try list.append(gpa, entry.path)`) is reported; keep a copy,
 `const copy = try gpa.dupe(u8, entry.path);`, freed with what holds it.
 
+A block's own stack memory is gone at its `}`, and a loop's at the end of
+each turn, temporaries included: `&.{ y, y + 1 }` made in a loop and kept
+in a local declared before it reads the last turn's values. So is stack
+memory of a turn kept by a std `ArrayList` or `HashMap` declared outside
+the loop (`try lines.append(gpa, .{ .points = &.{ .{ 0, y }, .{ 8, y } } })`).
+Copy what it points at, or use it only within the block or the turn.
+
 ### freed
 
 A function returns what its own `defer` frees, so the caller gets freed

@@ -62,7 +62,10 @@
 //! around it, through a labeled block's `break` or a store, is reported
 //! when that local is named after the statement that holds the block, in
 //! the block that declares it. Named only inside, or only in another
-//! branch of the `if` or `switch` the block is one of, it is not.
+//! branch of the `if` or `switch` the block is one of, it is not. A
+//! temporary is gone with the block it is made in, and in a loop with the
+//! turn, braces or not, and is reported kept so the same way (#410); one
+//! a labeled block breaks with is what the block gives, not its own.
 //!
 //! An entry a directory walker or iterator hands out is lent for one turn
 //! of its loop the same way, though not on the stack (#386): the next
@@ -70,7 +73,10 @@
 //! `basename`, and its `deinit()` frees them, and the next `next()` of a
 //! `Dir.Iterator` writes over an entry's `name`. One kept by a list or a
 //! map declared outside the loop, through `append`, `put` and the like
-//! (`std_keeping_methods`), is reported; stack memory kept so is not.
+//! (`std_keeping_methods`), is reported. So is stack memory of a turn
+//! (a temporary made in it, a local declared in it, what points into a
+//! capture held by value) kept by std's list or map, by its written type,
+//! that outlives the turn (#410).
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -337,16 +343,9 @@ const Rule = struct {
     /// through `sink`.
     fn finding(r: *Rule, site: SinkSite, value: Node.Index, source: Source, sink: Sink) Allocator.Error!Finding {
         const tree = r.tree;
-        const hint = if (source.lent != null)
-            try r.arena.print("keep a copy: `const copy = try {s}.dupe(u8, {s});`, freed with what holds it", .{
-                if (site.allocator) |a| tree.getNodeSource(a) else "gpa", tree.getNodeSource(value),
-            })
-        else if (source.capture) |capture|
-            try r.captureHint(capture, sink, source.hint)
-        else if (sink == .block_local) hint_block else source.hint;
         return .{
             .offset = tree.tokenStart(source.token),
-            .hint = hint,
+            .hint = try r.hintOf(site, value, source, sink),
             .detail = .{ .escape = .{
                 .what = source.what,
                 .function = r.function_name,
@@ -359,13 +358,30 @@ const Rule = struct {
         };
     }
 
+    /// The hint for `source`, found in `value`, which `site` stores, left
+    /// through `sink`.
+    fn hintOf(r: *Rule, site: SinkSite, value: Node.Index, source: Source, sink: Sink) Allocator.Error![]const u8 {
+        const tree = r.tree;
+        const allocator = if (site.allocator) |a| tree.getNodeSource(a) else "gpa";
+        if (source.lent != null) return r.arena.print("keep a copy: `const copy = try {s}.dupe(u8, {s});`, freed with what holds it", .{
+            allocator, tree.getNodeSource(value),
+        });
+        const otherwise = switch (sink) {
+            .outer_local => hint_turn,
+            .block_local => hint_block,
+            .turn_container => try r.arena.print("copy what it points at into memory that outlives the loop, such as with `{s}.dupe`, freed with what keeps it", .{allocator}),
+            else => source.hint,
+        };
+        return if (source.capture) |capture| r.captureHint(capture, sink, otherwise) else otherwise;
+    }
+
     /// The sink `source`, a value `site` stores, is reported through, if
     /// it is reported at all.
     fn reportedSink(r: *const Rule, site: SinkSite, source: Source) ?Sink {
         if (source.lent) |lent| return r.lentSink(site, lent);
         switch (site.sink) {
-            // Only a lent name is reported kept by a list or a map, so far.
-            .container => return null,
+            // Stack memory, only past the turn of the loop it is made in.
+            .container => return r.turnSink(site, source),
             .@"return" => return .@"return",
             // Only a capture of a loop or an `if` is gone before the local
             // is, and only when it is declared after the local, in scope at
@@ -375,13 +391,14 @@ const Rule = struct {
                     if (capture < site.since) return null;
                     return if (r.bindings.items[capture].copy == .@"if") .branch_local else .outer_local;
                 }
+                if (source.made) |made| return r.temporarySink(site.local.?, made);
                 // A local of a block inside the one that declares the
                 // local stored to, which is read after that block (#278).
                 const local = source.local orelse return null;
                 if (r.bindings.items[local].depth <= r.bindings.items[site.local.?].depth) return null;
                 return if (r.namedAfter(site.local.?, r.bindings.items[local].block)) .block_local else null;
             },
-            .branch_local, .block_local => unreachable,
+            .branch_local, .block_local, .turn_container => unreachable,
             // A named local stored outward is often deliberate: a context
             // pointer for the length of a call, a thread's `current`, `argv`
             // just before `execve`. A temporary stored outward never is, nor
@@ -411,14 +428,99 @@ const Rule = struct {
         const tree = r.tree;
         const binding = r.bindings.items[index];
         const outer = binding.block.unwrap() orelse return true;
-        var statement = block.unwrap() orelse return true;
-        while (r.types.parents[@backingInt(statement)].unwrap()) |parent| : (statement = parent) {
-            if (parent == outer) break;
-        } else return true;
+        const statement = r.statementIn(block.unwrap() orelse return true, outer) orelse return true;
         for (tree.lastToken(statement) + 1..tree.lastToken(outer)) |at| {
             const token: Ast.TokenIndex = @intCast(at);
             if (tree.tokenTag(token) != .identifier or tree.tokenTag(token - 1) == .period) continue;
             if (std.mem.eql(u8, tree.tokenSlice(token), binding.name)) return true;
+        }
+        return false;
+    }
+
+    /// The statement of `outer`, a block, that holds `node`, when `node` is
+    /// inside `outer` and not `outer` itself.
+    fn statementIn(r: *const Rule, node: Node.Index, outer: Node.Index) ?Node.Index {
+        var statement = node;
+        while (r.types.parents[@backingInt(statement)].unwrap()) |parent| : (statement = parent) {
+            if (parent == outer) return statement;
+        }
+        return null;
+    }
+
+    /// The innermost block or body of a loop that `node` is in: what a
+    /// temporary made there lives as long as (#410). A loop's body is gone
+    /// at the end of each turn, written in braces or not. A temporary in
+    /// the value of a labeled `break` is what that block gives
+    /// (`break :blk &.{ a, b };`), so not one of the blocks or turns the
+    /// break leaves.
+    fn scopeOf(r: *const Rule, node: Node.Index) Node.Index {
+        const tree = r.tree;
+        var child = node;
+        var leaving: ?[]const u8 = null;
+        while (r.types.parents[@backingInt(child)].unwrap()) |parent| : (child = parent) {
+            const tag = tree.nodeTag(parent);
+            if (leaving) |label| {
+                if (isBlock(tag) and std.mem.eql(u8, blockLabel(tree, parent) orelse "", label)) leaving = null;
+                continue;
+            }
+            if (tag == .@"break") leaving = breakLabel(tree, parent);
+            if (isBlock(tag)) return parent;
+            if (loopBody(tree, parent) == child) return child;
+        }
+        return child;
+    }
+
+    /// The sink of a temporary made at `made`, stored to local `index`: its
+    /// block, or its turn of a loop whose body has no braces, when that is
+    /// inside the block that declares the local, and the local is named
+    /// after the statement that holds it (#410), as for a block's own local
+    /// (#278).
+    fn temporarySink(r: *const Rule, index: u32, made: Node.Index) ?Sink {
+        const scope = r.scopeOf(made);
+        _ = r.statementIn(scope, r.bindings.items[index].block.unwrap() orelse return null) orelse return null;
+        if (!r.namedAfter(index, scope.toOptional())) return null;
+        return if (isBlock(r.tree.nodeTag(scope))) .block_local else .outer_local;
+    }
+
+    /// The sink of stack memory `source`, which `site`'s call keeps in a
+    /// list or a map: past its turn of the loop, when it is made in a turn
+    /// that the list or the map outlives (#410). A local one is declared
+    /// outside the loop and named after the statement that holds it, as for
+    /// a block's own local (#278); any other outlives the function.
+    fn turnSink(r: *const Rule, site: SinkSite, source: Source) ?Sink {
+        if (!site.std_container) return null;
+        const made = r.madeIn(source) orelse return null;
+        const local: ?u32 = if (site.holder) |h| (if (r.bindings.items[h].kind == .local) h else null) else null;
+        const outer = if (local) |l| r.bindings.items[l].block.unwrap() else null;
+        if (!r.turnWithin(made, outer)) return null;
+        const holder = local orelse return .turn_container;
+        return if (r.namedAfter(holder, made.toOptional())) .turn_container else null;
+    }
+
+    /// Where the stack memory `source` points into is gone: at the end of
+    /// a temporary's block or turn, a local's block, or a capture's branch
+    /// or turn.
+    fn madeIn(r: *const Rule, source: Source) ?Node.Index {
+        if (source.made) |made| return r.scopeOf(made);
+        if (source.local) |local| return r.bindings.items[local].block.unwrap();
+        const capture = source.capture orelse return null;
+        const input = r.bindings.items[capture].init.unwrap() orelse return null;
+        const captor = r.types.parents[@backingInt(input)].unwrap() orelse return null;
+        if (loopBody(r.tree, captor)) |body| return body;
+        return (r.tree.fullIf(captor) orelse return null).ast.then_expr;
+    }
+
+    /// Whether the body of a loop is `scope` or around it, inside `outer`,
+    /// a block around `scope`, or, when `outer` is null, inside the
+    /// function: memory gone with `scope` is gone with that loop's turn.
+    fn turnWithin(r: *const Rule, scope: Node.Index, outer: ?Node.Index) bool {
+        const tree = r.tree;
+        var node = scope;
+        var turn = false;
+        while (r.types.parents[@backingInt(node)].unwrap()) |parent| : (node = parent) {
+            turn = turn or loopBody(tree, parent) == node;
+            const end = if (outer) |o| parent == o else tree.nodeTag(parent) == .fn_decl;
+            if (end) return turn;
         }
         return false;
     }
@@ -724,7 +826,7 @@ const Rule = struct {
                     try r.stores.append(r.arena, .{ .binding = index, .value = rhs, .part = true });
                 }
                 try r.fieldStore(index, root, lhs);
-                if (r.capturedSince(index, from)) try r.sinks.append(r.arena, .{
+                if (r.capturedSince(index, from, node)) try r.sinks.append(r.arena, .{
                     .value = rhs,
                     .sink = .outer_local,
                     .target = lhs,
@@ -752,6 +854,7 @@ const Rule = struct {
         if (r.types.callee(callee) != null or r.keepsCopies(receiver)) return;
         const root = rootOf(tree, receiver)[0];
         const holder: ?u32 = if (tree.nodeTag(root) == .identifier) r.resolved.get(root) else null;
+        const written = r.writtenType(receiver) orelse "";
         const arguments = call.ast.params;
         for (arguments) |argument| try r.sinks.append(r.arena, .{
             .value = argument,
@@ -760,19 +863,29 @@ const Rule = struct {
             .via = callee,
             .holder = holder,
             .allocator = if (arguments.len == given) arguments[0] else null,
+            .std_container = isStdContainer(written),
         });
     }
 
     /// Whether `receiver` is a `std.BufMap` or `std.BufSet`, as its type,
     /// or the initializer of the local it names, writes it.
     fn keepsCopies(r: *Rule, receiver: Node.Index) bool {
-        const tree = r.tree;
-        const written = if (r.typeOf(receiver, 0)) |t| tree.getNodeSource(t) else written: {
-            if (tree.nodeTag(receiver) != .identifier) return false;
-            const binding = r.bindings.items[r.resolved.get(receiver) orelse return false];
-            break :written tree.getNodeSource(binding.init.unwrap() orelse return false);
-        };
+        const written = r.writtenType(receiver) orelse return false;
         return std.mem.find(u8, written, "BufMap") != null or std.mem.find(u8, written, "BufSet") != null;
+    }
+
+    /// The type of `receiver` as the file writes it: its own
+    /// (`typeOf`), the initializer of the local it names
+    /// (`std.StringHashMap(u32).init(gpa)`), or for a capture, the type of
+    /// its input (`[]std.ArrayList(T)` of `for (lists) |*list|`).
+    fn writtenType(r: *Rule, receiver: Node.Index) ?[]const u8 {
+        const tree = r.tree;
+        if (r.typeOf(receiver, 0)) |t| return tree.getNodeSource(t);
+        if (tree.nodeTag(receiver) != .identifier) return null;
+        const binding = r.bindings.items[r.resolved.get(receiver) orelse return null];
+        const init = binding.init.unwrap() orelse return null;
+        if (binding.kind == .capture) if (r.typeOf(init, 0)) |t| return tree.getNodeSource(t);
+        return tree.getNodeSource(init);
     }
 
     /// Records a store to `target` as one to a field of local `index`,
@@ -803,10 +916,12 @@ const Rule = struct {
     /// Whether something gone before binding `index` is in scope, or was
     /// declared at binding `from` or after: a capture held by value in a
     /// loop or an `if`, declared after `index`, or a local of a block inside
-    /// the one that declares `index` (#278). A store to `index` from there
-    /// outlives it.
-    fn capturedSince(r: *const Rule, index: u32, from: u32) bool {
+    /// the one that declares `index` (#278). Or whether `store` is in a
+    /// block or a turn of a loop inside that one, where a temporary is gone
+    /// before `index` is (#410). A store to `index` from there outlives it.
+    fn capturedSince(r: *const Rule, index: u32, from: u32, store: Node.Index) bool {
         if (r.copiedSince(from)) return true;
+        if (r.scopeOf(store).toOptional() != r.bindings.items[index].block) return true;
         const depth = r.bindings.items[index].depth;
         // Scope holds binding indices in the order they were declared.
         var i = r.scope.items.len;
@@ -1024,6 +1139,9 @@ const Rule = struct {
         /// A temporary, `&.{...}` or `&f()`, which nothing else can name.
         /// Otherwise a named local, parameter or capture.
         temporary: bool,
+        /// The initializer or call a temporary is made of: it lives as long
+        /// as the block or the turn of a loop it is made in (#410).
+        made: ?Node.Index = null,
         /// The capture held by value in a loop or an `if` that it points
         /// into: a copy gone with its turn or branch.
         capture: ?u32 = null,
@@ -1815,7 +1933,7 @@ const Rule = struct {
             .grouped_expression => return r.addressSource(tree.nodeData(operand).node_and_token[0], amp),
             .call_one, .call_one_comma, .call, .call_comma => {
                 if (r.isComptime(operand)) return null;
-                return .{ .token = amp, .what = "result of a call", .hint = r.storageHint(), .temporary = true };
+                return .{ .token = amp, .what = "result of a call", .hint = r.storageHint(), .temporary = true, .made = operand };
             },
             .identifier => {
                 const index = r.resolved.get(operand) orelse return null;
@@ -1838,7 +1956,7 @@ const Rule = struct {
             },
             else => {
                 if (!isInit(tree.nodeTag(operand)) or r.isComptime(operand)) return null;
-                return .{ .token = amp, .what = initWhat(tree, operand), .hint = hint_literal, .temporary = true };
+                return .{ .token = amp, .what = initWhat(tree, operand), .hint = hint_literal, .temporary = true, .made = operand };
             },
         }
     }
@@ -1867,6 +1985,7 @@ const Rule = struct {
                 .what = initWhat(tree, sliced),
                 .hint = hint_literal,
                 .temporary = true,
+                .made = sliced,
             },
         }
         // Slicing a pointer that is itself to the stack.
@@ -2359,6 +2478,11 @@ const SinkSite = struct {
     via: ?Node.Index = null,
     holder: ?u32 = null,
     allocator: ?Node.Index = null,
+    /// For `.container`: whether what it is called on is a list or a map of
+    /// std's, by its written type (`isStdContainer`), the only one stack
+    /// memory is followed into (#410). Another type's `insert` or `put` may
+    /// keep nothing: a database's writes a row.
+    std_container: bool = false,
 };
 
 /// Whether `node` names memory that outlives the statement it is in: a
@@ -2445,6 +2569,37 @@ fn initWhat(tree: *const Ast, node: Node.Index) []const u8 {
         .array_init_one, .array_init_one_comma, .array_init, .array_init_comma => "array literal",
         else => "struct literal",
     };
+}
+
+fn isBlock(tag: Node.Tag) bool {
+    return switch (tag) {
+        .block, .block_semicolon, .block_two, .block_two_semicolon => true,
+        else => false,
+    };
+}
+
+/// The body of `node` when it is a `for` or a `while`: what runs once a
+/// turn.
+fn loopBody(tree: *const Ast, node: Node.Index) ?Node.Index {
+    if (tree.fullFor(node)) |full| return full.ast.then_expr;
+    if (tree.fullWhile(node)) |full| return full.ast.then_expr;
+    return null;
+}
+
+/// Whether `written`, a type as the file writes it, is one of std's lists
+/// or maps: an `ArrayList`, a `MultiArrayList`, a `HashMap` or an
+/// `ArrayHashMap` of any kind, or one named through its namespace
+/// (`std.array_list.Aligned`, `std.array_hash_map.Auto`).
+fn isStdContainer(written: []const u8) bool {
+    const names = [_][]const u8{ "ArrayList", "HashMap", "array_list", "hash_map" };
+    for (names) |name| if (std.mem.find(u8, written, name) != null) return true;
+    return false;
+}
+
+/// The label a `break` names, if any.
+fn breakLabel(tree: *const Ast, node: Node.Index) ?[]const u8 {
+    const label = tree.nodeData(node).opt_token_and_opt_node[0].unwrap() orelse return null;
+    return tree.tokenSlice(label);
 }
 
 fn blockLabel(tree: *const Ast, block: Node.Index) ?[]const u8 {
@@ -3328,6 +3483,7 @@ test "a capture held by value in a loop is a copy made for one turn (#34)" {
         \\16:47 address of a field of parameter 't' -> nestedMethod through return
         \\17:51 address of a field of parameter 't' -> nestedAddress through return
         \\18:84 anonymous array -> temporaryThroughCapture through out param
+        \\23:98 anonymous array -> a loop in temporaryIntoLocal through local 'bufs'
         \\
     );
 }
