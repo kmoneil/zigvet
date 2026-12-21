@@ -1,0 +1,12 @@
+# mixed's guards (#415): each what keeps a report out, and the edit that
+# takes it away. Run with scripts/guardcheck.sh; with any one of them
+# gone, a test must fail.
+file src/mixed.zig
+
+== an operator C binds tighter than the one before it, not looser
+-            if (chain.tight(k) > chain.tight(k - 1)) return k;
++            if (chain.tight(k) != chain.tight(k - 1)) return k;
+
+== a chain read once, from its last operator
+-        if (tightness(tree, last) == null or inner.isSet(i)) continue;
++        if (tightness(tree, last) == null) continue;

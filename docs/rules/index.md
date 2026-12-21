@@ -83,6 +83,7 @@ allocator copied while the original goes on allocating.
 | [parsed](parsed.md) | An `i64`, `isize` or `i128` from `parseInt` in a plain `-` or `+` with nothing bounding it first (`now_s - at`, `at` parsed from a header) | One of the type's two ends overflows whatever the other operand is, and the text's writer picks it: a remote panic, or a wrapped result in ReleaseFast |
 | [capped](capped.md) | `+`, `*` or `<<` by a constant or `@sizeOf(T)` straight on `@min(x, N)` (`2 * @min(h, 11)`, with N a number or an array's `.len`), or on a `const` set to it with no type written | `@min` types it as the narrowest unsigned integer that holds N, a `u4` for 11, so `2 *` it overflows from 8: a panic, or a wrong value in ReleaseFast; a shift drops bits in every mode |
 | [moot](moot.md) | A saturating `-\|` or `+\|` after an assert that rules out the case it saturates in (`x -\| 1` after `std.debug.assert(x != 0)`, or after `if (x == 0) unreachable;`) | The assert panics first in Debug and ReleaseSafe, and in ReleaseFast it is a promise the optimizer keeps by dropping the saturation: the case wraps, where the operator says 0 |
+| [mixed](mixed.md) | `&`, `^` and `\|` mixed without parentheses, an `&` after a `\|` or a `^`, or a `^` after a `\|` (`0x80 \| x & 0x3f`) | Zig gives the three one precedence, left to right, so it is `(0x80 \| x) & 0x3f`, which loses the 0x80; C, Rust and Python bind `&` tightest and `\|` loosest, and read `0x80 \| (x & 0x3f)`. The compiler and `zig fmt` say nothing |
 
 ## Portability
 
