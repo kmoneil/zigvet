@@ -105,14 +105,15 @@ and the fix reports nothing.
 - narrow: a `u8` or `u16` offset plus a constant as an index or a
   `usize` argument, computed in the narrow type before it is widened.
 - counter: a `u8` or `u16` counter stepped while it is less than the
-  `.len` of the slice it walks, which overflows on a longer slice.
+  `.len` of the slice it walks.
 - remainder: a remainder by hand, `x - @divFloor(x, d) * d`, whose
-  product overflows near the type's minimum, where `@mod` does not.
+  product overflows near the type's minimum.
 - parsed: an `i64` from `parseInt` in a plain `-` or `+` with nothing
   bounding it first, which overflows for a value the text's writer picks.
 - capped: arithmetic on `@min(x, N)` past the narrow type it gives
   (`u4` for 11).
 - moot: `x -| 1` after `assert(x != 0)`, which wraps in ReleaseFast.
+- mixed: `a | b & c`, which Zig groups as `(a | b) & c`.
 - lenient: a Content-Length read with `parseInt`, which takes `+5`.
 - unseen: `@hasDecl` of a non-`pub` declaration, always false.
 - opath: a directory opened without `.iterate = true`, then listed,
@@ -1383,6 +1384,33 @@ const std = @import("std");
 pub fn indexOf(found: u16) u8 {
     std.debug.assert(found != 0);
     return @intCast(found - 1);
+}
+```
+
+### mixed
+
+`&`, `^` and `|` mixed without parentheses, an `&` after a `|` or a `^`,
+or a `^` after a `|`. Zig gives the three one precedence, left to right,
+where C, Rust and Python bind `&` tightest and `|` loosest. So
+`0x80 | x & 0x3f` is `(0x80 | x) & 0x3f`, which loses the 0x80, and
+neither the compiler nor `zig fmt` says so.
+
+```zig
+/// The last byte of a character's UTF-8 form.
+fn continuation(c: u21) u8 {
+    return @intCast(0x80 | c & 0x3f);
+}
+```
+
+Write the parentheses. Work out which grouping the code needs before
+picking one: the one C reads is most often meant, but the other is what
+the code has done so far. `a & b | c` is the same in both, and is not
+reported.
+
+```zig
+/// The last byte of a character's UTF-8 form.
+fn continuation(c: u21) u8 {
+    return @intCast(0x80 | (c & 0x3f));
 }
 ```
 
