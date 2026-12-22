@@ -103,10 +103,6 @@ file src/escape.zig
 -            if (r.types.containerOf(walked, 0) != null) return null;
 +            if (false and r.types.containerOf(walked, 0) != null) return null;
 
-== the file's own walk or iterate, not Dir's
--        if (tree.nodeTag(callee) != .field_access or r.types.callee(callee) != null) return null;
-+        if (tree.nodeTag(callee) != .field_access) return null;
-
 == an Iterator only of Dir
 -    return if (std.mem.eql(u8, namespace, "Dir")) false else null;
 +    return if (true or std.mem.eql(u8, namespace, "Dir")) false else null;
@@ -138,6 +134,18 @@ file src/escape.zig
 == a labeled block's break value is what the block gives, not a temporary of it (#410)
 -            if (tag == .@"break") leaving = breakLabel(tree, parent);
 +            if (false and tag == .@"break") leaving = breakLabel(tree, parent);
+
+== a call that can fail gives a local its payload only under a try or a catch (#430)
+-        if (types.canFail(tree, fn_decl) != unwrapped) return null;
++        if (false and types.canFail(tree, fn_decl) != unwrapped) return null;
+
+== a method keeps what it gives a list or a map of std's, not a type of the file's own (#431)
+-            if (!isStdContainer(written)) continue;
++            if (false and !isStdContainer(written)) continue;
+
+== a method keeps what it gives a list reached from its receiver, not one of its own (#431)
+-            if (!through_field or tree.nodeTag(root) != .identifier or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(root)), self)) continue;
++            if (false and (!through_field or tree.nodeTag(root) != .identifier or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(root)), self))) continue;
 
 == a named local kept by a parameter's list, usually pushed for the call and popped (#411)
 -        if (!source.temporary and source.capture == null) return null;

@@ -203,6 +203,9 @@ const Rule = struct {
     /// The file's functions looked at so far, to which parameters their
     /// result holds a copy of (`carriedOf`).
     carried: std.AutoHashMapUnmanaged(Node.Index, Carried) = .empty,
+    /// The file's methods looked at so far, to which parameters they keep
+    /// in their receiver (`keptOf`).
+    kept: std.AutoHashMapUnmanaged(Node.Index, Carried) = .empty,
 
     /// The function being checked.
     function_name: []const u8 = "",
@@ -672,6 +675,7 @@ const Rule = struct {
             .call_one, .call_one_comma, .call, .call_comma => {
                 try r.walkChildren(node);
                 try r.keepingCall(node);
+                try r.keptCall(node);
             },
 
             else => try r.walkChildren(node),
@@ -720,15 +724,38 @@ const Rule = struct {
     /// The type a local is declared with and how it holds its value: as
     /// written, or as its initializer writes it (`const o = Option{};`),
     /// or, with neither, the type of the name or field it copies
-    /// (`var o = base;` with `base: Option`), a copy of its own (#337).
+    /// (`var o = base;` with `base: Option`), a copy of its own (#337), or
+    /// the type the call that makes it is declared to return (#430).
     fn localType(r: *Rule, decl: Ast.full.VarDecl) struct { Node.OptionalIndex, Storage } {
         const tree = r.tree;
         const type_expr = typeOfLocal(tree, decl.ast.type_node, decl.ast.init_node);
         const storage = storageOfLocal(tree, decl.ast.type_node, decl.ast.init_node);
         if (type_expr != .none) return .{ type_expr, storage };
         const init = decl.ast.init_node.unwrap() orelse return .{ type_expr, storage };
-        const copied = r.typeOf(init, 0) orelse return .{ type_expr, storage };
+        const copied = r.typeOf(init, 0) orelse r.returnedType(init) orelse return .{ type_expr, storage };
         return .{ copied.toOptional(), storageOfType(tree, copied) };
+    }
+
+    /// The type of what the call `init` gives a local, when it calls a
+    /// function of the file's own (#430): `Client` for
+    /// `var c = try run.connect();` with `run: *Server` and
+    /// `fn connect(_: *Server) !Client`. Most locals are declared so, with
+    /// no type written. Under a `try` or a `catch` for a function that can
+    /// fail, and plainly for one that cannot: any other way, the local
+    /// holds an error union. Not through a parameter that is `anytype`,
+    /// whose methods no file shows.
+    fn returnedType(r: *Rule, init: Node.Index) ?Node.Index {
+        const tree = r.tree;
+        const call_node, const unwrapped = switch (tree.nodeTag(init)) {
+            .@"try" => .{ tree.nodeData(init).node, true },
+            .@"catch" => .{ tree.nodeData(init).node_and_node[0], true },
+            else => .{ init, false },
+        };
+        var buffer: [1]Node.Index = undefined;
+        const call = tree.fullCall(&buffer, call_node) orelse return null;
+        const fn_decl = (r.types.callee(call.ast.fn_expr) orelse return null)[0];
+        if (types.canFail(tree, fn_decl) != unwrapped) return null;
+        return types.returned(tree, fn_decl);
     }
 
     /// Records the target of every assignment in a deferred expression,
@@ -919,6 +946,100 @@ const Rule = struct {
             .allocator = if (arguments.len == given) arguments[0] else null,
             .std_container = isStdContainer(written),
         });
+    }
+
+    /// Records each argument that a method of the file's own keeps in its
+    /// receiver (`keptOf`) as stored into the local it is called on (#431),
+    /// when the receiver is the local's own memory: the local, or a field
+    /// of it held by value. `try res.headers.put("X-Count", s);`, with a
+    /// `put` that appends its `value` to `h.list`, puts `s` in `res` as
+    /// `res.body = s;` does, and `return res;` takes it out of the
+    /// function. A local that is a pointer has no struct for its type
+    /// here, so what it points at, which is not the function's, is left
+    /// alone, as a store through it is.
+    fn keptCall(r: *Rule, node: Node.Index) Allocator.Error!void {
+        if (r.comptime_depth > 0) return;
+        const tree = r.tree;
+        var buffer: [1]Node.Index = undefined;
+        const call = tree.fullCall(&buffer, node).?;
+        const callee = call.ast.fn_expr;
+        if (tree.nodeTag(callee) != .field_access) return;
+        const receiver, const name = tree.nodeData(callee).node_and_token;
+        const p = r.place(receiver, 0) orelse return;
+        const container = r.types.containerOf(p.type_expr.unwrap() orelse return, 0) orelse return;
+        const fn_decl = r.types.member(container, .function, tree.tokenSlice(name)) orelse return;
+        const kept = try r.keptOf(fn_decl);
+        for (call.ast.params, 1..) |argument, param| {
+            if (param >= Carried.bit_length or !kept.isSet(param)) continue;
+            try r.stores.append(r.arena, .{ .binding = p.binding, .value = argument, .part = true });
+        }
+    }
+
+    /// Which parameters of `fn_decl`, a method of the file's own, it keeps
+    /// in its receiver, so that what points into the argument stays in
+    /// what the method was called on (#431). The receiver is its first
+    /// parameter (`h: *Headers`). A parameter is kept when it is stored to
+    /// a field or an element reached from the receiver (`h.value =
+    /// value;`), or given to a keeping method of a std list or map reached
+    /// from it (`try h.list.append(h.arena, .{ name, value });`): by its
+    /// name or as a slice of it, as in `carriedOf`. Not one copied first
+    /// (`try h.arena.dupe(u8, value)`), nor what the method's own calls
+    /// keep.
+    fn keptOf(r: *Rule, fn_decl: Node.Index) Allocator.Error!Carried {
+        if (r.kept.get(fn_decl)) |known| return known;
+        const tree = r.tree;
+        const proto_node, const body = tree.nodeData(fn_decl).node_and_node;
+        var buffer: [1]Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, proto_node).?;
+        var kept: Carried = .empty;
+        var given: std.ArrayList(Node.Index) = .empty;
+        var params = proto.iterate(tree);
+        if (params.next()) |first| if (first.name_token) |name| {
+            const self = tree.tokenSlice(name);
+            var whole: std.ArrayList(Node.Index) = .empty;
+            try storedIn(r.arena, tree, body, &.{self}, &whole, &given);
+            try r.givenToKeep(body, self, &given);
+        };
+        var values: std.ArrayList(Node.Index) = .empty;
+        for (given.items) |value| try r.leaves(value, &values);
+        for (values.items) |value| {
+            if (slicedParam(tree, proto, value)) |param| {
+                if (param < Carried.bit_length) kept.set(param);
+                continue;
+            }
+            if (tree.nodeTag(value) != .identifier) continue;
+            if (paramIndex(tree, proto, tree.tokenSlice(tree.nodeMainToken(value)))) |param| kept.set(param);
+        }
+        try r.kept.put(r.arena, fn_decl, kept);
+        return kept;
+    }
+
+    /// Appends each argument that `body`, a method's, gives to a keeping
+    /// method (`std_keeping_methods`) of a std list or map reached from
+    /// its receiver `self`: `.{ name, value }` of `try
+    /// h.list.append(h.arena, .{ name, value });`. Not in the functions
+    /// and types declared in it, and not a `std.BufMap` or `std.BufSet`,
+    /// which keeps a copy.
+    fn givenToKeep(r: *Rule, body: Node.Index, self: []const u8, out: *std.ArrayList(Node.Index)) Allocator.Error!void {
+        const tree = r.tree;
+        var stack: std.ArrayList(Node.Index) = .empty;
+        try children.append(r.arena, tree, body, &stack);
+        while (stack.pop()) |node| {
+            var buffer: [2]Node.Index = undefined;
+            if (tree.nodeTag(node) == .fn_decl or tree.fullContainerDecl(&buffer, node) != null) continue;
+            try children.append(r.arena, tree, node, &stack);
+            var call_buffer: [1]Node.Index = undefined;
+            const call = tree.fullCall(&call_buffer, node) orelse continue;
+            const callee = call.ast.fn_expr;
+            if (tree.nodeTag(callee) != .field_access) continue;
+            const holder, const name = tree.nodeData(callee).node_and_token;
+            if (!std_keeping_methods.has(tree.tokenSlice(name))) continue;
+            const root, const through_field = rootOf(tree, holder);
+            if (!through_field or tree.nodeTag(root) != .identifier or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(root)), self)) continue;
+            const written = tree.getNodeSource(r.types.typeOf(holder, 0) orelse continue);
+            if (!isStdContainer(written)) continue;
+            try out.appendSlice(r.arena, call.ast.params);
+        }
     }
 
     /// Whether `receiver` is a `std.BufMap` or `std.BufSet`, as its type,
@@ -1427,7 +1548,9 @@ const Rule = struct {
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, unwrappedCall(tree, init)) orelse return null;
         const callee = call.ast.fn_expr;
-        if (tree.nodeTag(callee) != .field_access or r.types.callee(callee) != null) return null;
+        // A `walk` or an `iterate` of the file's own gives its local a
+        // type (`returnedType`), and `lenderOf` does not come here.
+        if (tree.nodeTag(callee) != .field_access) return null;
         const receiver, const name_token = tree.nodeData(callee).node_and_token;
         const name = tree.tokenSlice(name_token);
         // `Dir.walk(dir, gpa)` passes the directory the method form is
@@ -3594,6 +3717,102 @@ test "a receiver held in what its method returns (#100)" {
         \\13:101 address of local 'name' -> byValue through return
         \\
     );
+}
+
+test "a local with no type written has the type the call that makes it returns (#430)" {
+    try expectEscapes(
+        \\const Client = struct {
+        \\    store: [64]u8 = undefined,
+        \\    fn init() Client { return .{}; }
+        \\    fn response(c: *Client) !Response { return .{ .head = c.store[0..4] }; }
+        \\};
+        \\const Response = struct { head: []const u8 };
+        \\const Server = struct { fn connect(_: *Server) !Client { return .{}; } };
+        \\fn connect(run: *Server) !Client { return run.connect(); }
+        \\fn tried(run: *Server) !Response { var c = try run.connect(); const res = try c.response(); return res; }
+        \\fn caught(run: *Server) !Response { var c = run.connect() catch return error.Down; return c.response(); }
+        \\fn plain() !Response { var c = Client.init(); return c.response(); }
+        \\fn named(run: *Server) ![]const u8 { var c = try connect(run); c.store[0] = 1; return c.store[0..2]; }
+        \\fn field(run: *Server) !*const [64]u8 { var c = try run.connect(); c.store[0] = 1; return &c.store; }
+        // An error union held as it is has no fields: its payload is typed where it is captured.
+        \\fn held(run: *Server) !Response { const made = run.connect(); if (made) |client| { var c = client; return c.response(); } else |err| return err; }
+    ,
+        \\9:79 address of local 'c' -> tried through return
+        \\10:91 address of local 'c' -> caught through return
+        \\11:54 address of local 'c' -> plain through return
+        \\12:87 slice of a field of local 'c' -> named through return
+        \\13:91 address of a field of local 'c' -> field through return
+        \\14:107 address of local 'c' -> held through return
+        \\
+    );
+}
+
+test "not reported: a local made by a call the file does not show the type of, or one that returns a pointer (#430)" {
+    try expectEscapes(
+        \\const Client = struct {
+        \\    store: [64]u8 = undefined,
+        \\    fn response(c: *Client) !Response { return .{ .head = c.store[0..4] }; }
+        \\};
+        \\const Response = struct { head: []const u8 };
+        \\const Server = struct { fn connect(_: *Server) !Client { return .{}; } fn open(_: *Server) !*Client { return error.Down; } };
+        // `anytype`: no file shows its methods.
+        \\fn any(run: anytype) !Response { var c = try run.connect(); return c.response(); }
+        // A function from elsewhere, and one that returns a pointer to memory not the local's.
+        \\fn elsewhere(run: *other.Server) !Response { var c = try run.connect(); return c.response(); }
+        \\fn pointed(run: *Server) !Response { const c = try run.open(); return c.response(); }
+    , "");
+}
+
+test "what a method of the file's own keeps in its receiver is in the local it is called on (#431)" {
+    try expectEscapes(
+        \\const std = @import("std");
+        \\const Headers = struct {
+        \\    list: std.ArrayList([2][]const u8) = .empty,
+        \\    arena: std.mem.Allocator,
+        \\    last: []const u8 = "",
+        \\    fn put(h: *Headers, name: []const u8, value: []const u8) !void { try h.list.append(h.arena, .{ name, value }); }
+        \\    fn set(h: *Headers, value: []const u8) void { h.last = value[1..]; }
+        \\};
+        \\const Response = struct { body: []const u8 = "", headers: Headers };
+        \\fn make(arena: std.mem.Allocator) Response { return .{ .headers = .{ .arena = arena } }; }
+        \\fn byList(arena: std.mem.Allocator, n: u8) !Response { var buf: [4]u8 = undefined; buf[0] = n; var res: Response = .{ .headers = .{ .arena = arena } }; try res.headers.put("X", &buf); return res; }
+        \\fn byField(arena: std.mem.Allocator, n: u8) Headers { var buf: [4]u8 = undefined; buf[0] = n; var h: Headers = .{ .arena = arena }; h.set(&buf); return h; }
+        \\fn inferred(arena: std.mem.Allocator, n: u8) !Response { var buf: [4]u8 = undefined; buf[0] = n; var res = make(arena); try res.headers.put("X", buf[0..2]); return res; }
+    ,
+        \\11:178 address of local 'buf' -> byList through return
+        \\12:139 address of local 'buf' -> byField through return
+        \\13:146 slice of local 'buf' -> inferred through return
+        \\
+    );
+}
+
+test "not reported: a method that keeps a copy, a length, or nothing; a list not std's; a pointer; the local not returned (#431)" {
+    try expectEscapes(
+        \\const std = @import("std");
+        \\const Log = struct { count: usize = 0, fn append(l: *Log, line: []const u8) void { l.count += line.len; } };
+        \\const Headers = struct {
+        \\    list: std.ArrayList([]const u8) = .empty,
+        \\    arena: std.mem.Allocator,
+        \\    n: usize = 0,
+        \\    log: Log = .{},
+        \\    fn keep(h: *Headers, value: []const u8) !void { try h.list.append(h.arena, value); }
+        \\    fn copy(h: *Headers, value: []const u8) !void { try h.list.append(h.arena, try h.arena.dupe(u8, value)); }
+        \\    fn count(h: *Headers, value: []const u8) void { h.n = value.len; }
+        \\    fn note(h: *Headers, value: []const u8) void { h.log.append(value); }
+        \\    fn tally(h: *Headers, value: []const u8) !void { var mine: std.ArrayList([]const u8) = .empty; defer mine.deinit(h.arena); try mine.append(h.arena, value); h.n = mine.items.len; }
+        \\    fn through(h: *Headers, value: []const u8) !void { try h.keep(value); }
+        \\};
+        \\fn copied(arena: std.mem.Allocator, n: u8) !Headers { var buf: [4]u8 = undefined; buf[0] = n; var h: Headers = .{ .arena = arena }; try h.copy(&buf); return h; }
+        \\fn counted(arena: std.mem.Allocator, n: u8) Headers { var buf: [4]u8 = undefined; buf[0] = n; var h: Headers = .{ .arena = arena }; h.count(&buf); return h; }
+        \\fn noted(arena: std.mem.Allocator, n: u8) Headers { var buf: [4]u8 = undefined; buf[0] = n; var h: Headers = .{ .arena = arena }; h.note(&buf); return h; }
+        \\fn tallied(arena: std.mem.Allocator, n: u8) !Headers { var buf: [4]u8 = undefined; buf[0] = n; var h: Headers = .{ .arena = arena }; try h.tally(&buf); return h; }
+        // What the method's own call keeps is not followed.
+        \\fn deeper(arena: std.mem.Allocator, n: u8) !Headers { var buf: [4]u8 = undefined; buf[0] = n; var h: Headers = .{ .arena = arena }; try h.through(&buf); return h; }
+        // The local is not what leaves, or points at memory not the function's.
+        \\fn used(arena: std.mem.Allocator, n: u8) !usize { var buf: [4]u8 = undefined; buf[0] = n; var h: Headers = .{ .arena = arena }; try h.keep(&buf); return h.list.items.len; }
+        \\fn pointed(h: *Headers, n: u8) !void { var buf: [4]u8 = undefined; buf[0] = n; try h.keep(&buf); }
+        \\fn made(arena: std.mem.Allocator, n: u8) !*Headers { var buf: [4]u8 = undefined; buf[0] = n; const h = try arena.create(Headers); h.* = .{ .arena = arena }; try h.keep(&buf); return h; }
+    , "");
 }
 
 test "not reported: a pointer receiver, the receiver returned whole, a field read out, nothing on the stack (#100)" {
