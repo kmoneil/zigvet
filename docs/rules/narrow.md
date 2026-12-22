@@ -64,6 +64,20 @@ The field is a `u32` so that it can hold 65536, but the sum is made in
 for: a panic in Debug and ReleaseSafe, and a numerator of 0 in
 ReleaseFast. `const sum: u32 = a + 1;` with `a: u16` is the same.
 
+And one passed as the value of a call that names a wider type
+([#442](https://github.com/kmoneil/zigvet/issues/442)):
+
+```zig
+/// A sound's byte rate, in the 32 bits its header has for it.
+pub fn put(out: *[4]u8, block_align: u16) void {
+    std.mem.writeInt(u32, out, 48000 * block_align, .little);
+}
+```
+
+48000 fits a `u16`, so the product is made in `u16` and overflows from a
+block of 2 bytes. The `u32` on the same line reads as if it covered the
+product, and covers only its result.
+
 ## What narrow reports
 
 `x + k`, `k + x`, `x * k` or `k * x`, with `k` a number literal and `x`
@@ -96,8 +110,18 @@ Or stored where a wider unsigned type (or `usize`) is written:
   around it. A struct is read where it is declared, like a function: in
   the file, or at the top of another file checked in the same run.
 
-There the wider type is the evidence, and nothing else is asked of the
-function.
+Or passed as the value of a call that names a wider unsigned type for it:
+
+- a `writeInt`, `std.mem.writeInt(u32, out, 48000 * x, .little)` or a
+  writer's `w.writeInt(u32, x * 4, .little)`: its value is the argument
+  before the byte order;
+- a function whose parameter is declared with the type an earlier
+  parameter is given, `fn int(f: *File, comptime T: type, value: T)`,
+  called as `f.int(u32, 48000 * x)`. It is read where it is declared: in
+  the file, or in another file checked in the same run.
+
+In each of these the wider type is the evidence, and nothing else is
+asked of the function.
 
 A slice's bound, an index and a call's argument are reported only in a
 function that also treats `x` itself, the same tokens, as an offset into
@@ -139,17 +163,24 @@ Not reported:
 - a function of a file imported by path that is not among those checked,
   whose parameter cannot be read: the rule misses rather than reports;
 - a call given `x`'s type as an argument, generic over it
-  (`r.intRangeLessThan(u8, index + 1, count)`), but for an allocation
-  (`gpa.alloc(u8, len + 1)`), whose type is what it allocates;
+  (`r.intRangeLessThan(u8, index + 1, count)`,
+  `std.mem.writeInt(u16, out, tracks + 1, .little)`), but for an
+  allocation (`gpa.alloc(u8, len + 1)`), whose type is what it allocates;
+- a call that names a wider type which the files do not show to be its
+  value's, one of the standard library other than `writeInt`
+  (`r.intRangeLessThan(u32, index + 1, count)`) or of a file that is not
+  checked, unless the function takes `x` for a length, as for any other
+  call;
 - a sum the function also passes to a parameter declared no wider, where
   it must fit the narrow type anyway (`indent + 4` to `appendNTimes` and
   to the function's own `indent: u8`);
 - a sum stored in a place declared no wider (`const next: u16 = a + 1;`),
   or one with no type written, which takes the sum's own; and one stored
   in a signed or a float place;
-- a stored sum whose operand is itself a cast, `@as(u8, bits) + 3`:
-  the author chose the type the sum is made in. The standard library's
-  inflate adds 3 to a `u3` so, widened to a `u8` first;
+- a stored sum, or one a call names a wider type for, whose operand is
+  itself a cast, `@as(u8, bits) + 3`: the author chose the type the sum
+  is made in. The standard library's inflate adds 3 to a `u3` so,
+  widened to a `u8` first;
 - a sum returned from a function declared wider (`return a + 1;` as a
   `u32`), or inside a cast (`@as(u32, a + 1)`): three places over the
   same code, none a bug;
@@ -188,6 +219,12 @@ a cast, which has no declaration to widen:
 ... before it is widened to the `u32` the field `num` is declared with
 ```
 
+And for the value of a call that names its type, with the call:
+
+```
+... before it is widened to the `u32` the call to `std.mem.writeInt` names
+```
+
 ## Found in real code
 
 narrow was written for bugs in one font parser (OpenType and WOFF2),
@@ -223,5 +260,14 @@ goes to a wider place: a COFF reader in Roc's tests,
 `u16` read from the header, which overflows from 65516. Only its own
 tests call it, on object files the writer beside it made, so nothing
 reaches it today.
+
+The value of a call that names a wider type
+([#442](https://github.com/kmoneil/zigvet/issues/442)) came from test
+helpers that write a sound file's header field by field: the byte rate as
+`48000 * block_align`, and again in another file as
+`48000 * channels * (depth / 8)`, each handed to a writer of 32 bits, and
+each a panic on the first header with more than one byte to a block.
+Both were fixed before the rule read them, and over the same code as
+above it reports nothing more.
 
 [All rules](index.md)

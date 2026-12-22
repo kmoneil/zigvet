@@ -407,6 +407,10 @@ pub const Finding = struct {
             /// A field declared wider that a struct initializer gives the
             /// sum: `num` and `u32` for `.num = 1 + n` with `num: u32`.
             field: struct { name: []const u8, type: []const u8 },
+            /// A call that names the wider type its value is to have:
+            /// `std.mem.writeInt` and `u32` for
+            /// `std.mem.writeInt(u32, out, 48000 * n, .little)`.
+            named: struct { callee: []const u8, type: []const u8 },
         };
     };
 
@@ -1170,6 +1174,7 @@ fn writeNarrow(w: *Writer, n: Finding.Narrow) Writer.Error!void {
         .argument => |a| try w.print("before it is passed to `{s}`; the function takes `{s}` for a length or an offset in `{s}`", .{ a.callee, n.operand, a.use }),
         .place => |p| try w.print("before it is widened to the `{s}` `{s}` is declared with", .{ p.type, p.name }),
         .field => |f| try w.print("before it is widened to the `{s}` the field `{s}` is declared with", .{ f.type, f.name }),
+        .named => |c| try w.print("before it is widened to the `{s}` the call to `{s}` names", .{ c.type, c.callee }),
     }
 }
 

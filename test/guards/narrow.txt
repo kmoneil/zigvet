@@ -128,3 +128,23 @@ file src/narrow.zig
 == a method of a type of a file not checked cannot be read
 -            .unchecked => return .other,
 +            .unchecked => return .unknown,
+
+== an operand that is a cast is not one a call names a wider type for (#442)
+-    if (wide.bits <= narrow.bits or isCast(tree, x)) return null;
++    if (wide.bits <= narrow.bits or (false and isCast(tree, x))) return null;
+
+== a writeInt's value is the argument before its byte order (#442)
+-    return if (index == args.len - 2) args[0] else null;
++    return if (index == args.len - 2 or true) args[0] else null;
+
+== a writeInt has three arguments, or four with a buffer (#442)
+-    if (args.len != 3 and args.len != 4) return null;
++    if (args.len < 3) return null;
+
+== the type a generic parameter takes is an argument, not the receiver (#442)
+-        .generic => |back| return if (back > index) null else named(tree, call, call.ast.params[index - back], x, narrow),
++        .generic => |back| return named(tree, call, call.ast.params[index - back], x, narrow),
+
+== a parameter is generic over an earlier one that is a type (#442)
+-        if (!std.mem.eql(u8, tree.getNodeSource(type_of), "type")) return .other;
++        if (false and !std.mem.eql(u8, tree.getNodeSource(type_of), "type")) return .other;

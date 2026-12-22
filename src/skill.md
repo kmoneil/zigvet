@@ -1237,7 +1237,8 @@ And for one stored where a wider type is written: `const sum: u32 = a +
 1;` with `a: u16`, an assignment to a field declared `u32`, or
 `.num = 1 + std.mem.readInt(u16, ...)` in a struct initializer with
 `num: u32`. It overflows at 0xFFFF, the one value the wider place was
-written to hold.
+written to hold. And for the value of a call that names a wider type:
+`std.mem.writeInt(u32, out, 48000 * x, .little)` with `x: u16`.
 
 Widen before the arithmetic, `@as(usize, offset) + 4`, or take the offset
 as a `usize`, so no sum of it is computed narrow.

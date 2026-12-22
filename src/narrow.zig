@@ -67,6 +67,14 @@
 //! same sum returned from a function declared wider, or inside
 //! `@as(u32, ...)`, was three places there, none a bug, and is left.
 //!
+//! So is a sum passed as the value of a call that names a wider type for
+//! it (#442): `std.mem.writeInt(u32, out, 48000 * x, .little)`, a writer's
+//! `writeInt(u32, x * 4, .little)`, or a function the run can read whose
+//! parameter has the type an earlier one is given (`fn int(f: *File,
+//! comptime T: type, value: T)` called as `f.int(u32, 48000 * x)`):
+//! `named`. The `u32` on the same line reads as if it covered the product,
+//! and covers only its result.
+//!
 //! Nowhere is an operand reported that the syntax shows is known at
 //! compile time (`known`): Zig makes the sum then, and one that overflows
 //! does not compile.
@@ -412,14 +420,40 @@ fn argument(c: Calls, reading: Reading, call_node: Node.Index, index: usize, sum
     if (takesType(tree, call, narrow.name)) return null;
     const callee = tree.getNodeSource(call.ast.fn_expr);
     const parameter: ?Declared = switch (try parameterOf(c, call, index)) {
-        .unknown => null,
+        .unknown => if (writeIntType(tree, call, index)) |type_arg| return named(tree, call, type_arg, x, narrow) else null,
         .other => return null,
         .declared => |declared| if (declared.bits > narrow.bits) declared else return null,
+        .generic => |back| return if (back > index) null else named(tree, call, call.ast.params[index - back], x, narrow),
     };
     if (try reading.keptNarrow(c, sum, narrow.bits)) return null;
     const use = tree.getNodeSource(uses.offset orelse try reading.lengthUse(c, x, narrow) orelse return null);
     const p = parameter orelse return .{ .{ .argument = .{ .callee = callee, .use = use } }, "usize" };
     return .{ .{ .parameter = .{ .function = callee, .name = p.name, .type = p.type, .use = use } }, p.type };
+}
+
+/// What widens a sum of `x` that `call` is given as the value of the type
+/// it names in `type_arg`, where that is an unsigned integer type wider
+/// than `x`'s (#442): `std.mem.writeInt(u32, out, 48000 * x, .little)`
+/// makes the product in `x`'s `u16` and widens the result. The wider type
+/// written in the call is what says the value can pass the narrow one's
+/// top, as one written on a declaration is (`stored`), and nothing else is
+/// asked of the function. Null for a type no wider, where the sum is
+/// narrow by design, and an operand that is itself a cast.
+fn named(tree: *const Ast, call: Ast.full.Call, type_arg: Node.Index, x: Node.Index, narrow: Width) ?Widened {
+    const wide = unsignedType(tree, type_arg) orelse return null;
+    if (wide.bits <= narrow.bits or isCast(tree, x)) return null;
+    return .{ .{ .named = .{ .callee = tree.getNodeSource(call.ast.fn_expr), .type = wide.name } }, wide.name };
+}
+
+/// The type `call` names for its argument `index`, when it is a
+/// `writeInt` and `index` its value: `T` of
+/// `std.mem.writeInt(T, buffer, value, endian)` and of a writer's
+/// `w.writeInt(T, value, endian)`.
+fn writeIntType(tree: *const Ast, call: Ast.full.Call, index: usize) ?Node.Index {
+    if (!std.mem.eql(u8, calleeName(tree, call) orelse return null, "writeInt")) return null;
+    const args = call.ast.params;
+    if (args.len != 3 and args.len != 4) return null;
+    return if (index == args.len - 2) args[0] else null;
 }
 
 /// Whether `call` is given the type `name` as an argument, as a generic
@@ -447,6 +481,10 @@ const Parameter = union(enum) {
     other,
     /// A parameter declared an unsigned integer type.
     declared: Declared,
+    /// A parameter declared with the type an earlier parameter is given
+    /// (`fn int(f: *File, comptime T: type, value: T)`): how many
+    /// parameters before it that `comptime T: type` is.
+    generic: usize,
 };
 
 /// A parameter declared an unsigned integer type: its name and type as
@@ -468,19 +506,38 @@ fn parameterOf(c: Calls, call: Ast.full.Call, index: usize) Allocator.Error!Para
     var params = proto.iterate(tree);
     var i: usize = 0;
     while (params.next()) |param| : (i += 1) {
-        if (i == index + offset) return declaredAs(tree, param);
+        if (i == index + offset) return declaredAs(tree, proto, param, i);
     }
     return .other;
 }
 
-/// `param` as `Parameter` reads it.
-fn declaredAs(tree: *const Ast, param: Ast.full.FnProto.Param) Parameter {
+/// `param`, parameter `index` of `proto`, as `Parameter` reads it.
+fn declaredAs(tree: *const Ast, proto: Ast.full.FnProto, param: Ast.full.FnProto.Param, index: usize) Parameter {
     const type_expr = param.type_expr orelse return .other;
     return .{ .declared = .{
         .name = if (param.name_token) |token| tree.tokenSlice(token) else "_",
         .type = tree.getNodeSource(type_expr),
-        .bits = widthOf(tree, type_expr) orelse return .other,
+        .bits = widthOf(tree, type_expr) orelse return typedBy(tree, proto, type_expr, index),
     } };
+}
+
+/// For `declaredAs`, a parameter whose type `type_expr` is a name: `generic`
+/// where an earlier parameter of `proto` is that name, declared
+/// `comptime T: type`.
+fn typedBy(tree: *const Ast, proto: Ast.full.FnProto, type_expr: Node.Index, index: usize) Parameter {
+    if (tree.nodeTag(type_expr) != .identifier) return .other;
+    const name = tree.tokenSlice(tree.nodeMainToken(type_expr));
+    var params = proto.iterate(tree);
+    var i: usize = 0;
+    while (params.next()) |param| : (i += 1) {
+        if (i == index) break;
+        const token = param.name_token orelse continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(token), name)) continue;
+        const type_of = param.type_expr orelse return .other;
+        if (!std.mem.eql(u8, tree.getNodeSource(type_of), "type")) return .other;
+        return .{ .generic = index - i };
+    }
+    return .other;
 }
 
 /// What the parameter argument `index` of `call` is given to does with a
@@ -491,7 +548,7 @@ fn declaredAs(tree: *const Ast, param: Ast.full.FnProto.Param) Parameter {
 fn widens(c: Calls, call: Ast.full.Call, index: usize, bits: u16) Allocator.Error!enum { unknown, wider, narrow } {
     return switch (try parameterOf(c, call, index)) {
         .unknown => .unknown,
-        .other => .narrow,
+        .other, .generic => .narrow,
         .declared => |declared| if (declared.bits > bits) .wider else .narrow,
     };
 }
@@ -567,6 +624,7 @@ pub const Elsewhere = struct {
     fn find(e: Elsewhere, file: usize, container: []const u8, name: []const u8, index: usize) Parameter {
         for (e.params[file]) |p| {
             if (p.index != index or !std.mem.eql(u8, p.function, name) or !std.mem.eql(u8, p.container, container)) continue;
+            if (p.back > 0) return .{ .generic = p.back };
             return .{ .declared = .{ .name = p.name, .type = p.type, .bits = p.bits } };
         }
         return .other;
@@ -586,6 +644,10 @@ pub const Param = struct {
     /// Its type as written, and that type's bits, `usize` taken as 64.
     type: []const u8,
     bits: u16,
+    /// Not 0 for a parameter declared with the type an earlier one is
+    /// given (`comptime T: type, value: T`): how many parameters before
+    /// it that one is (`Parameter.generic`). Its `bits` are 0.
+    back: usize = 0,
 };
 
 /// A field of an unsigned integer type that a struct of a file declares,
@@ -668,9 +730,10 @@ fn paramsOf(arena: Allocator, tree: *const Ast, container: Node.Index, container
         var iterator = proto.iterate(tree);
         var index: usize = 0;
         while (iterator.next()) |param| : (index += 1) {
-            const declared = switch (declaredAs(tree, param)) {
-                .declared => |declared| declared,
-                else => continue,
+            const declared: Declared, const back: usize = switch (declaredAs(tree, proto, param, index)) {
+                .declared => |declared| .{ declared, 0 },
+                .generic => |back| .{ .{ .name = "", .type = "", .bits = 0 }, back },
+                .unknown, .other => continue,
             };
             if (name == null) name = try arena.dupe(u8, container_name);
             if (copied == null) copied = try arena.dupe(u8, function);
@@ -681,6 +744,7 @@ fn paramsOf(arena: Allocator, tree: *const Ast, container: Node.Index, container
                 .name = try arena.dupe(u8, declared.name),
                 .type = try arena.dupe(u8, declared.type),
                 .bits = declared.bits,
+                .back = back,
             });
         }
     }
@@ -1294,6 +1358,7 @@ fn expectNarrowsAcross(sources: []const [2][:0]const u8, expected: []const u8) !
             const n = finding.detail.narrow;
             try out.writer.print("{s}:{d}:{d} {s} -> ", .{ file[0], loc.line + 1, loc.column + 1, n.expression });
             switch (n.into) {
+                .named => |d| try out.writer.print("{s} names {s}\n", .{ d.callee, d.type }),
                 .index => try out.writer.writeAll("index\n"),
                 .parameter => |p| try out.writer.print("{s}'s {s}: {s}\n", .{ p.function, p.name, p.type }),
                 .argument => |a| try out.writer.print("{s}\n", .{a.callee}),
@@ -1465,6 +1530,90 @@ test "a field of a struct another file checked declares is read there (#418)" {
         \\use.zig:5:51 a + 1 -> .num: u32
         \\use.zig:6:55 a * 2 -> .den: u32
         \\use.zig:7:47 a + 1 -> .num: u32
+        \\
+    );
+}
+
+test "a narrow sum passed as the value of a call that names a wider type (#442)" {
+    try expectNarrows(
+        \\const File = struct {
+        \\    bytes: [64]u8 = undefined,
+        \\    fn int(f: *File, comptime T: type, value: T) void { std.mem.writeInt(T, f.bytes[0..@sizeOf(T)], value, .little); }
+        \\    pub fn header(f: *File, channels: u16, depth: u16) void { f.int(u32, 48000 * channels * (depth / 8)); }
+        \\};
+        \\fn put(comptime T: type, out: []u8, value: T) void { _ = out; _ = value; }
+        \\fn rate(out: *[4]u8, block_align: u16) void { std.mem.writeInt(u32, out, 48000 * block_align, .little); }
+        \\fn written(w: *std.Io.Writer, n: u16) !void { try w.writeInt(u32, n * 4, .little); }
+        \\fn generic(out: []u8, n: u8) void { put(u16, out, n + 1); }
+        \\fn static(f: *File, n: u8) void { File.int(f, u64, 2 + n + 3); }
+        \\fn read(r: *std.Io.Reader, w: *std.Io.Writer) !void { const n = try r.takeByte(); try w.writeInt(u16, n + 200, .big); }
+        \\fn field(h: *const Header, w: *std.Io.Writer) !void { try w.writeInt(u32, (h.count + 1) * 2, .big); }
+        \\const Header = struct { count: u16 };
+    ,
+        \\4:74 48000 * channels (channels u16, overflows at 2)
+        \\7:74 48000 * block_align (block_align u16, overflows at 2)
+        \\8:67 n * 4 (n u16, overflows at 16384)
+        \\9:51 n + 1 (n u8, overflows at 255)
+        \\10:52 2 + n + 3 (n u8, overflows at 251)
+        \\11:103 n + 200 (n u8, overflows at 56)
+        \\12:76 h.count + 1 (h.count u16, overflows at 65535)
+        \\
+    );
+}
+
+test "not named wider: the operand's own type, a cast, bounded, another parameter, anytype, not a writeInt's value (#442)" {
+    try expectNarrows(
+        \\fn put(comptime T: type, out: []u8, value: T) void { _ = out; _ = value; }
+        \\fn any(comptime T: type, value: anytype) T { return value; }
+        \\fn sized(comptime T: type, n: usize, value: T) void { _ = n; _ = value; }
+        \\fn typed(T: u8, value: u8) void { _ = T; _ = value; }
+        \\fn tagged(comptime T: Kind, value: T) void { _ = value; }
+        \\const Odd = struct { fn first(comptime T: type, value: T) void { _ = value; } };
+        // The type named is the operand's own: narrow by design.
+        \\fn own(out: *[2]u8, n: u16) void { std.mem.writeInt(u16, out, n * 2, .little); }
+        \\fn ownGeneric(out: []u8, n: u16) void { put(u16, out, n + 1); }
+        // The author chose the type the sum is made in, or widened it.
+        \\fn cast(out: *[4]u8, bits: u3) void { std.mem.writeInt(u32, out, @as(u8, bits) + 3, .little); }
+        \\fn wide(out: *[4]u8, n: u16) void { std.mem.writeInt(u32, out, @as(u32, n) * 48000, .little); }
+        \\fn bounded(out: *[4]u8, n: u8) void { if (n > 6) return; std.mem.writeInt(u32, out, n * 2, .little); }
+        \\fn known(out: *[4]u8, comptime n: u16) void { std.mem.writeInt(u32, out, n * 2, .little); }
+        // Not the value: a parameter of a type of its own, an anytype, the
+        // buffer's index, and a call that is no writeInt.
+        \\fn other(n: u8, v: u32) void { sized(u32, n + 1, v); }
+        \\fn untyped(n: u16) u32 { return any(u32, n * 2); }
+        \\fn index(out: []u8, n: u8, v: u32) void { std.mem.writeInt(u32, out[n + 4 ..][0..4], v, .little); }
+        \\fn elsewhere(w: *W, n: u16) void { w.writeAt(u32, n * 2, .little); w.writeInt(u32, n * 2, 0, .little); w.writeInt(u32, 0, 1, n * 2, .little); }
+        \\fn notAType(n: u8) void { typed(1, n + 1); tagged(u32, n + 1); }
+        // No argument is the type: the receiver stands where it would be.
+        \\fn receiver(o: Odd, n: u8) void { o.first(n + 1); }
+    , "");
+}
+
+test "a call that names a wider type, of a function another file checked declares (#442)" {
+    try expectNarrowsAcross(&.{
+        .{
+            "wav.zig",
+            \\pub fn int(comptime T: type, out: []u8, value: T) void { _ = out; _ = value; }
+            \\pub const File = struct {
+            \\    pub fn int(f: *File, comptime T: type, value: T) void { _ = f; _ = value; }
+            \\    pub fn tag(f: *File, T: u8, value: u8) void { _ = f; _ = T; _ = value; }
+            \\};
+            \\
+        },
+        .{
+            "use.zig",
+            \\const wav = @import("wav.zig");
+            \\const gone = @import("gone.zig");
+            \\fn function(out: []u8, n: u16) void { wav.int(u32, out, 48000 * n); }
+            \\fn method(f: *wav.File, n: u16) void { f.int(u32, n * 4); }
+            \\fn own(f: *wav.File, out: []u8, n: u16) void { f.int(u16, n * 4); wav.int(u16, out, n + 1); }
+            \\fn notGeneric(f: *wav.File, n: u8) void { f.tag(1, n + 1); }
+            \\fn unread(out: []u8, n: u16) void { gone.int(u32, out, 48000 * n); }
+            \\
+        },
+    },
+        \\use.zig:3:57 48000 * n -> wav.int names u32
+        \\use.zig:4:51 n * 4 -> f.int names u32
         \\
     );
 }
