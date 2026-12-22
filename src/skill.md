@@ -120,9 +120,9 @@ and the fix reports nothing.
   synced or given new permissions, which Linux refuses.
 - tail: `@call(.always_tail, ...)` with nothing that tests the backend,
   which every Debug build on x86_64 Linux fails to compile.
-- cached: a build script lists a directory, asks whether a path is
-  there, or runs a program, to decide what to build, and never tells
-  Zig's configure cache.
+- cached: a build script lists a directory, probes a path, runs a
+  program or reads the environment, and never tells Zig's configure
+  cache.
 - unrun: a file whose tests never run, because nothing the test build
   analyses names it.
 - hoard: a fuzz target keeps memory past one input, from an allocator
@@ -1569,7 +1569,9 @@ A build script lists a directory to decide what to build, and never tells
 Zig's configure cache. A file added there is not built until something
 else changes the build, so `zig build test` passes without it. The same
 goes for asking whether a path is there (`b.root.access(io, "locales",
-.{})` in an `if`, or under a `catch` that goes on).
+.{})` in an `if`, or under a `catch` that goes on), and for reading the
+environment (`b.graph.environ_map.get("CC")`): later builds keep the
+first value. Read it where it is used, or take a `b.option`.
 
 ```zig
 pub fn build(b: *std.Build) !void {
