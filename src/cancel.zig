@@ -659,11 +659,12 @@ fn returnedCatches(arena: Allocator, tree: *const Ast) Allocator.Error!std.AutoH
 
 /// The error set of the function around `node`, as written, when it is
 /// written out without error.Canceled: `error{ OutOfMemory, Bad }` of
-/// `error{ OutOfMemory, Bad }![]u8`, or a name the file declares as one
-/// (`const LoadError = error{...};`). Its signature promises the caller no
-/// cancel, so a cancel the function meets becomes another error. Null for
-/// an inferred set (`!T`), a merge (`||`) and a set from elsewhere, which
-/// may hold error.Canceled.
+/// `error{ OutOfMemory, Bad }![]u8`, a name the file declares as one
+/// (`const LoadError = error{...};`), or a merge of sets known whole
+/// (`error{Bad} || Allocator.Error`, #425). Its signature promises the
+/// caller no cancel, so a cancel the function meets becomes another error.
+/// Null for an inferred set (`!T`) and a set from elsewhere, alone or as
+/// a part of a merge, which may hold error.Canceled.
 fn promisedSet(t: Types, node: Node.Index) ?[]const u8 {
     return writtenSet(t, enclosingFn(t, node) orelse return null);
 }
@@ -677,15 +678,34 @@ fn writtenSet(t: Types, fn_decl: Node.Index) ?[]const u8 {
     const return_type = proto.ast.return_type.unwrap() orelse return null;
     if (tree.nodeTag(return_type) != .error_union) return null;
     const written = tree.nodeData(return_type).node_and_node[0];
-    const set = switch (tree.nodeTag(written)) {
-        .error_set_decl => written,
-        .identifier => declaredSet(t, written) orelse return null,
-        else => return null,
-    };
-    for (tree.firstToken(set)..tree.lastToken(set) + 1) |token| {
-        if (std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "Canceled")) return null;
+    return if (withoutCanceled(t, written, 0)) tree.getNodeSource(written) else null;
+}
+
+/// Whether `set`, an error set as written, is known whole and holds no
+/// error.Canceled: an `error{...}` that does not name it, a name the file
+/// declares as such a set, std's `Allocator.Error`, which is OutOfMemory
+/// alone, or a merge of these (#425): most functions that allocate are
+/// declared `error{...} || Allocator.Error`. A part from elsewhere, or
+/// one that names Canceled (`Io.Cancelable`), leaves the whole unknown.
+fn withoutCanceled(t: Types, set: Node.Index, depth: u8) bool {
+    const tree = t.tree;
+    if (depth > 8) return false;
+    switch (tree.nodeTag(set)) {
+        .grouped_expression => return withoutCanceled(t, tree.nodeData(set).node_and_token[0], depth + 1),
+        .error_set_decl => {
+            for (tree.firstToken(set)..tree.lastToken(set) + 1) |token| {
+                if (std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "Canceled")) return false;
+            }
+            return true;
+        },
+        .merge_error_sets => {
+            const lhs, const rhs = tree.nodeData(set).node_and_node;
+            return withoutCanceled(t, lhs, depth + 1) and withoutCanceled(t, rhs, depth + 1);
+        },
+        .identifier => return withoutCanceled(t, declaredValue(t, set) orelse return false, depth + 1),
+        .field_access => return namesStd(t, set, &.{ "std", "mem", "Allocator", "Error" }, 0),
+        else => return false,
     }
-    return tree.getNodeSource(written);
 }
 
 /// The function `node` is in; null in a test.
@@ -719,13 +739,6 @@ fn brokenLoop(t: Types, node: Node.Index) ?Node.Index {
         return if (body == child) parent else null;
     }
     return null;
-}
-
-/// The `error{...}` the name `use` is declared as, in a container around
-/// it.
-fn declaredSet(t: Types, use: Node.Index) ?Node.Index {
-    const value = declaredValue(t, use) orelse return null;
-    return if (t.tree.nodeTag(value) == .error_set_decl) value else null;
 }
 
 /// What the name `use` is declared as, in a container around it: `X` of
@@ -1153,6 +1166,46 @@ test "not reported: an Io call that is no wait, in a set that may hold Canceled,
     , "");
 }
 
+test "a merge of sets known whole, none with Canceled, is a set written out (#425)" {
+    try expectDropped(
+        \\const std = @import("std");
+        \\const Allocator = std.mem.Allocator;
+        \\const Merged = error{SpoolFailed} || Allocator.Error;
+        \\fn merged(file: Io.File, io: Io, bytes: []const u8) Merged!void { file.writePositionalAll(io, bytes, 0) catch return error.SpoolFailed; }
+        \\fn written(file: Io.File, io: Io, bytes: []const u8) (error{SpoolFailed} || Allocator.Error)!void { file.writePositionalAll(io, bytes, 0) catch return error.SpoolFailed; }
+        \\fn full(file: Io.File, io: Io, bytes: []const u8) (std.mem.Allocator.Error || error{SpoolFailed})!void { file.writePositionalAll(io, bytes, 0) catch return error.SpoolFailed; }
+        \\const Plain = error{SpoolFailed};
+        \\const Both = Plain || error{Late};
+        \\const Three = (Both || Allocator.Error) || error{Full};
+        \\const Again = Three;
+        \\fn again(file: Io.File, io: Io, bytes: []const u8) Again!void { file.writePositionalAll(io, bytes, 0) catch return error.SpoolFailed; }
+    ,
+        \\4:105 file.writePositionalAll mapped: return error.SpoolFailed
+        \\5:139 file.writePositionalAll mapped: return error.SpoolFailed
+        \\6:144 file.writePositionalAll mapped: return error.SpoolFailed
+        \\11:103 file.writePositionalAll mapped: return error.SpoolFailed
+        \\
+    );
+}
+
+test "not reported: a merge with a part that may hold Canceled: from elsewhere, not std's, a call, or names that go round (#425)" {
+    try expectDropped(
+        \\const std = @import("std");
+        \\const Allocator = std.mem.Allocator;
+        \\fn cancelable(io: Io, dir: Io.Dir) (error{Missing} || Io.Cancelable)!Io.File { return dir.openFile(io, "a", .{}) catch return error.Missing; }
+        \\const Mine = error{ Missing, Canceled };
+        \\fn named(io: Io, dir: Io.Dir) (Allocator.Error || Mine)!Io.File { return dir.openFile(io, "a", .{}) catch return error.Missing; }
+        \\const Other = @import("other.zig").Error;
+        \\fn elsewhere(io: Io, dir: Io.Dir) (error{Missing} || Other)!Io.File { return dir.openFile(io, "a", .{}) catch return error.Missing; }
+        \\const Pool = @import("pool.zig").Allocator;
+        \\fn pooled(io: Io, dir: Io.Dir) (error{Missing} || Pool.Error)!Io.File { return dir.openFile(io, "a", .{}) catch return error.Missing; }
+        \\fn generic(io: Io, dir: Io.Dir) (error{Missing} || Errors(Io.File))!Io.File { return dir.openFile(io, "a", .{}) catch return error.Missing; }
+        \\const Round = Around || error{Missing};
+        \\const Around = Round;
+        \\fn round(io: Io, dir: Io.Dir) Round!Io.File { return dir.openFile(io, "a", .{}) catch return error.Missing; }
+    , "");
+}
+
 test "not reported: a callee of the file's own whose error set, written out, has no Canceled (#295)" {
     try expectDropped(
         \\const ConnectError = error{ ConnectionRefused, ConnectionTimedOut };
@@ -1165,6 +1218,11 @@ test "not reported: a callee of the file's own whose error set, written out, has
         \\fn pause(io: Io) error{Late}!void { sleep(io, 5) catch return error.Late; }
         \\fn lock(io: Io) error{Busy}!void { _ = io; }
         \\fn held(io: Io) bool { lock(io) catch return false; return true; }
+        // A merge known whole is written out too (#425).
+        \\const std = @import("std");
+        \\const Allocator = std.mem.Allocator;
+        \\fn fill(io: Io, gpa: Allocator) (error{Refused} || Allocator.Error)!u32 { _ = io; _ = gpa; return 1; }
+        \\fn viaMerge(io: Io, gpa: Allocator) error{Down}!u32 { return fill(io, gpa) catch return error.Down; }
     , "");
 }
 

@@ -12,12 +12,30 @@ file src/cancel.zig
 +            if (false and !wait and std.mem.eql(u8, name, "concurrent")) continue;
 
 == a written-out set that names Canceled (#271)
--        if (std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "Canceled")) return null;
-+        if (false and std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "Canceled")) return null;
+-                if (std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "Canceled")) return false;
++                if (false and std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "Canceled")) return false;
 
-== a declared name only when it is an error{...} (#271)
--    return if (t.tree.nodeTag(value) == .error_set_decl) value else null;
-+    return value;
+== a name the file does not declare is a set from elsewhere (#271)
+-        .identifier => return withoutCanceled(t, declaredValue(t, set) orelse return false, depth + 1),
++        .identifier => return withoutCanceled(t, declaredValue(t, set) orelse return true, depth + 1),
+
+== of the sets from outside the file, std's Allocator.Error alone is known (#425)
+-        .field_access => return namesStd(t, set, &.{ "std", "mem", "Allocator", "Error" }, 0),
++        .field_access => return true,
+
+== a part that is anything else may hold Canceled (#425)
+-        .field_access => return namesStd(t, set, &.{ "std", "mem", "Allocator", "Error" }, 0),
+-        else => return false,
++        .field_access => return namesStd(t, set, &.{ "std", "mem", "Allocator", "Error" }, 0),
++        else => return true,
+
+== a merge is known whole only when its first part is (#425)
+-            return withoutCanceled(t, lhs, depth + 1) and withoutCanceled(t, rhs, depth + 1);
++            return (true or withoutCanceled(t, lhs, depth + 1)) and withoutCanceled(t, rhs, depth + 1);
+
+== and its second (#425)
+-            return withoutCanceled(t, lhs, depth + 1) and withoutCanceled(t, rhs, depth + 1);
++            return withoutCanceled(t, lhs, depth + 1) and (true or withoutCanceled(t, rhs, depth + 1));
 
 == a bare error value only where the catch is returned (#271)
 -            const instead = returnedFor(tree, handler, capture, returned.contains(node)) orelse continue;

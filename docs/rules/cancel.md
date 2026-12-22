@@ -139,6 +139,22 @@ fn load(io: Io, gpa: Allocator) error{ OutOfMemory, Bad }![]u8 {
 }
 ```
 
+A set is written out when it is an `error{...}`, a name the file declares
+as one, or a merge of sets known whole
+([#425](https://github.com/kmoneil/zigvet/issues/425)), which is how most
+functions that allocate are declared:
+
+```zig
+pub const SpoolError = error{SpoolFailed} || Allocator.Error;
+
+fn append(file: Io.File, io: Io, bytes: []const u8, at: u64) SpoolError!void {
+    file.writePositionalAll(io, bytes, at) catch return error.SpoolFailed;
+}
+```
+
+`Allocator.Error` is the standard library's, `OutOfMemory` alone. Any
+other part from outside the file leaves the whole set unknown.
+
 A canceled task that loads the roots is told the file was bad. The set is
 `error{...}` as written, or a name the file declares as one
 (`const Error = error{ NoRootCertificates };`, then `Error!void`). Let the
@@ -220,8 +236,10 @@ struct built for the caller); and one that returns a value written out in
 a function passed by name to a call (`io.concurrent(poll, ...)`,
 `fx.spawn(poll, ...)`), whose result is how a task answers its cancel, or
 a callback's caller's to read. Of other `Io` calls (a read, an open, a connect), one in a
-function whose error set is inferred (`!T`), merged (`||`) or declared in
-another file, any of which may hold `error.Canceled`; one in a test; and
+function whose error set is inferred (`!T`), declared in another file, or
+a merge with such a part (`error{Bad} || Io.Cancelable`,
+`error{Bad} || Io.File.OpenError`), any of which may hold
+`error.Canceled`; one in a test; and
 `concurrent`, which fails only for want of a thread. Those calls have many
 errors of their own, and the handler is written for them in code nothing
 cancels, the standard library's included. And a call, a wait or any
@@ -284,6 +302,14 @@ leaves out. Seventeen are in
 the standard library's toolchain discovery (`LibCInstallation`,
 `WindowsSdk`) and the build runner's web server, and three in command-line
 tools: code nothing cancels, where the set is meant as written.
+
+With a merge of known sets read as written out (#425), it adds sixteen
+more over the same code, every one a function declared
+`error{...} || Allocator.Error`. Eight are in an application framework,
+the issue's three among them: a spool file created, written and read
+back, each failure renamed to the module's own error, a cancel with
+them. Five are in Roc's command line and file watcher, and three in
+Flow's configuration and terminal profile writers.
 
 Of waits answered with a value (#284), it reports nothing over the Zig
 0.17.1 lib directory and the eleven application repos, and two over the
