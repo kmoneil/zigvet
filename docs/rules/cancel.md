@@ -113,6 +113,30 @@ fn worker(io: Io) void {
 wait had finished, so the loop runs on. A `catch {}` in a loop of `tick`'s
 own is reported once, as a task's loop's is.
 
+A wait dropped in a loop is reported in any function that is given its
+`Io`, a parameter named `io`, task or not
+([#427](https://github.com/kmoneil/zigvet/issues/427)). Such a function
+waits in its caller's task, which another file may start, and its loop
+goes round again with the cancel spent whoever runs it:
+
+```zig
+pub fn retry(io: Io, conn: *Conn) !void {
+    var tries: u32 = 0;
+    while (tries < 5) : (tries += 1) {
+        if (conn.send()) return;
+        io.sleep(.fromMilliseconds(10 * tries), .awake) catch {};
+    }
+    return error.Unreachable;
+}
+```
+
+A task canceled in the sleep tries four more times before whoever
+canceled it hears back. `try` the sleep when the function can return
+`error.Canceled`, or call `io.recancel()` in the handler and leave the
+loop. The same goes for the program's own `sleep(io, ms)`, and for a wait
+on a condition (`cond.waitTimeout(io, &mutex, ...) catch {}`) in a loop
+that only a deadline ends.
+
 And in any function, task or not, a wait whose handler returns another
 error for whatever it caught: `catch return error.X`, by itself, as the
 last statement of the handler's block, or as the `else` of a `switch` on
@@ -343,6 +367,17 @@ the same code gives 17 more: an error built by a call
 (`catch return s.fail(...)`) in the build runner and a C compiler's
 driver, a struct a framework's task returns as its answer to a cancel, and
 probes whose task returns `.canceled`, which is the point of them.
+
+A wait dropped in a loop of a function given its `Io` (#427) adds
+fourteen over the same code. Twelve are in application repos: the
+issue's four in a framework (a gate that waits on a condition for a turn,
+two retries that back off with a sleep, a teardown that polls a counter),
+five in its benchmark and a test's echo server, and three in another's
+test harness. Two are in Roc: a file write retried while a virus scanner
+holds it, and a test runner's wait for a child it killed. Read in any
+function, with or without an `Io` of its caller's, the same code gives 42
+more: test helpers that poll on `std.testing.io`, and loops of threads
+with an `Io` of their own, none of which anything is seen to cancel.
 
 Leaving alone a `null` every caller ends its task on (#287) changes no
 report over the same code, since none of it has such a helper; the

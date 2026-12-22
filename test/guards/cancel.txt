@@ -152,8 +152,34 @@ file src/cancel.zig
 +            else => true,
 
 == a callee of the file's own whose written-out set has no Canceled (#295)
+-            if (try r.rearmsThrough(handler)) continue;
 -            if (try r.cannotCancel(callee)) continue;
-+            if (false and try r.cannotCancel(callee)) continue;
++            if (try r.rearmsThrough(handler)) continue;
+
+== a wait only, where no task is seen to run the loop (#427)
+-            if (!isWait(calleeName(tree, callee) orelse "")) continue;
++            if (false and !isWait(calleeName(tree, callee) orelse "")) continue;
+
+== in a loop of the function (#427)
+-            .fn_decl => return if (looping) parent else null,
++            .fn_decl => return parent,
+
+== not in a defer, where the function is leaving (#427)
+-            .@"defer", .@"errdefer" => return null,
++            .@"defer", .@"errdefer" => {},
+
+== a function given its Io, not one with an Io of its own (#427)
+-            if (!takesIo(tree, function)) continue;
++            if (false and !takesIo(tree, function)) continue;
+
+== not a wait of the file's own whose written-out set has no Canceled (#427)
+-            if (!takesIo(tree, function)) continue;
+-            if (try r.cannotCancel(callee)) continue;
++            if (!takesIo(tree, function)) continue;
+
+== a task's loop, which its walk comes to again, is reported once (#427)
+-        if (!drops(tree, node) or r.waited.contains(node)) return;
++        if (!drops(tree, node)) return;
 
 == a Client only std's: a name's path ends at std (#304)
 -            if (path.len == 1 and isName(tree, node, "std")) return true;
