@@ -99,6 +99,41 @@ the value is still the one read while configuring, and in Zig 0.17.1 a
 step given a variable of its own runs with the whole environment of the
 build that configured, not the one that runs it.
 
+## A run step's own cache
+
+A run step has a cache of its own, and a path it is given as a plain
+string is not in it
+([#434](https://github.com/kmoneil/zigvet/issues/434)):
+
+```zig
+const broken = b.addRunArtifact(tool);
+broken.addArg("fixtures/broken");
+broken.setCwd(b.path("."));
+broken.expectExitCode(1);
+b.step("test", "Run the tests").dependOn(&broken.step);
+```
+
+A run that is checked (`expectExitCode`, `expectStdErrMatch`) or whose
+output is kept (`captureStdOut`, `addOutputFileArg`) has no side effects
+as Zig sees it, so Zig caches it by the inputs it was told of: the
+program, the arguments as text, the files given with `addFileArg` or
+`addFileInput`. `"fixtures/broken"` is text. When a file under it
+changes, the step is `cached` in the build's summary, and the check
+passes on what the last run saw (Zig 0.17.1). A generator fed its schema
+this way goes on handing the build the old output.
+
+`addDirectoryArg(b.path("fixtures/broken"))` does not fix it: a
+directory is cached by its path, not by what is in it, and the step is
+still `cached` after a file there changes. What does:
+
+- a file the program is given: `broken.addFileArg(b.path("fixtures/broken/bad.txt"))`;
+- a file it reads besides: `broken.addFileInput(b.path(...))`, one for
+  each;
+- a directory: a copy of it in the build, which is made again when a
+  file in it changes, `b.addWriteFiles().addCopyDirectory(b.path("fixtures"), "fixtures", .{})`,
+  given to the run as an argument or as its working directory;
+- or `broken.has_side_effects = true`, which runs it every time.
+
 ## What cached reports
 
 A call to `openDir` with `.iterate = true` in its options and `b.root` in
@@ -177,6 +212,27 @@ reported: a file that reads a `build_root` field, as above; the
 environment of another build (`dep.builder.graph.environ_map`) or of a
 step (`run.environ_map`); and the map handed whole to a call.
 
+And, of a run step's own cache: a local declared from `addRunArtifact`,
+`addSystemCommand` or `Run.create`, in a function with a `*std.Build`
+parameter, read to the end of its block. It is one Zig caches when a
+call on it checks it (`expectExitCode`, `expectStd...`, `addCheck`) or
+keeps what it writes (`captureStdOut`, `captureStdErr`, `addOutput...`).
+Reported, at the string: each string argument of `addArg`, `addArgs`, or
+`addSystemCommand` itself, that reads as a path under the build root,
+which is to say relative, with a `/` in it, and made of what file names
+are made of (`scripts/check.sh` as the program too); and the directory
+in `addDirectoryArg(b.path("..."))`. Not reported: a run set to run every
+time (`has_side_effects`, `stdio`); one with an input named
+(`addFileInput`) or a dep file, since its author has said what it reads;
+one used on its own, handed to a function or returned, where more may be
+said of it; a string when the run's working directory is one the build
+makes (`setCwd(inputs.getDirectory())`), since the path is then inside
+it; a flag (`--prefix=dist/web`), a path from the root of the disk, a
+URL, a name with no directory in it; a path the script works out
+(`b.fmt`, `b.pathFromRoot`); and a directory given behind a prefix
+(`addPrefixedDirectoryArg("-C", ...)`), which is as often a place to
+start from or to look in as what is read.
+
 ## Found in real code
 
 Over Zig 0.17.0's standard library and compiler sources and the
@@ -221,5 +277,18 @@ Android NDK's and SDK's directories, `PKG_CONFIG`, and the `PATH` copied
 into the environment of two `xcodebuild` steps; `SDKROOT` and a test
 filter; and a switch for linking OpenSSL. One project that reads
 `JAVA_HOME` and `CI` so is for Zig 0.16 and is left out.
+
+Of run steps that Zig caches
+([#434](https://github.com/kmoneil/zigvet/issues/434)), it reports two
+over Zig 0.17.1's lib directory, the application repos and the fourteen
+public projects, both real: an application framework's test step that
+feeds a deliberately broken template directory to a compiler and expects
+exit 1, the one the issue was written for; and Ghostty's frame data
+generator, which is given `src/build/framegen/frames` with
+`addDirectoryArg` and writes one compressed file, so a frame changed
+there is not in the next build. A directory given behind a prefix was
+reported at first, and of three such sites one was false, a coverage
+tool's `--include-path=` over `src`, whose real input is the test
+binary: those are left alone.
 
 [All rules](index.md)

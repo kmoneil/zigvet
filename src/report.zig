@@ -304,6 +304,9 @@ pub const Finding = struct {
         /// run, as written: `"test"`.
         path: []const u8,
         shape: Shape,
+        /// For `fed` and `fed_dir`, why the run is cached: its output is
+        /// kept, and not that it is checked.
+        kept: bool = false,
 
         pub const Shape = enum {
             /// Listed to decide what to build.
@@ -317,6 +320,11 @@ pub const Finding = struct {
             /// A variable of the environment read while configuring
             /// (#433): `path` is its name, as written.
             read,
+            /// Given as a plain string to a run step Zig caches (#434).
+            fed,
+            /// A directory of the build root given to one: it is cached
+            /// by its path.
+            fed_dir,
         };
     };
 
@@ -960,6 +968,7 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
             .probed => try w.print("asks whether `{s}` is there to decide what to build, and nothing here tells Zig's configure cache, so one made or removed later is not seen until something else changes the build", .{c.path}),
             .ran => try w.print("runs `{s}` while the build configures, and nothing here tells Zig's configure cache, so later builds reuse what it printed and do not run it until something else changes the build", .{c.path}),
             .read => try w.print("reads `{s}` from the environment while the build configures, and Zig's configure cache does not go by the environment, so later builds go on with the value this one saw until something else changes the build", .{c.path}),
+            .fed, .fed_dir => try writeFed(w, c),
         },
         .unrun => |u| try writeUnrun(w, u),
         .leak => |l| try w.print("if {s} fails here, the function returns before `{s}` below, and '{s}' is never released", .{
@@ -1017,6 +1026,13 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
 
 /// fit's message: the number, what it can need alone and, when the rest
 /// of the format adds to it, with the rest, against what the buffer holds.
+fn writeFed(w: *Writer, c: Finding.Cached) Writer.Error!void {
+    const why: []const u8 = if (c.kept) "its output is kept" else "it is checked";
+    const then: []const u8 = if (c.kept) "the build goes on with the old output" else "the check passes on what the last run saw";
+    if (c.shape == .fed_dir) return w.print("this run is given the directory `{s}`, and {s}, so Zig caches it, by the directory's path and not by what is in it: a change to a file there does not run it again, and {s}", .{ c.path, why, then });
+    try w.print("this run is given `{s}` as a plain string, and {s}, so Zig caches it by the inputs it was told of: a change to what is at the path does not run it again, and {s}", .{ c.path, why, then });
+}
+
 fn writeUnrun(w: *Writer, u: Finding.Unrun) Writer.Error!void {
     if (u.root.len > 0) return w.print("this tests `{s}`, a file with no test: a test binary's root is the test runner, so nothing of the file is analysed, and the step passes with \"All 0 tests passed\" whatever the file has come to hold", .{u.root});
     if (u.tests == 1) return w.writeAll("nothing the tests reach refers to this file, so its test never runs");

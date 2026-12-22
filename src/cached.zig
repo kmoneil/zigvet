@@ -102,6 +102,35 @@
 //! well where a statement of its own names the build it was handed inside
 //! something else, `const b = app.b;` (`buildLocal`), but one that takes
 //! a step's `MakeOptions`, which runs when the step is made.
+//!
+//! And another cache, the one a run step has of its own (#434):
+//!
+//!     const broken = b.addRunArtifact(tool);
+//!     broken.addArg("fixtures/broken");
+//!     broken.expectExitCode(1);
+//!
+//! A run that is checked, or whose output is kept, has no side effects
+//! as Zig sees it, and is cached by the inputs it was told of. A path
+//! given as a plain string is none: a change to the fixture does not run
+//! the step again, and the check passes on what the last run saw. What
+//! is read is a local declared from `addRunArtifact`, `addSystemCommand`
+//! or `Run.create`, in a function with a `*std.Build` parameter, and the
+//! calls on it to the end of its block (`Fed`). It is cached when one of
+//! them is `expectExitCode`, `expectStd...` or `addCheck`, or keeps what
+//! it writes (`captureStdOut`, `captureStdErr`, `addOutput...`). What is
+//! reported is each string argument of `addArg`, `addArgs` or
+//! `addSystemCommand` itself that reads as a path under the build root
+//! (`relative`), and a directory of the build root given as an argument
+//! of its own, `addDirectoryArg(b.path("..."))`, which Zig caches by its
+//! path and not by what is in it.
+//!
+//! Not when the run is set to run every time (`has_side_effects`,
+//! `stdio`), has an input named (`addFileInput`) or names them itself in
+//! a dep file, or is used on its own, handed to a call or returned,
+//! where more may be said of it; nor a string when the run's working
+//! directory is one the build makes, which the path is then in. A
+//! directory given behind a prefix (`-C`, `--include-path=`) is as often
+//! a place to start from as what is read, and is left alone.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -130,6 +159,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         var buffer: [1]Node.Index = undefined;
         const proto = tree.fullFnProto(&buffer, proto_node).?;
         const param = buildParam(tree, proto);
+        if (param) |own| try fed(arena, tree, findings, body, own);
         const b = param orelse buildLocal(tree, proto, body) orelse continue;
         var seen: Seen = .{ .body = body, .handed = param == null };
         try scan(arena, tree, body, b, false, &seen, &helpers);
@@ -143,6 +173,271 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         // Told of the directory, when a walk goes on into those under it.
         if (seen.depends and (!seen.walks or seen.depends_in_loop)) continue;
         for (seen.lists.items) |call| try add(arena, tree, findings, call, b, seen);
+    }
+}
+
+/// A run step a build function makes, as `fed` reads it (#434): a local
+/// declared from `addRunArtifact`, `addSystemCommand` or `Run.create`.
+const RunStep = struct {
+    name: []const u8,
+    /// Where the local is declared.
+    token: Ast.TokenIndex,
+    /// The last token of the block it is declared in, once that is read.
+    last: Ast.TokenIndex,
+    /// How many `{` were open where it is declared.
+    depth: usize,
+    /// Zig caches it by the inputs it was told of: it is checked
+    /// (`expectExitCode`), or what it writes is kept (`captureStdOut`).
+    checked: bool = false,
+    kept: bool = false,
+    /// It runs every time after all, its inputs are named some other
+    /// way, or it leaves the function, where more may be said of it.
+    settled: bool = false,
+    /// Its working directory is one the build makes, which a relative
+    /// path is then in.
+    moved: bool = false,
+
+    /// By name, then by where it is declared: two blocks of a function
+    /// may each give a run the same name.
+    fn before(list: []const RunStep, a: u32, b: u32) bool {
+        return switch (std.mem.order(u8, list[a].name, list[b].name)) {
+            .lt => true,
+            .gt => false,
+            .eq => list[a].token < list[b].token,
+        };
+    }
+
+    /// The run `name` names at `at`: the last of that name declared
+    /// before it, if `at` is in its block. `order` is `list` sorted by
+    /// `before`, and searched by halves: the names are text from outside,
+    /// so nothing is hashed.
+    fn find(list: []const RunStep, order: []const u32, name: []const u8, at: Ast.TokenIndex) ?u32 {
+        var low: usize = 0;
+        var high = order.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            const sooner = switch (std.mem.order(u8, list[order[mid]].name, name)) {
+                .lt => true,
+                .gt => false,
+                .eq => list[order[mid]].token < at,
+            };
+            if (sooner) low = mid + 1 else high = mid;
+        }
+        if (low == 0) return null;
+        const run = list[order[low - 1]];
+        if (!std.mem.eql(u8, run.name, name) or at > run.last) return null;
+        return order[low - 1];
+    }
+};
+
+/// How many tokens of one call's arguments are read for strings: a call
+/// inside a call is read once for each, and no `addArgs` anybody wrote
+/// has more.
+const fed_tokens = 256;
+
+/// What a run is given that the build is not told of: the string, the
+/// run, and whether it is a directory handed over as one.
+const Given = struct {
+    run: u32,
+    token: Ast.TokenIndex,
+    directory: bool,
+};
+
+/// The runs a build function makes, and what they are given, read in two
+/// passes over the function's tokens whatever their number.
+const Fed = struct {
+    arena: Allocator,
+    tree: *const Ast,
+    b: []const u8,
+    runs: std.ArrayList(RunStep) = .empty,
+    given: std.ArrayList(Given) = .empty,
+
+    /// The runs the tokens `first` to `last` declare, each with the end
+    /// of its block, and the strings each is made with.
+    fn declared(f: *Fed, first: Ast.TokenIndex, last: Ast.TokenIndex) Allocator.Error!void {
+        const tree = f.tree;
+        // The runs whose block is still open, innermost last.
+        var open: std.ArrayList(u32) = .empty;
+        var depth: usize = 0;
+        var token = first;
+        while (token <= last) : (token += 1) switch (tree.tokenTag(token)) {
+            .l_brace => depth += 1,
+            .r_brace => {
+                depth -|= 1;
+                while (open.items.len > 0 and f.runs.items[open.items[open.items.len - 1]].depth > depth) f.runs.items[open.pop().?].last = token;
+            },
+            .keyword_const, .keyword_var => {
+                const call = f.made(token, last) orelse continue;
+                try open.append(f.arena, @intCast(f.runs.items.len));
+                try f.runs.append(f.arena, .{ .name = tree.tokenSlice(token + 1), .token = token + 1, .last = last, .depth = depth });
+                // What `addSystemCommand` is given: the program too, when
+                // it is a file of the build root (`scripts/check.sh`).
+                try f.strings(call, last);
+            },
+            else => {},
+        };
+    }
+
+    /// The `(` of the call that makes a run, in the declaration at
+    /// `token`: `const run = b.addRunArtifact(` or `b.addSystemCommand(`,
+    /// whatever they are called on, or `Run.create(`.
+    fn made(f: *const Fed, token: Ast.TokenIndex, last: Ast.TokenIndex) ?Ast.TokenIndex {
+        const tree = f.tree;
+        if (token + 4 > last or tree.tokenTag(token + 1) != .identifier or tree.tokenTag(token + 2) != .equal) return null;
+        var at = token + 3;
+        while (at + 1 < last and tree.tokenTag(at) == .identifier and tree.tokenTag(at + 1) == .period) at += 2;
+        if (at >= last or tree.tokenTag(at) != .identifier or tree.tokenTag(at + 1) != .l_paren) return null;
+        const name = tree.tokenSlice(at);
+        if (std.mem.eql(u8, name, "addRunArtifact") or std.mem.eql(u8, name, "addSystemCommand")) return at + 1;
+        if (!std.mem.eql(u8, name, "create") or at < token + 5) return null;
+        const of = tree.tokenSlice(at - 2);
+        return if (std.mem.eql(u8, of, "Run") or std.mem.eql(u8, of, "RunStep")) at + 1 else null;
+    }
+
+    /// Notes each string that is an argument of the call whose `(` is at
+    /// `open` and reads as a path under the build root, for the run
+    /// declared last. Not one inside a call there: `b.fmt("{s}/x", ...)`.
+    fn strings(f: *Fed, open: Ast.TokenIndex, last: Ast.TokenIndex) Allocator.Error!void {
+        const tree = f.tree;
+        var depth: usize = 0;
+        var token = open;
+        while (token <= @min(last, open + fed_tokens)) : (token += 1) switch (tree.tokenTag(token)) {
+            .l_paren => depth += 1,
+            .r_paren => {
+                depth -= 1;
+                if (depth == 0) return;
+            },
+            .string_literal => if (depth == 1 and relative(tree.tokenSlice(token))) {
+                try f.given.append(f.arena, .{ .run = @intCast(f.runs.items.len - 1), .token = token, .directory = false });
+            },
+            else => {},
+        };
+    }
+
+    /// Reads what the tokens `first` to `last` do with each run: a call
+    /// on it, a field of it set, or the run handed on. `order` is the
+    /// runs sorted for `RunStep.find`.
+    fn used(f: *Fed, order: []const u32, first: Ast.TokenIndex, last: Ast.TokenIndex) Allocator.Error!void {
+        const tree = f.tree;
+        var token = first;
+        while (token <= last) : (token += 1) {
+            if (tree.tokenTag(token) != .identifier or (token > 0 and tree.tokenTag(token - 1) == .period)) continue;
+            const index = RunStep.find(f.runs.items, order, tree.tokenSlice(token), token) orelse continue;
+            const run = &f.runs.items[index];
+            // On its own, it is handed to something: a call, a `return`.
+            if (token + 3 > last or tree.tokenTag(token + 1) != .period or tree.tokenTag(token + 2) != .identifier) {
+                run.settled = true;
+                continue;
+            }
+            const name = tree.tokenSlice(token + 2);
+            switch (tree.tokenTag(token + 3)) {
+                .l_paren => try f.called(index, name, token + 3, last),
+                .equal => if (std.mem.eql(u8, name, "has_side_effects") or std.mem.eql(u8, name, "stdio")) {
+                    run.settled = true;
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// Notes the call of `name` on run `index`, whose `(` is at `open`.
+    fn called(f: *Fed, index: u32, name: []const u8, open: Ast.TokenIndex, last: Ast.TokenIndex) Allocator.Error!void {
+        const run = &f.runs.items[index];
+        switch (methodOf(name)) {
+            .checks => run.checked = true,
+            .keeps => run.kept = true,
+            .tells => run.settled = true,
+            .moves => if (!f.sourcePath(open + 1, last)) {
+                run.moved = true;
+            },
+            .args => {
+                const before = f.given.items.len;
+                try f.strings(open, last);
+                for (f.given.items[before..]) |*given| given.run = index;
+            },
+            .directory => if (f.sourcePath(open + 1, last)) {
+                try f.given.append(f.arena, .{ .run = index, .token = open + 5, .directory = true });
+            },
+            .other => {},
+        }
+    }
+
+    /// Whether the tokens at `token` are `b.path("...")`: a path of the
+    /// build root, written out.
+    fn sourcePath(f: *const Fed, token: Ast.TokenIndex, last: Ast.TokenIndex) bool {
+        const tree = f.tree;
+        if (token + 5 > last) return false;
+        const tags = [_]std.zig.Token.Tag{ .identifier, .period, .identifier, .l_paren, .string_literal, .r_paren };
+        for (tags, 0..) |tag, i| {
+            if (tree.tokenTag(token + @as(Ast.TokenIndex, @intCast(i))) != tag) return false;
+        }
+        return std.mem.eql(u8, tree.tokenSlice(token), f.b) and std.mem.eql(u8, tree.tokenSlice(token + 2), "path");
+    }
+};
+
+/// What a method of a run step says of it, for `fed`.
+const RunMethod = enum { checks, keeps, tells, moves, args, directory, other };
+
+fn methodOf(name: []const u8) RunMethod {
+    const starts = std.mem.startsWith;
+    if (starts(u8, name, "expectStd") or std.mem.eql(u8, name, "expectExitCode") or std.mem.eql(u8, name, "addCheck")) return .checks;
+    if (starts(u8, name, "capture") or starts(u8, name, "addOutput") or starts(u8, name, "addPrefixedOutput")) return .keeps;
+    // A file it reads, or a file in which the program says what it read.
+    if (std.mem.eql(u8, name, "addFileInput") or starts(u8, name, "addDepFile") or starts(u8, name, "addPrefixedDepFile")) return .tells;
+    if (std.mem.eql(u8, name, "setCwd")) return .moves;
+    if (std.mem.eql(u8, name, "addArg") or std.mem.eql(u8, name, "addArgs")) return .args;
+    // The directory as an argument of its own, which a program is given
+    // to read what is in it. One given behind a prefix is as often a
+    // place to start from or to look in (`-C`, `--include-path=`), with
+    // what is read named some other way.
+    if (std.mem.eql(u8, name, "addDirectoryArg")) return .directory;
+    return .other;
+}
+
+/// Whether the string literal `text` reads as a path under the build
+/// root: relative, with a directory in it, and made of nothing but what
+/// file names are made of. Not a flag, a URL, or text with a space.
+fn relative(text: []const u8) bool {
+    const path = text[1 .. text.len - 1];
+    if (path.len < 3 or path[0] == '-' or path[0] == '/') return false;
+    var slash = false;
+    for (path) |c| switch (c) {
+        '/' => slash = true,
+        'a'...'z', 'A'...'Z', '0'...'9', '.', '_', '-' => {},
+        else => return false,
+    };
+    return slash;
+}
+
+/// Appends a finding for each path the function `body`, whose build is
+/// `b`, gives as a plain string to a run step that Zig caches, and for
+/// each directory of the build root it gives one (#434).
+fn fed(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding), body: Node.Index, b: []const u8) Allocator.Error!void {
+    const first = tree.firstToken(body);
+    const last = tree.lastToken(body);
+    var f: Fed = .{ .arena = arena, .tree = tree, .b = b };
+    try f.declared(first, last);
+    if (f.runs.items.len == 0) return;
+    const order = try arena.alloc(u32, f.runs.items.len);
+    for (order, 0..) |*each, i| each.* = @intCast(i);
+    std.mem.sort(u32, order, @as([]const RunStep, f.runs.items), RunStep.before);
+    try f.used(order, first, last);
+    for (f.given.items) |given| {
+        const run = f.runs.items[given.run];
+        if (run.settled or !(run.checked or run.kept)) continue;
+        if (run.moved and !given.directory) continue;
+        try findings.append(arena, .{
+            .offset = tree.tokenStart(given.token),
+            .hint = if (given.directory)
+                try arena.print("copy the directory into the build and give the run that, `{s}.addWriteFiles().addCopyDirectory({s}.path(...), ...)`, which is made again when a file in it changes; or name each file the program reads, `{s}.addFileInput({s}.path(...))`; or set `{s}.has_side_effects = true` to run it every time", .{ b, b, run.name, b, run.name })
+            else
+                try arena.print("name what the program reads as an input: `{s}.addFileArg({s}.path(...))` for a file it is given, `{s}.addFileInput({s}.path(...))` for each file it reads besides, and for a directory a copy of it in the build (`{s}.addWriteFiles().addCopyDirectory(...)`), since `addDirectoryArg` is cached by the path alone; or set `{s}.has_side_effects = true` to run it every time", .{ run.name, b, run.name, b, b, run.name }),
+            .detail = .{ .cached = .{
+                .path = tree.tokenSlice(given.token),
+                .shape = if (given.directory) .fed_dir else .fed,
+                .kept = !run.checked,
+            } },
+        });
     }
 }
 
@@ -859,6 +1154,8 @@ fn expectCached(source: [:0]const u8, expected: []const u8) !void {
             .probed => " probed",
             .ran => " ran",
             .read => " read",
+            .fed => if (c.kept) " fed, kept" else " fed",
+            .fed_dir => if (c.kept) " fed dir, kept" else " fed dir",
         } });
     }
     try expect.findings(@src(), expected, out.written());
@@ -1140,4 +1437,189 @@ test "not reported: a run that is told, turns the cache off, is at make time, or
         \\fn foundProbe(b: *std.Build) bool { _ = b.findProgram(.{ .names = &.{"git"} }); b.root.access(b.graph.io, "locales", .{}) catch return false; return true; }
         \\fn foundList(b: *std.Build) !void { _ = b.findProgram(.{ .names = &.{"git"} }); var dir = try b.root.openDir(b.graph.io, "test", .{ .iterate = true }); _ = &dir; }
     , "");
+}
+
+test "a run step Zig caches, given a path as a plain string or a directory of the build root (#434)" {
+    // Each passes stale after what is at the path changes, Zig 0.17.1:
+    // the step is "cached" in the build's summary.
+    try expectCached(
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    const tool = b.addExecutable(.{ .name = "tool", .root_module = b.createModule(.{ .root_source_file = b.path("tool.zig") }) });
+        \\    const broken = b.addRunArtifact(tool);
+        \\    broken.addArg("fixtures/broken");
+        \\    broken.setCwd(b.path("."));
+        \\    broken.expectExitCode(1);
+        \\    const gen = b.addSystemCommand(&.{ "python3", "tools/gen.py", "--schema" });
+        \\    gen.addArgs(&.{ "--in", "data/schema.json", "-o" });
+        \\    const out = gen.addOutputFileArg("schema.zig");
+        \\    _ = out;
+        \\    const frames = b.addRunArtifact(tool);
+        \\    frames.addDirectoryArg(b.path("src/frames"));
+        \\    _ = frames.captureStdOut(.{});
+        \\    const tar = std.Build.Step.Run.create(b, "tar");
+        \\    tar.addArgs(&.{ "tar", "caf" });
+        \\    tar.addDirectoryArg(b.path("."));
+        \\    tar.addArg("docs/README.md");
+        \\    tar.expectStdErrEqual("");
+        \\    const script = b.addSystemCommand(&.{"scripts/check.sh"});
+        \\    script.addCheck(.{ .expect_term = .{ .exited = 0 } });
+        \\    // A working directory the build makes: the string is in there,
+        \\    // and the directory of the build root is as it was.
+        \\    const inputs = b.addWriteFiles();
+        \\    const moved = b.addRunArtifact(tool);
+        \\    moved.setCwd(inputs.getDirectory());
+        \\    moved.addArg("fixtures/broken");
+        \\    moved.addDirectoryArg(b.path("fixtures"));
+        \\    moved.expectStdOutMatch("ok");
+        \\}
+        \\// Two blocks, a run of the same name in each.
+        \\fn two(b: *std.Build, tool: *std.Build.Step.Compile) void {
+        \\    {
+        \\        const run = b.addRunArtifact(tool);
+        \\        run.addArg("cases/one");
+        \\        run.expectExitCode(0);
+        \\    }
+        \\    {
+        \\        const run = b.addRunArtifact(tool);
+        \\        run.addArg("cases/two");
+        \\        run.has_side_effects = true;
+        \\        run.expectExitCode(0);
+        \\    }
+        \\    {
+        \\        const run = b.addRunArtifact(tool);
+        \\        run.addArg("cases/three");
+        \\        run.expectExitCode(0);
+        \\    }
+        \\}
+        \\
+    ,
+        \\5:19 "fixtures/broken" fed
+        \\8:51 "tools/gen.py" fed, kept
+        \\9:29 "data/schema.json" fed, kept
+        \\13:35 "src/frames" fed dir, kept
+        \\17:32 "." fed dir
+        \\18:16 "docs/README.md" fed
+        \\20:42 "scripts/check.sh" fed
+        \\28:34 "fixtures" fed dir
+        \\35:20 "cases/one" fed
+        \\46:20 "cases/three" fed
+        \\
+    );
+}
+
+test "not reported: a run that is not cached, has its inputs named, or is given no path of the build root" {
+    try expectCached(
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    const tool = b.addExecutable(.{ .name = "tool", .root_module = b.createModule(.{ .root_source_file = b.path("tool.zig") }) });
+        \\    // Neither checked nor kept: it runs every time.
+        \\    const plain = b.addRunArtifact(tool);
+        \\    plain.addArg("fixtures/broken");
+        \\    plain.addDirectoryArg(b.path("fixtures"));
+        \\    b.step("plain", "").dependOn(&plain.step);
+        \\    // Said to run every time.
+        \\    const always = b.addRunArtifact(tool);
+        \\    always.addArg("fixtures/broken");
+        \\    always.has_side_effects = true;
+        \\    always.expectExitCode(1);
+        \\    const shown = b.addRunArtifact(tool);
+        \\    shown.addArg("fixtures/broken");
+        \\    shown.stdio = .inherit;
+        \\    shown.expectExitCode(1);
+        \\    // Its inputs named, by the script or by the program.
+        \\    const told = b.addRunArtifact(tool);
+        \\    told.addArg("fixtures/broken");
+        \\    told.addDirectoryArg(b.path("fixtures"));
+        \\    told.addFileInput(b.path("fixtures/broken/bad.txt"));
+        \\    told.expectExitCode(1);
+        \\    const deps = b.addRunArtifact(tool);
+        \\    deps.addArg("fixtures/broken");
+        \\    _ = deps.addDepFileOutputArg("deps.d");
+        \\    _ = deps.addOutputFileArg("out.txt");
+        \\    // Handed on: what is done with it there is not seen.
+        \\    const handed = b.addRunArtifact(tool);
+        \\    handed.addArg("fixtures/broken");
+        \\    handed.expectExitCode(1);
+        \\    addInputs(b, handed, "fixtures");
+        \\    // A working directory the build makes.
+        \\    const inputs = b.addWriteFiles();
+        \\    const moved = b.addRunArtifact(tool);
+        \\    moved.setCwd(inputs.getDirectory());
+        \\    moved.addArg("fixtures/broken");
+        \\    moved.expectExitCode(1);
+        \\    // No path of the build root: a flag, a path from the root of
+        \\    // the disk, a URL, text, a name with no directory, and a
+        \\    // string that is an argument of something else.
+        \\    const other = b.addSystemCommand(&.{ "/usr/bin/env", "node" });
+        \\    other.addArgs(&.{ "--prefix=dist/web", "-Iinclude/zig", "/etc/hosts", "https://example.com/a", "two words/here", "README.md", "10.15" });
+        \\    other.addArg(b.fmt("{s}/x", .{"fixtures/broken"}));
+        \\    other.addFileArg(b.path("fixtures/broken/bad.txt"));
+        \\    other.expectExitCode(0);
+        \\    // A directory that is not one of the build root, written out.
+        \\    const made = b.addRunArtifact(tool);
+        \\    made.addDirectoryArg(inputs.getDirectory());
+        \\    made.addDirectoryArg(tool.getEmittedBinDirectory());
+        \\    made.addDirectoryArg(b.dependency("theirs", .{}).path("fixtures"));
+        \\    const dep = b.dependency("theirs", .{});
+        \\    made.addDirectoryArg(dep.path("fixtures"));
+        \\    made.addDirectoryArg(b.path(b.fmt("{s}", .{"fixtures"})));
+        \\    made.expectExitCode(0);
+        \\    // A directory behind a prefix: a place to start from or to look
+        \\    // in, with what is read there named some other way.
+        \\    const based = b.addSystemCommand(&.{ "tar", "caf" });
+        \\    based.addPrefixedDirectoryArg("-C", b.path("."));
+        \\    based.addDirectoryArg2(b.path("src"), .{ .prefix = "--include-path=" });
+        \\    based.addDecoratedDirectoryArg("-I", b.path("include"), "/");
+        \\    based.addArtifactArg(tool);
+        \\    _ = based.captureStdErr(.{});
+        \\    // Not a run step, and a field named as one is.
+        \\    const files = b.addWriteFiles();
+        \\    files.addArg("fixtures/broken");
+        \\    files.expectExitCode(1);
+        \\    const holder = .{ .broken = 1 };
+        \\    _ = holder.broken;
+        \\}
+        \\fn made(b: *std.Build, tool: *std.Build.Step.Compile) *std.Build.Step.Run {
+        \\    // Returned: the caller may say more of it.
+        \\    const run = b.addRunArtifact(tool);
+        \\    run.addArg("fixtures/broken");
+        \\    run.expectExitCode(1);
+        \\    return run;
+        \\}
+        \\// The second `run` is not a run step, and not the first one either.
+        \\fn scoped(b: *std.Build, tool: *std.Build.Step.Compile) void {
+        \\    {
+        \\        const run = b.addRunArtifact(tool);
+        \\        run.addArg("cases/one");
+        \\    }
+        \\    {
+        \\        const run = checker(b);
+        \\        run.expectExitCode(0);
+        \\    }
+        \\}
+        \\// No `*std.Build` parameter: not read as a build function.
+        \\fn elsewhere(owner: anytype, tool: anytype) void {
+        \\    const run = owner.addRunArtifact(tool);
+        \\    run.addArg("fixtures/broken");
+        \\    run.expectExitCode(1);
+        \\}
+        \\
+    , "");
+}
+
+test "a call's arguments are read for strings up to a number of tokens" {
+    const gpa = std.testing.allocator;
+    var source: std.Io.Writer.Allocating = .init(gpa);
+    defer source.deinit();
+    try source.writer.writeAll("const std = @import(\"std\");\npub fn build(b: *std.Build, tool: *std.Build.Step.Compile) void {\n");
+    try source.writer.writeAll("    const run = b.addRunArtifact(tool);\n    run.addArgs(&.{ \"cases/first\"");
+    for (0..fed_tokens) |_| try source.writer.writeAll(", \"x\"");
+    try source.writer.writeAll(", \"cases/last\" });\n    run.expectExitCode(0);\n}\n");
+    const text = try gpa.dupeSentinel(u8, source.written(), 0);
+    defer gpa.free(text);
+    try expectCached(text,
+        \\4:21 "cases/first" fed
+        \\
+    );
 }

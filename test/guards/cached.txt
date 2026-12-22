@@ -187,3 +187,77 @@ file src/cached.zig
 == a build named by a local is asked only for the environment (#433)
 -        if (seen.handed) continue;
 +        if (false and seen.handed) continue;
+
+# A run step Zig caches, given a path as a plain string (#434).
+file src/cached.zig
+
+== a run that is neither checked nor kept runs every time
+-        if (run.settled or !(run.checked or run.kept)) continue;
++        if (run.settled) continue;
+
+== a run said to run every time
+-                .equal => if (std.mem.eql(u8, name, "has_side_effects") or std.mem.eql(u8, name, "stdio")) {
++                .equal => if (std.mem.eql(u8, name, "stdio")) {
+
+== a run whose output is shown, not checked
+-                .equal => if (std.mem.eql(u8, name, "has_side_effects") or std.mem.eql(u8, name, "stdio")) {
++                .equal => if (std.mem.eql(u8, name, "has_side_effects")) {
+
+== a run with an input named
+-    if (std.mem.eql(u8, name, "addFileInput") or starts(u8, name, "addDepFile") or starts(u8, name, "addPrefixedDepFile")) return .tells;
++    if (starts(u8, name, "addDepFile") or starts(u8, name, "addPrefixedDepFile")) return .tells;
+
+== a run whose program says what it read, in a dep file
+-    if (std.mem.eql(u8, name, "addFileInput") or starts(u8, name, "addDepFile") or starts(u8, name, "addPrefixedDepFile")) return .tells;
++    if (std.mem.eql(u8, name, "addFileInput")) return .tells;
+
+== a run handed to a call, or returned
+-            if (token + 3 > last or tree.tokenTag(token + 1) != .period or tree.tokenTag(token + 2) != .identifier) {
+-                run.settled = true;
++            if (token + 3 > last or tree.tokenTag(token + 1) != .period or tree.tokenTag(token + 2) != .identifier) {
+
+== a string, when the run's working directory is one the build makes
+-        if (run.moved and !given.directory) continue;
++        if (false and run.moved and !given.directory) continue;
+
+== a flag is not a path
+-    if (path.len < 3 or path[0] == '-' or path[0] == '/') return false;
++    if (path.len < 3 or path[0] == '/') return false;
+
+== a path from the root of the disk is not one under the build root
+-    if (path.len < 3 or path[0] == '-' or path[0] == '/') return false;
++    if (path.len < 3 or path[0] == '-') return false;
+
+== a URL, or text with a space
+-        'a'...'z', 'A'...'Z', '0'...'9', '.', '_', '-' => {},
+-        else => return false,
++        'a'...'z', 'A'...'Z', '0'...'9', '.', '_', '-' => {},
++        else => {},
+
+== a name with no directory in it
+-    return slash;
++    return slash or true;
+
+== a string that is an argument of a call inside the call
+-            .string_literal => if (depth == 1 and relative(tree.tokenSlice(token))) {
++            .string_literal => if (relative(tree.tokenSlice(token))) {
+
+== a call's arguments are read up to a number of tokens
+-        while (token <= @min(last, open + fed_tokens)) : (token += 1) switch (tree.tokenTag(token)) {
++        while (token <= last) : (token += 1) switch (tree.tokenTag(token)) {
+
+== a directory given behind a prefix
+-    if (std.mem.eql(u8, name, "addDirectoryArg")) return .directory;
++    if (std.mem.find(u8, name, "DirectoryArg") != null) return .directory;
+
+== a directory of a dependency is not one of the build root
+-        return std.mem.eql(u8, tree.tokenSlice(token), f.b) and std.mem.eql(u8, tree.tokenSlice(token + 2), "path");
++        return std.mem.eql(u8, tree.tokenSlice(token + 2), "path");
+
+== a local made by another call is not a run step
+-        if (std.mem.eql(u8, name, "addRunArtifact") or std.mem.eql(u8, name, "addSystemCommand")) return at + 1;
++        if (name.len > 0) return at + 1;
+
+== a run is not read past the end of its block
+-        if (!std.mem.eql(u8, run.name, name) or at > run.last) return null;
++        if (!std.mem.eql(u8, run.name, name)) return null;
