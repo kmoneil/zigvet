@@ -64,7 +64,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         const point = failure(tree, body.items) orelse continue;
         const list_text = tree.getNodeSource(list);
         if (takesApart(tree, body.items, list_text)) continue;
-        if (parents.len == 0) parents = (try types.Types.init(arena, tree)).parents;
+        if (parents.len == 0) parents = try types.parentsOf(arena, tree);
         if (!kept.callersKeep(tree, parents, list)) continue;
         const reset = emptiedAfter(tree, parents, loop, list_text) orelse continue;
         if (try resetOnError(arena, tree, parents, loop, list_text)) continue;

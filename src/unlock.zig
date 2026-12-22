@@ -55,7 +55,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
             } else continue;
             const between = statements[at + 1 .. end];
             if (deferUnlocks(tree, between, holder, unlock_name)) continue;
-            if (parents.len == 0) parents = (try types.Types.init(arena, tree)).parents;
+            if (parents.len == 0) parents = try types.parentsOf(arena, tree);
             if (inTest(tree, parents, statement)) continue;
             const point = try failure(arena, tree, parents, between, holder, unlock_name) orelse continue;
             try findings.append(arena, .{

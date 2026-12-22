@@ -137,7 +137,7 @@ const Rule = struct {
     /// the errdefer armed. Whether it reported.
     fn errdeferred(r: *Rule, errdefer_node: Node.Index, name: []const u8) Allocator.Error!bool {
         const tree = r.tree;
-        if (r.parents.len == 0) r.parents = (try types.Types.init(r.arena, tree)).parents;
+        if (r.parents.len == 0) r.parents = try types.parentsOf(r.arena, tree);
         const block = r.parents[@backingInt(errdefer_node)].unwrap() orelse return false;
         var nodes: std.ArrayList(Node.Index) = .empty;
         try r.within(block, &nodes);
@@ -172,7 +172,7 @@ const Rule = struct {
     /// Whether it reported.
     fn unwrapped(r: *Rule, errdefer_node: Node.Index, operand: Node.Index) Allocator.Error!bool {
         const tree = r.tree;
-        if (r.parents.len == 0) r.parents = (try types.Types.init(r.arena, tree)).parents;
+        if (r.parents.len == 0) r.parents = try types.parentsOf(r.arena, tree);
         const optional = r.optionalOf(operand) orelse return false;
         if (!callersKeep(tree, r.parents, optional) or !torn.freedByDeinit(tree, optional)) return false;
         const holder = tree.getNodeSource(optional);

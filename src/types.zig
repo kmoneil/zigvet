@@ -16,18 +16,29 @@ pub const Types = struct {
     tree: *const Ast,
     /// Every node's parent, for the containers around a type's name.
     parents: []const Node.OptionalIndex,
+    /// What the file's blocks and containers declare, by name, for
+    /// `member` and `localBefore`. Null in a value made from `parents`
+    /// alone, which reads the block or the container from the top.
+    names: ?*Names = null,
 
     pub fn init(arena: Allocator, tree: *const Ast) Allocator.Error!Types {
-        const parents = try arena.alloc(Node.OptionalIndex, tree.nodes.len);
-        @memset(parents, .none);
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        for (0..tree.nodes.len) |i| {
-            const node: Node.Index = @fromBackingInt(@intCast(i));
-            nodes.clearRetainingCapacity();
-            try children.append(arena, tree, node, &nodes);
-            for (nodes.items) |child| parents[@backingInt(child)] = node.toOptional();
-        }
-        return .{ .tree = tree, .parents = parents };
+        return .{ .tree = tree, .parents = try parentsOf(arena, tree), .names = try Names.create(arena, tree) };
+    }
+
+    /// The member `name` of `container`, of `kind`: the first so named, as
+    /// `memberDecl`, `memberFn` and a field's scan find it.
+    pub fn member(t: Types, container: Node.Index, kind: Kind, name: []const u8) ?Node.Index {
+        if (t.names) |names| return names.find(t, container, kind, name);
+        return switch (kind) {
+            .variable => memberDecl(t.tree, container, name),
+            .function => memberFn(t.tree, container, name),
+            .field => memberField(t.tree, container, name),
+        };
+    }
+
+    /// The type `container`'s field `name` is declared with.
+    pub fn fieldTypeOf(t: Types, container: Node.Index, name: []const u8) ?Node.Index {
+        return t.tree.fullContainerField(t.member(container, .field, name) orelse return null).?.ast.type_expr.unwrap();
     }
 
     /// The struct or union that `type_expr` names, when the file declares
@@ -47,7 +58,7 @@ pub const Types = struct {
                 const name = tree.tokenSlice(tree.nodeMainToken(type_expr));
                 var around = t.enclosingContainer(type_expr);
                 while (around) |container| : (around = t.enclosingContainer(container)) {
-                    const decl = memberDecl(tree, container, name) orelse continue;
+                    const decl = t.member(container, .variable, name) orelse continue;
                     const value = tree.fullVarDecl(decl).?.ast.init_node.unwrap() orelse return null;
                     var buffer: [2]Node.Index = undefined;
                     if (tree.fullContainerDecl(&buffer, value) != null) return value;
@@ -74,7 +85,7 @@ pub const Types = struct {
     pub fn declaredFn(t: Types, node: Node.Index, name: []const u8) ?Node.Index {
         var around = t.enclosingContainer(node);
         while (around) |container| : (around = t.enclosingContainer(container)) {
-            if (memberFn(t.tree, container, name)) |fn_decl| return fn_decl;
+            if (t.member(container, .function, name)) |fn_decl| return fn_decl;
         }
         return null;
     }
@@ -95,11 +106,11 @@ pub const Types = struct {
                 const name = tree.tokenSlice(name_token);
                 // `Store.keep(s, b)`, through the type.
                 if (t.containerOf(receiver, 0)) |container| {
-                    return .{ memberFn(tree, container, name) orelse return null, 0 };
+                    return .{ t.member(container, .function, name) orelse return null, 0 };
                 }
                 if (t.typeOf(receiver, 0)) |of| {
                     const container = t.containerOf(pointee(tree, of) orelse of, 0) orelse return null;
-                    return .{ memberFn(tree, container, name) orelse return null, 1 };
+                    return .{ t.member(container, .function, name) orelse return null, 1 };
                 }
                 return t.untypedLocal(receiver, name);
             },
@@ -116,9 +127,9 @@ pub const Types = struct {
         if (tree.nodeTag(receiver) != .identifier) return null;
         const value = t.localInit(receiver) orelse return null;
         var buffer: [2]Node.Index = undefined;
-        if (tree.fullContainerDecl(&buffer, value) != null) return .{ memberFn(tree, value, name) orelse return null, 0 };
+        if (tree.fullContainerDecl(&buffer, value) != null) return .{ t.member(value, .function, name) orelse return null, 0 };
         const container = t.madeType(value) orelse return null;
-        return .{ memberFn(tree, container, name) orelse return null, 1 };
+        return .{ t.member(container, .function, name) orelse return null, 1 };
     }
 
     /// The struct or union of the file whose value, or a pointer to one,
@@ -156,7 +167,7 @@ pub const Types = struct {
                 const lhs, const field = tree.nodeData(node).node_and_token;
                 const outer = t.typeOf(lhs, depth + 1) orelse return null;
                 const container = t.containerOf(pointee(tree, outer) orelse outer, 0) orelse return null;
-                return fieldType(tree, container, tree.tokenSlice(field));
+                return t.fieldTypeOf(container, tree.tokenSlice(field));
             },
             else => return null,
         }
@@ -211,7 +222,7 @@ pub const Types = struct {
                     const condition = tree.fullSwitch(switch_node).?.ast.condition;
                     const of = t.typeOf(condition, depth + 1) orelse return null;
                     const container = t.containerOf(pointee(tree, of) orelse of, 0) orelse return null;
-                    return fieldType(tree, container, tree.tokenSlice(tree.nodeMainToken(case.ast.values[0])));
+                    return t.fieldTypeOf(container, tree.tokenSlice(tree.nodeMainToken(case.ast.values[0])));
                 },
                 .fn_decl => {
                     var buffer: [1]Node.Index = undefined;
@@ -287,7 +298,7 @@ pub const Types = struct {
         const tree = t.tree;
         var around = t.enclosingContainer(node);
         while (around) |container| : (around = t.enclosingContainer(container)) {
-            const decl = memberDecl(tree, container, name) orelse continue;
+            const decl = t.member(container, .variable, name) orelse continue;
             return tree.fullVarDecl(decl).?.ast.type_node.unwrap();
         }
         return null;
@@ -305,9 +316,17 @@ pub const Types = struct {
         return t.typeOf(value, depth + 1);
     }
 
-    /// The local `name` declared in `block` before its statement `child`.
+    /// The local `name` declared in `block` before its statement `child`:
+    /// the first of the block so named (`Names`), or with no names
+    /// gathered, the first found reading the block down to `child`.
     fn localBefore(t: Types, block: Node.Index, child: Node.Index, name: []const u8) ?Ast.full.VarDecl {
         const tree = t.tree;
+        if (t.names) |names| {
+            const decl = names.find(t, block, .variable, name) orelse return null;
+            // A statement before `child` ends before `child` starts.
+            if (tree.nodeMainToken(decl) >= tree.firstToken(child)) return null;
+            return tree.fullVarDecl(decl).?;
+        }
         var buffer: [2]Node.Index = undefined;
         for (tree.blockStatements(&buffer, block).?) |statement| {
             if (statement == child) return null;
@@ -327,6 +346,151 @@ pub const Types = struct {
             .slice_open, .slice, .slice_sentinel => t.elementType(tree.fullSlice(input).?.ast.sliced, depth),
             else => elementOf(tree, t.typeOf(input, depth + 1) orelse return null),
         };
+    }
+};
+
+/// Every node's parent in `tree`, by the node's place.
+pub fn parentsOf(arena: Allocator, tree: *const Ast) Allocator.Error![]const Node.OptionalIndex {
+    const parents = try arena.alloc(Node.OptionalIndex, tree.nodes.len);
+    @memset(parents, .none);
+    var nodes: std.ArrayList(Node.Index) = .empty;
+    for (0..tree.nodes.len) |i| {
+        const node: Node.Index = @fromBackingInt(@intCast(i));
+        nodes.clearRetainingCapacity();
+        try children.append(arena, tree, node, &nodes);
+        for (nodes.items) |child| parents[@backingInt(child)] = node.toOptional();
+    }
+    return parents;
+}
+
+/// What a block or a container declares under a name.
+pub const Kind = enum(u8) {
+    /// A `const` or a `var`: a block's local, or a container's
+    /// declaration.
+    variable,
+    /// A container's function with a body.
+    function,
+    /// A container's field with a name, which a tuple's has not.
+    field,
+
+    fn of(tag: Node.Tag) ?Kind {
+        return switch (tag) {
+            .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => .variable,
+            .fn_decl => .function,
+            .container_field_init, .container_field_align, .container_field => .field,
+            else => null,
+        };
+    }
+};
+
+/// Every name the blocks and the containers of a file declare, sorted by
+/// what declares it, by kind and by name, so that a name is found by a
+/// search and not by reading its block or its container from the top
+/// (#420). Read from the top, each lookup in a function of 20,000
+/// statements, or in a file of 20,000 functions, was up to 20,000 steps,
+/// and the file's time grew with the square of its length. Sorted, and not
+/// hashed, since the names are text from outside. Room for them is made
+/// with the `Types`, which can fail; they are gathered and sorted at the
+/// first lookup, which cannot.
+const Names = struct {
+    /// Room for every declaration of the file; `found[0..len]` are those
+    /// of its blocks and containers, sorted, once `ready`.
+    found: []Named,
+    len: usize = 0,
+    ready: bool = false,
+
+    const Named = struct {
+        /// The block or the container that declares it.
+        scope: Node.Index,
+        kind: Kind,
+        node: Node.Index,
+        /// Where its name starts in the source, and how long it is.
+        start: u32,
+        length: u32,
+
+        fn name(n: Named, tree: *const Ast) []const u8 {
+            return tree.source[n.start..][0..n.length];
+        }
+    };
+
+    fn create(arena: Allocator, tree: *const Ast) Allocator.Error!*Names {
+        var count: usize = 0;
+        for (tree.nodes.items(.tag)) |tag| count += @intFromBool(Kind.of(tag) != null);
+        const names = try arena.create(Names);
+        names.* = .{ .found = try arena.alloc(Named, count) };
+        return names;
+    }
+
+    /// The first declaration of `name`, of `kind`, in `scope`.
+    fn find(n: *Names, t: Types, scope: Node.Index, kind: Kind, name: []const u8) ?Node.Index {
+        const tree = t.tree;
+        if (!n.ready) n.gather(t);
+        const found = n.found[0..n.len];
+        var low: usize = 0;
+        var high: usize = found.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (order(tree, found[middle], scope, kind, name) == .lt) low = middle + 1 else high = middle;
+        }
+        if (low == found.len or order(tree, found[low], scope, kind, name) != .eq) return null;
+        return found[low].node;
+    }
+
+    /// Gathers each declaration a block or a container holds, and sorts
+    /// them: for one name declared twice, which Zig refuses and a file
+    /// that only parses may hold, by place.
+    fn gather(n: *Names, t: Types) void {
+        const tree = t.tree;
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            const kind = Kind.of(tag) orelse continue;
+            const scope = t.parents[i].unwrap() orelse continue;
+            const node: Node.Index = @fromBackingInt(@intCast(i));
+            const name_token = nameToken(tree, scope, kind, node) orelse continue;
+            n.found[n.len] = .{ .scope = scope, .kind = kind, .node = node, .start = tree.tokenStart(name_token), .length = @intCast(tree.tokenSlice(name_token).len) };
+            n.len += 1;
+        }
+        std.mem.sortUnstable(Named, n.found[0..n.len], tree, struct {
+            fn before(source: *const Ast, a: Named, b: Named) bool {
+                return switch (order(source, a, b.scope, b.kind, b.name(source))) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => source.nodeMainToken(a.node) < source.nodeMainToken(b.node),
+                };
+            }
+        }.before);
+        n.ready = true;
+    }
+
+    /// The token that names `node`, of `kind`, where `scope` declares it.
+    /// Null where it does not: a declaration that is no statement of a
+    /// block and no member of a container (`const a, const b = pair;`),
+    /// a function with no name, a tuple's field.
+    fn nameToken(tree: *const Ast, scope: Node.Index, kind: Kind, node: Node.Index) ?Ast.TokenIndex {
+        const in_block = switch (tree.nodeTag(scope)) {
+            .block, .block_semicolon, .block_two, .block_two_semicolon => true,
+            else => false,
+        };
+        var buffer: [2]Node.Index = undefined;
+        if (!in_block and tree.fullContainerDecl(&buffer, scope) == null) return null;
+        switch (kind) {
+            .variable => return tree.nodeMainToken(node) + 1,
+            .function => {
+                var proto: [1]Node.Index = undefined;
+                return tree.fullFnProto(&proto, tree.nodeData(node).node_and_node[0]).?.name_token;
+            },
+            .field => {
+                const field = tree.fullContainerField(node).?;
+                return if (field.ast.tuple_like) null else field.ast.main_token;
+            },
+        }
+    }
+
+    /// How `named` sorts against `name`, of `kind`, in `scope`.
+    fn order(tree: *const Ast, named: Named, scope: Node.Index, kind: Kind, name: []const u8) std.math.Order {
+        const by_scope = std.math.order(@backingInt(named.scope), @backingInt(scope));
+        if (by_scope != .eq) return by_scope;
+        const by_kind = std.math.order(@backingInt(named.kind), @backingInt(kind));
+        return if (by_kind != .eq) by_kind else std.mem.order(u8, named.name(tree), name);
     }
 };
 
@@ -357,7 +521,8 @@ pub fn pointee(tree: *const Ast, type_expr: Node.Index) ?Node.Index {
     return ptr.ast.child_type;
 }
 
-/// The declaration `name` among `container`'s members.
+/// The declaration `name` among `container`'s members, read from the top:
+/// `Types.member` finds it by a search.
 pub fn memberDecl(tree: *const Ast, container: Node.Index, name: []const u8) ?Node.Index {
     var buffer: [2]Node.Index = undefined;
     for (tree.fullContainerDecl(&buffer, container).?.ast.members) |member| {
@@ -367,7 +532,8 @@ pub fn memberDecl(tree: *const Ast, container: Node.Index, name: []const u8) ?No
     return null;
 }
 
-/// The function `name` among `container`'s members.
+/// The function `name` among `container`'s members, read from the top:
+/// `Types.member` finds it by a search.
 pub fn memberFn(tree: *const Ast, container: Node.Index, name: []const u8) ?Node.Index {
     var buffer: [2]Node.Index = undefined;
     for (tree.fullContainerDecl(&buffer, container).?.ast.members) |member| {
@@ -380,13 +546,19 @@ pub fn memberFn(tree: *const Ast, container: Node.Index, name: []const u8) ?Node
     return null;
 }
 
-/// The type `container`'s field `name` is declared with.
+/// The type `container`'s field `name` is declared with, read from the
+/// top: `Types.fieldTypeOf` finds it by a search.
 pub fn fieldType(tree: *const Ast, container: Node.Index, name: []const u8) ?Node.Index {
+    return tree.fullContainerField(memberField(tree, container, name) orelse return null).?.ast.type_expr.unwrap();
+}
+
+/// The field `name` among `container`'s members.
+fn memberField(tree: *const Ast, container: Node.Index, name: []const u8) ?Node.Index {
     var buffer: [2]Node.Index = undefined;
     for (tree.fullContainerDecl(&buffer, container).?.ast.members) |member| {
         const field = tree.fullContainerField(member) orelse continue;
         if (field.ast.tuple_like or !std.mem.eql(u8, tree.tokenSlice(field.ast.main_token), name)) continue;
-        return field.ast.type_expr.unwrap();
+        return member;
     }
     return null;
 }
@@ -437,4 +609,99 @@ pub fn payload(tree: *const Ast, type_expr: Node.Index) ?Node.Index {
         .error_union => tree.nodeData(type_expr).node_and_node[1],
         else => null,
     };
+}
+
+/// Checks that a `Types` with its names gathered finds, for every name
+/// written in `source`, the member of each container and the local at each
+/// use that one without them finds by reading from the top. Returns how
+/// many of each it found.
+fn expectSameLookups(source: [:0]const u8) !struct { members: usize, locals: usize } {
+    const gpa = std.testing.allocator;
+    var tree = try Ast.parse(gpa, source, .{});
+    defer tree.deinit(gpa);
+    try std.testing.expectEqual(0, tree.errors.len);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const searched: Types = try .init(arena, &tree);
+    const read: Types = .{ .tree = &tree, .parents = searched.parents };
+
+    var seen: std.array_hash_map.String(void) = .empty;
+    for (tree.tokens.items(.tag), 0..) |tag, i| {
+        if (tag == .identifier) try seen.put(arena, tree.tokenSlice(@intCast(i)), {});
+    }
+    var members: usize = 0;
+    var locals: usize = 0;
+    for (0..tree.nodes.len) |i| {
+        const node: Node.Index = @fromBackingInt(@intCast(i));
+        var buffer: [2]Node.Index = undefined;
+        if (tree.fullContainerDecl(&buffer, node) != null) {
+            for (seen.keys()) |name| for (std.enums.values(Kind)) |kind| {
+                const found = read.member(node, kind, name);
+                try std.testing.expectEqual(found, searched.member(node, kind, name));
+                members += @intFromBool(found != null);
+            };
+            for (seen.keys()) |name| try std.testing.expectEqual(fieldType(&tree, node, name), searched.fieldTypeOf(node, name));
+        }
+        if (tree.nodeTag(node) != .identifier) continue;
+        const init_node = read.localInit(node);
+        try std.testing.expectEqual(init_node, searched.localInit(node));
+        try std.testing.expectEqual(read.bindingType(node, 0), searched.bindingType(node, 0));
+        locals += @intFromBool(init_node != null);
+    }
+    try std.testing.expect(searched.names.?.ready);
+    return .{ .members = members, .locals = locals };
+}
+
+test "a name found by a search is the one found reading from the top: this file's own (#420)" {
+    const found = try expectSameLookups(@embedFile("types.zig"));
+    try std.testing.expect(found.members > 40);
+    try std.testing.expect(found.locals > 200);
+}
+
+test "a name found by a search is the one found reading from the top: names declared twice, and what is no name" {
+    // It parses, which is all a file has to do to be read: one name
+    // declared twice in a container, in a block and in a block inside it,
+    // a field and a declaration of one name, a tuple's and an enum's
+    // fields, a function with no body, locals that are destructured, and
+    // one used in its own initializer.
+    const found = try expectSameLookups(
+        \\const A = 1;
+        \\const A = 2;
+        \\fn f() void {}
+        \\fn f() u8 { return A; }
+        \\extern fn g() void;
+        \\const T = struct { u8, u16 };
+        \\const E = enum { a, b };
+        \\const S = struct {
+        \\    a: u8,
+        \\    a: u16,
+        \\    b: T = .{ 1, 2 },
+        \\    const a = 3;
+        \\    const a = 4;
+        \\    fn a() void {}
+        \\    fn b(s: S) u16 { return s.a; }
+        \\    pub var c: u8 align(4) = 0;
+        \\    const Inner = struct { a: u32, fn f() void {} };
+        \\};
+        \\fn h(pair: struct { u8, u8 }, s: S) void {
+        \\    const x: u8 = 1;
+        \\    const x: u16 = 2;
+        \\    const y, const z = pair;
+        \\    {
+        \\        const w = x + y;
+        \\        _ = w;
+        \\        const x: u32 = w;
+        \\        _ = x;
+        \\        const f = s.a;
+        \\        _ = f;
+        \\    }
+        \\    var q: u8 align(1) = x;
+        \\    const self = self;
+        \\    _ = .{ z, q, self, f(), S.a, s.b, E.a, g };
+        \\}
+        \\
+    );
+    try std.testing.expect(found.members >= 14);
+    try std.testing.expect(found.locals >= 6);
 }

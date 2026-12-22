@@ -76,6 +76,7 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
+const children = @import("children.zig");
 const expect = @import("expect.zig");
 const ints = @import("ints.zig");
 const report = @import("report.zig");
@@ -148,21 +149,14 @@ const Rule = struct {
     elsewhere: ?Elsewhere,
     /// Made at the first candidate, as most files have none.
     types: ?Types = null,
-    /// What the function last read for an operand said of it.
-    read: ?Read = null,
+    /// What each function with a candidate says, read once (`Reading`).
+    readings: std.AutoHashMapUnmanaged(Node.Index, Reading) = .empty,
 
-    const Read = struct { function: Node.Index, x: Node.Index, bits: u16, uses: Uses };
-
-    /// `usesOf`, kept for the candidate after: sums of one operand come
-    /// together (`buf[off + 1]`, then `buf[off + 2]`), and each reading is
-    /// a pass over the file.
-    fn usesIn(r: *Rule, t: Types, function: Node.Index, x: Node.Index, bits: u16) Uses {
-        if (r.read) |last| {
-            if (last.function == function and last.bits == bits and sameTokens(r.tree, last.x, x)) return last.uses;
-        }
-        const uses = usesOf(t, function, x, bits);
-        r.read = .{ .function = function, .x = x, .bits = bits, .uses = uses };
-        return uses;
+    fn reading(r: *Rule, function: Node.Index) Allocator.Error!Reading {
+        if (r.readings.get(function)) |read| return read;
+        const read: Reading = try .of(r.arena, r.tree, function);
+        try r.readings.put(r.arena, function, read);
+        return read;
     }
 
     fn consider(r: *Rule, candidates: []const Node.Index, site: Site) Allocator.Error!void {
@@ -218,18 +212,19 @@ const Widened = struct { Finding.Narrow.Into, []const u8 };
 fn widened(r: *Rule, c: Calls, site: Site, function: Node.Index, sum: Node.Index, x: Node.Index, narrow: Width) Allocator.Error!?Widened {
     switch (site) {
         .index, .argument => {
-            const uses = r.usesIn(c.t, function, x, narrow.bits);
+            const reading = try r.reading(function);
+            const uses = try reading.uses(r.arena, r.tree, x, narrow.bits);
             if (uses.bounded) return null;
             return switch (site) {
                 .index => if (uses.offset != null) .{ .index, "usize" } else null,
-                .argument => |a| argument(c, function, a.call, a.index, sum, x, narrow, uses),
+                .argument => |a| argument(c, reading, a.call, a.index, sum, x, narrow, uses),
                 .local, .assigned, .field => unreachable,
             };
         },
         .local, .assigned, .field => {
-            // Before the function is read for `x`: few sums are stored wider.
+            // Before the function is read: few sums are stored wider.
             const place = try stored(c, site, x, narrow) orelse return null;
-            return if (r.usesIn(c.t, function, x, narrow.bits).bounded) null else place;
+            return if ((try (try r.reading(function)).uses(r.arena, r.tree, x, narrow.bits)).bounded) null else place;
         },
     }
 }
@@ -333,7 +328,7 @@ fn containerConstant(t: Types, use: Node.Index) bool {
     const name = tree.tokenSlice(tree.nodeMainToken(use));
     var around = t.enclosingContainer(use);
     while (around) |container| : (around = t.enclosingContainer(container)) {
-        const decl = tree.fullVarDecl(types.memberDecl(tree, container, name) orelse continue).?;
+        const decl = tree.fullVarDecl(t.member(container, .variable, name) orelse continue).?;
         if (tree.tokenTag(decl.ast.mut_token) != .keyword_const or decl.ast.init_node == .none) return false;
         return tree.fullPtrType(decl.ast.type_node.unwrap() orelse return true) == null;
     }
@@ -349,7 +344,7 @@ fn fieldOf(c: Calls, init: Node.Index, value: Node.Index) Allocator.Error!?Decla
     const type_expr = madeBy(t, init, 0) orelse return null;
     const name = tree.tokenSlice(tree.firstToken(value) - 2);
     if (t.containerOf(type_expr, 0)) |container| {
-        const declared = types.fieldType(tree, container, name) orelse return null;
+        const declared = t.fieldTypeOf(container, name) orelse return null;
         return .{ .name = name, .type = tree.getNodeSource(declared), .bits = widthOf(tree, declared) orelse return null };
     }
     const e = c.elsewhere orelse return null;
@@ -385,7 +380,7 @@ fn placed(t: Types, init: Node.Index, depth: u8) ?Node.Index {
         },
         .struct_init_one, .struct_init_one_comma, .struct_init_dot_two, .struct_init_dot_two_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init, .struct_init_comma => {
             const container = t.containerOf(madeBy(t, parent, depth + 1) orelse return null, 0) orelse return null;
-            return types.fieldType(tree, container, tree.tokenSlice(tree.firstToken(init) - 2));
+            return t.fieldTypeOf(container, tree.tokenSlice(tree.firstToken(init) - 2));
         },
         else => return null,
     }
@@ -404,13 +399,13 @@ const Calls = struct {
 /// function the file or another file checked declares, declared wider than
 /// `x`; or an argument of a call nothing shows. Either only where the
 /// function also takes `x` itself for a length or an offset, which says it
-/// ranges over its whole type (`uses.offset`, `lengthUse`). Null for a
+/// ranges over its whole type (`uses.offset`, `Reading.lengthUse`). Null for a
 /// parameter declared no wider, a function of a file that is not checked,
 /// a call generic over `x`'s type (`intRangeLessThan(u8, x + 1, n)`), a sum
 /// the function also passes to a parameter declared no wider, which keeps
 /// it narrow by design (`indent + 4` to the function's own `indent: u8`),
 /// or nothing that says `x` is a length.
-fn argument(c: Calls, function: Node.Index, call_node: Node.Index, index: usize, sum: Node.Index, x: Node.Index, narrow: Width, uses: Uses) Allocator.Error!?Widened {
+fn argument(c: Calls, reading: Reading, call_node: Node.Index, index: usize, sum: Node.Index, x: Node.Index, narrow: Width, uses: Uses) Allocator.Error!?Widened {
     const tree = c.t.tree;
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, call_node).?;
@@ -421,8 +416,8 @@ fn argument(c: Calls, function: Node.Index, call_node: Node.Index, index: usize,
         .other => return null,
         .declared => |declared| if (declared.bits > narrow.bits) declared else return null,
     };
-    if (try keptNarrow(c, function, sum, narrow.bits)) return null;
-    const use = tree.getNodeSource(uses.offset orelse try lengthUse(c, function, x, narrow) orelse return null);
+    if (try reading.keptNarrow(c, sum, narrow.bits)) return null;
+    const use = tree.getNodeSource(uses.offset orelse try reading.lengthUse(c, x, narrow) orelse return null);
     const p = parameter orelse return .{ .{ .argument = .{ .callee = callee, .use = use } }, "usize" };
     return .{ .{ .parameter = .{ .function = callee, .name = p.name, .type = p.type, .use = use } }, p.type };
 }
@@ -437,31 +432,6 @@ fn takesType(tree: *const Ast, call: Ast.full.Call, name: []const u8) bool {
     for (call.ast.params) |arg| {
         const n = ints.unparen(tree, arg);
         if (tree.nodeTag(n) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(n)), name)) return true;
-    }
-    return false;
-}
-
-/// Whether `function` passes `sum`, the same tokens, to a parameter
-/// declared no wider than `bits`: there it must fit the narrow type
-/// anyway, so widening one use of it fixes nothing.
-fn keptNarrow(c: Calls, function: Node.Index, sum: Node.Index, bits: u16) Allocator.Error!bool {
-    const tree = c.t.tree;
-    const first = tree.firstToken(function);
-    const last = tree.lastToken(function);
-    for (0..tree.nodes.len) |i| {
-        const node: Node.Index = @fromBackingInt(@intCast(i));
-        switch (tree.nodeTag(node)) {
-            .call_one, .call_one_comma, .call, .call_comma => {},
-            else => continue,
-        }
-        const at = tree.nodeMainToken(node);
-        if (at < first or at > last) continue;
-        var buffer: [1]Node.Index = undefined;
-        const call = tree.fullCall(&buffer, node).?;
-        for (call.ast.params, 0..) |arg, index| {
-            if (!sameTokens(tree, ints.unparen(tree, arg), sum)) continue;
-            if (try widens(c, call, index, bits) == .narrow) return true;
-        }
     }
     return false;
 }
@@ -511,50 +481,6 @@ fn declaredAs(tree: *const Ast, param: Ast.full.FnProto.Param) Parameter {
         .type = tree.getNodeSource(type_expr),
         .bits = widthOf(tree, type_expr) orelse return .other,
     } };
-}
-
-/// Where `function` uses `x`, the same tokens, alone as a length or an
-/// offset: a slice's start or end (`buf[0..len]`), or an argument of a
-/// call, to a parameter declared wider, or to a call nothing shows
-/// (`hsd.slice(len)`) that is not generic over `x`'s type.
-fn lengthUse(c: Calls, function: Node.Index, x: Node.Index, narrow: Width) Allocator.Error!?Node.Index {
-    const tree = c.t.tree;
-    const first = tree.firstToken(function);
-    const last = tree.lastToken(function);
-    for (0..tree.nodes.len) |i| {
-        const node: Node.Index = @fromBackingInt(@intCast(i));
-        const at = tree.nodeMainToken(node);
-        if (at < first or at > last) continue;
-        if (try lengthAt(c, node, x, narrow)) return node;
-    }
-    return null;
-}
-
-/// Whether `node` takes `x`, the same tokens, alone for a length or an
-/// offset, as `lengthUse` says. Not a test's `expect...`, which only
-/// compares it (`try testing.expectEqual(held, glyph.id)`).
-fn lengthAt(c: Calls, node: Node.Index, x: Node.Index, narrow: Width) Allocator.Error!bool {
-    const tree = c.t.tree;
-    switch (tree.nodeTag(node)) {
-        .slice_open, .slice, .slice_sentinel => {
-            const full = tree.fullSlice(node).?;
-            if (sameTokens(tree, ints.unparen(tree, full.ast.start), x)) return true;
-            const end = full.ast.end.unwrap() orelse return false;
-            return sameTokens(tree, ints.unparen(tree, end), x);
-        },
-        .call_one, .call_one_comma, .call, .call_comma => {
-            var buffer: [1]Node.Index = undefined;
-            const call = tree.fullCall(&buffer, node).?;
-            if (takesType(tree, call, narrow.name)) return false;
-            if (std.mem.startsWith(u8, calleeName(tree, call) orelse "", "expect")) return false;
-            for (call.ast.params, 0..) |arg, index| {
-                if (!sameTokens(tree, ints.unparen(tree, arg), x)) continue;
-                if (try widens(c, call, index, narrow.bits) != .narrow) return true;
-            }
-            return false;
-        },
-        else => return false,
-    }
 }
 
 /// What the parameter argument `index` of `call` is given to does with a
@@ -905,77 +831,275 @@ fn overflowsAt(op: Ast.Node.Tag, constant: ?u64, bits: u16) ?u64 {
     };
 }
 
-/// What `function` says of `x`, the same tokens.
+/// What a function says of `x`, the same tokens.
 const Uses = struct {
     /// Where it treats `x` as an offset into a slice longer than its type
-    /// counts: it widens it (`said`), or compares it with or subtracts it
-    /// from a `.len`.
+    /// counts: it widens it, or compares it with or subtracts it from a
+    /// `.len`.
     offset: ?Node.Index = null,
     /// Whether it compares `x` with a number literal (`x > 6`), which
     /// bounds it.
     bounded: bool = false,
 };
 
-fn usesOf(t: Types, function: Node.Index, x: Node.Index, bits: u16) Uses {
-    const tree = t.tree;
-    const first = tree.firstToken(function);
-    const last = tree.lastToken(function);
-    var uses: Uses = .{};
-    for (0..tree.nodes.len) |i| {
-        const node: Node.Index = @fromBackingInt(@intCast(i));
-        const at = tree.nodeMainToken(node);
-        if (at < first or at > last) continue;
-        switch (said(tree, node, x, bits)) {
-            .nothing => {},
-            .offset => if (uses.offset == null) {
-                uses.offset = node;
+/// What a function says of the expressions written in it, gathered in one
+/// walk of the function and sorted by each expression's tokens, so that
+/// what it says of an operand is found by a search (#420). Read anew for
+/// each operand, as it was, 20,000 sums of different operands in one
+/// function took over a minute.
+const Reading = struct {
+    notes: []const Note,
+    /// What the notes of one expression answered before. Generated code
+    /// writes sums of one operand by the thousand, each of which asks the
+    /// same of the same notes.
+    answers: *std.AutoHashMapUnmanaged(Asked, Answer),
+
+    /// A question: which, of the notes that start at `at`, for an operand
+    /// `bits` wide, of the type written at `type` where the answer turns
+    /// on its name.
+    const Asked = struct { at: usize, what: enum { uses, length, kept }, bits: u16, type: usize = 0 };
+    const Answer = struct { where: ?Node.Index = null, yes: bool = false };
+
+    /// One thing said of an expression.
+    const Note = struct {
+        /// The expression's first token and how many it has, which the
+        /// notes are sorted by; then by `by`, in the order of the file.
+        first: Ast.TokenIndex,
+        count: u32,
+        /// What says it: a comparison, a subtraction, a cast, a
+        /// declaration, a slice or a call.
+        by: Node.Index,
+        what: What,
+    };
+
+    const What = union(enum) {
+        /// Compared with a number literal (`x > 6`), which keeps a small
+        /// sum from overflowing.
+        bounded,
+        /// Compared with a `.len`, or arithmetic on one, or subtracted
+        /// from one: `x > sub.len`, `sub.len - x`.
+        against_len,
+        /// Made an unsigned type of this many bits, `usize` taken as 64:
+        /// `@as(usize, x)`, or the initializer of a local declared so
+        /// (`const end: usize = x;`).
+        widened: u16,
+        /// A slice's start or end: `buf[0..x]`.
+        bound,
+        /// This argument of the call `by`.
+        argument: u32,
+    };
+
+    fn of(arena: Allocator, tree: *const Ast, function: Node.Index) Allocator.Error!Reading {
+        var notes: std.ArrayList(Note) = .empty;
+        var stack: std.ArrayList(Node.Index) = .empty;
+        try stack.append(arena, function);
+        while (stack.pop()) |node| {
+            try note(arena, tree, node, &notes);
+            try children.append(arena, tree, node, &stack);
+        }
+        std.mem.sortUnstable(Note, notes.items, tree, before);
+        const answers = try arena.create(std.AutoHashMapUnmanaged(Asked, Answer));
+        answers.* = .empty;
+        return .{ .notes = notes.items, .answers = answers };
+    }
+
+    /// Appends what `node` says of its operands.
+    fn note(arena: Allocator, tree: *const Ast, node: Node.Index, notes: *std.ArrayList(Note)) Allocator.Error!void {
+        switch (tree.nodeTag(node)) {
+            .less_than, .greater_than, .less_or_equal, .greater_or_equal, .sub => {
+                const lhs, const rhs = tree.nodeData(node).node_and_node;
+                const l = ints.unparen(tree, lhs);
+                const r = ints.unparen(tree, rhs);
+                try addAgainst(arena, tree, notes, l, r, node);
+                try addAgainst(arena, tree, notes, r, l, node);
             },
-            .bounded => uses.bounded = true,
+            .builtin_call_two, .builtin_call_two_comma => {
+                if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@as")) return;
+                var buffer: [2]Node.Index = undefined;
+                const params = tree.builtinCallParams(&buffer, node).?;
+                if (params.len == 2) try addWidened(arena, tree, notes, params[0], params[1], node);
+            },
+            .simple_var_decl, .local_var_decl, .aligned_var_decl => {
+                const decl = tree.fullVarDecl(node).?;
+                const type_expr = decl.ast.type_node.unwrap() orelse return;
+                try addWidened(arena, tree, notes, type_expr, decl.ast.init_node.unwrap() orelse return, node);
+            },
+            .slice_open, .slice, .slice_sentinel => {
+                const full = tree.fullSlice(node).?;
+                try add(arena, tree, notes, ints.unparen(tree, full.ast.start), node, .bound);
+                if (full.ast.end.unwrap()) |end| try add(arena, tree, notes, ints.unparen(tree, end), node, .bound);
+            },
+            .call_one, .call_one_comma, .call, .call_comma => {
+                var buffer: [1]Node.Index = undefined;
+                for (tree.fullCall(&buffer, node).?.ast.params, 0..) |arg, index| {
+                    try add(arena, tree, notes, ints.unparen(tree, arg), node, .{ .argument = @intCast(index) });
+                }
+            },
+            else => {},
         }
     }
-    return uses;
-}
 
-/// What `node` says of `x`: that it is an offset into a slice, `@as(usize,
-/// x)` (any wider unsigned type), a local declared wider with `x` as its
-/// initializer, `x > sub.len` or `sub.len - x`; or that it is bounded by a
-/// constant, `x > 6`, which keeps a small sum from overflowing.
-fn said(tree: *const Ast, node: Node.Index, x: Node.Index, bits: u16) enum { nothing, offset, bounded } {
-    const to, const value = switch (tree.nodeTag(node)) {
-        .less_than, .greater_than, .less_or_equal, .greater_or_equal, .sub => {
-            const lhs, const rhs = tree.nodeData(node).node_and_node;
-            const l = ints.unparen(tree, lhs);
-            const r = ints.unparen(tree, rhs);
-            if (tree.nodeTag(node) != .sub and (literalAgainst(tree, l, r, x) or literalAgainst(tree, r, l, x))) return .bounded;
-            return if (againstLen(tree, l, r, x) or againstLen(tree, r, l, x)) .offset else .nothing;
-        },
-        .builtin_call_two, .builtin_call_two_comma => as: {
-            if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@as")) return .nothing;
-            var buffer: [2]Node.Index = undefined;
-            const params = tree.builtinCallParams(&buffer, node).?;
-            if (params.len != 2) return .nothing;
-            break :as .{ params[0], params[1] };
-        },
-        .simple_var_decl, .local_var_decl, .aligned_var_decl => decl: {
-            const decl = tree.fullVarDecl(node).?;
-            break :decl .{ decl.ast.type_node.unwrap() orelse return .nothing, decl.ast.init_node.unwrap() orelse return .nothing };
-        },
-        else => return .nothing,
-    };
-    if (!wider(tree, to, bits)) return .nothing;
-    return if (sameTokens(tree, ints.unparen(tree, value), x)) .offset else .nothing;
-}
+    /// Notes what `by`, a comparison or a subtraction, says of `side` by
+    /// its other operand: a number literal it is compared with bounds it,
+    /// and a `.len` says it is an offset.
+    fn addAgainst(arena: Allocator, tree: *const Ast, notes: *std.ArrayList(Note), side: Node.Index, other: Node.Index, by: Node.Index) Allocator.Error!void {
+        if (tree.nodeTag(by) != .sub and tree.nodeTag(other) == .number_literal) return add(arena, tree, notes, side, by, .bounded);
+        if (lenOf(tree, other)) try add(arena, tree, notes, side, by, .against_len);
+    }
 
-/// Whether `side` is `x`, the same tokens, and `other` a number literal.
-fn literalAgainst(tree: *const Ast, side: Node.Index, other: Node.Index, x: Node.Index) bool {
-    return tree.nodeTag(other) == .number_literal and sameTokens(tree, side, x);
-}
+    /// Notes that `by` makes `value` the type `to`, when that is an
+    /// unsigned integer type.
+    fn addWidened(arena: Allocator, tree: *const Ast, notes: *std.ArrayList(Note), to: Node.Index, value: Node.Index, by: Node.Index) Allocator.Error!void {
+        const bits = widthOf(tree, to) orelse return;
+        try add(arena, tree, notes, ints.unparen(tree, value), by, .{ .widened = bits });
+    }
 
-/// Whether `side` is `x`, the same tokens, and `other` a `.len`, or
-/// arithmetic on one (`sub.len - 4`).
-fn againstLen(tree: *const Ast, side: Node.Index, other: Node.Index, x: Node.Index) bool {
-    if (!sameTokens(tree, side, x)) return false;
-    var n = ints.unparen(tree, other);
+    fn add(arena: Allocator, tree: *const Ast, notes: *std.ArrayList(Note), expression: Node.Index, by: Node.Index, what: What) Allocator.Error!void {
+        const first = tree.firstToken(expression);
+        try notes.append(arena, .{ .first = first, .count = tree.lastToken(expression) - first + 1, .by = by, .what = what });
+    }
+
+    fn before(tree: *const Ast, a: Note, b: Note) bool {
+        switch (order(tree, a.first, a.count, b.first, b.count)) {
+            .lt => return true,
+            .gt => return false,
+            .eq => {},
+        }
+        if (a.by != b.by) return @backingInt(a.by) < @backingInt(b.by);
+        // One call given the same tokens twice: `f(x, x)`.
+        const a_index = if (a.what == .argument) a.what.argument else 0;
+        const b_index = if (b.what == .argument) b.what.argument else 0;
+        return a_index < b_index;
+    }
+
+    /// How `a_count` tokens from `a_first` sort against `b_count` from
+    /// `b_first`: the fewer first, then token by token, by kind and then
+    /// by text. Equal only for the same tokens.
+    fn order(tree: *const Ast, a_first: Ast.TokenIndex, a_count: u32, b_first: Ast.TokenIndex, b_count: u32) std.math.Order {
+        if (a_count != b_count) return std.math.order(a_count, b_count);
+        for (0..a_count) |k| {
+            const x: Ast.TokenIndex = @intCast(a_first + k);
+            const y: Ast.TokenIndex = @intCast(b_first + k);
+            if (x == y) continue;
+            const by_kind = std.math.order(@backingInt(tree.tokenTag(x)), @backingInt(tree.tokenTag(y)));
+            if (by_kind != .eq) return by_kind;
+            // A kind with one spelling, `+` or `const`, has no text to tell apart.
+            if (tree.tokenTag(x).lexeme() != null) continue;
+            const by_text = std.mem.order(u8, tree.tokenSlice(x), tree.tokenSlice(y));
+            if (by_text != .eq) return by_text;
+        }
+        return .eq;
+    }
+
+    /// The notes of `expression`, the same tokens, in the order of the
+    /// file, and where they start among all the function's.
+    fn about(reading: Reading, tree: *const Ast, expression: Node.Index) struct { usize, []const Note } {
+        const first = tree.firstToken(expression);
+        const count: u32 = tree.lastToken(expression) - first + 1;
+        const start = reading.sortedBefore(tree, first, count, false);
+        return .{ start, reading.notes[start..reading.sortedBefore(tree, first, count, true)] };
+    }
+
+    /// How many of the notes sort before `count` tokens from `first`, or
+    /// with `through`, before them or with them. Found by halves both
+    /// times, since one expression may have thousands of notes.
+    fn sortedBefore(reading: Reading, tree: *const Ast, first: Ast.TokenIndex, count: u32, through: bool) usize {
+        const notes = reading.notes;
+        var low: usize = 0;
+        var high: usize = notes.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            const below = switch (order(tree, notes[middle].first, notes[middle].count, first, count)) {
+                .lt => true,
+                .eq => through,
+                .gt => false,
+            };
+            if (below) low = middle + 1 else high = middle;
+        }
+        return low;
+    }
+
+    /// What the function says of `x`, an operand `bits` wide: that it is
+    /// an offset into a slice, where it is widened past `bits` or set
+    /// against a `.len`, the first place that says so; and that a
+    /// constant bounds it.
+    fn uses(reading: Reading, arena: Allocator, tree: *const Ast, x: Node.Index, bits: u16) Allocator.Error!Uses {
+        const at, const notes = reading.about(tree, x);
+        if (notes.len == 0) return .{};
+        const asked: Asked = .{ .at = at, .what = .uses, .bits = bits };
+        if (reading.answers.get(asked)) |answer| return .{ .offset = answer.where, .bounded = answer.yes };
+        var said: Uses = .{};
+        for (notes) |n| switch (n.what) {
+            .bounded => said.bounded = true,
+            .against_len => if (said.offset == null) {
+                said.offset = n.by;
+            },
+            .widened => |to| {
+                if (to <= bits) continue;
+                if (said.offset == null) said.offset = n.by;
+            },
+            .bound, .argument => {},
+        };
+        try reading.answers.put(arena, asked, .{ .where = said.offset, .yes = said.bounded });
+        return said;
+    }
+
+    /// Where the function uses `x`, the same tokens, alone as a length or
+    /// an offset: a slice's start or end (`buf[0..len]`), or an argument
+    /// of a call, to a parameter declared wider, or to a call nothing
+    /// shows (`hsd.slice(len)`) that is not generic over `x`'s type. Not a
+    /// test's `expect...`, which only compares it
+    /// (`try testing.expectEqual(held, glyph.id)`).
+    fn lengthUse(reading: Reading, c: Calls, x: Node.Index, narrow: Width) Allocator.Error!?Node.Index {
+        const tree = c.t.tree;
+        const at, const notes = reading.about(tree, x);
+        if (notes.len == 0) return null;
+        const asked: Asked = .{ .at = at, .what = .length, .bits = narrow.bits, .type = @intFromPtr(narrow.name.ptr) };
+        if (reading.answers.get(asked)) |answer| return answer.where;
+        const where = try lengthAmong(c, notes, narrow);
+        try reading.answers.put(c.arena, asked, .{ .where = where });
+        return where;
+    }
+
+    fn lengthAmong(c: Calls, notes: []const Note, narrow: Width) Allocator.Error!?Node.Index {
+        const tree = c.t.tree;
+        for (notes) |use| switch (use.what) {
+            .bound => return use.by,
+            .argument => |index| {
+                var buffer: [1]Node.Index = undefined;
+                const call = tree.fullCall(&buffer, use.by).?;
+                if (takesType(tree, call, narrow.name)) continue;
+                if (std.mem.startsWith(u8, calleeName(tree, call) orelse "", "expect")) continue;
+                if (try widens(c, call, index, narrow.bits) != .narrow) return use.by;
+            },
+            .bounded, .against_len, .widened => {},
+        };
+        return null;
+    }
+
+    /// Whether the function passes `sum`, the same tokens, to a parameter
+    /// declared no wider than `bits`: there it must fit the narrow type
+    /// anyway, so widening one use of it fixes nothing.
+    fn keptNarrow(reading: Reading, c: Calls, sum: Node.Index, bits: u16) Allocator.Error!bool {
+        const tree = c.t.tree;
+        const at, const notes = reading.about(tree, sum);
+        if (notes.len == 0) return false;
+        const asked: Asked = .{ .at = at, .what = .kept, .bits = bits };
+        if (reading.answers.get(asked)) |answer| return answer.yes;
+        const kept = for (notes) |passed| {
+            if (passed.what != .argument) continue;
+            var buffer: [1]Node.Index = undefined;
+            const call = tree.fullCall(&buffer, passed.by).?;
+            if (try widens(c, call, passed.what.argument, bits) == .narrow) break true;
+        } else false;
+        try reading.answers.put(c.arena, asked, .{ .yes = kept });
+        return kept;
+    }
+};
+
+/// Whether `node` is a `.len`, or arithmetic on one (`sub.len - 4`).
+fn lenOf(tree: *const Ast, node: Node.Index) bool {
+    var n = ints.unparen(tree, node);
     while (true) switch (tree.nodeTag(n)) {
         .add, .sub, .mul, .div => n = ints.unparen(tree, tree.nodeData(n).node_and_node[0]),
         .field_access => return std.mem.eql(u8, tree.tokenSlice(tree.nodeData(n).node_and_token[1]), "len"),
@@ -996,21 +1120,6 @@ fn widthOf(tree: *const Ast, type_expr: Node.Index) ?u16 {
     const n = ints.unparen(tree, type_expr);
     if (tree.nodeTag(n) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(n)), "usize")) return 64;
     return null;
-}
-
-/// Whether `a` and `b` are the same tokens.
-fn sameTokens(tree: *const Ast, a: Node.Index, b: Node.Index) bool {
-    const a_first = tree.firstToken(a);
-    const b_first = tree.firstToken(b);
-    const len = tree.lastToken(a) - a_first;
-    if (tree.lastToken(b) - b_first != len) return false;
-    for (0..len + 1) |k| {
-        const x: Ast.TokenIndex = @intCast(a_first + k);
-        const y: Ast.TokenIndex = @intCast(b_first + k);
-        if (tree.tokenTag(x) != tree.tokenTag(y)) return false;
-        if (!std.mem.eql(u8, tree.tokenSlice(x), tree.tokenSlice(y))) return false;
-    }
-    return true;
 }
 
 fn enclosingFn(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.Index) ?Node.Index {
@@ -1364,9 +1473,70 @@ test "what the function says of one operand is not taken for the next" {
     try expectNarrows(
         \\fn two(sub: []const u8, i: u8, j: u8) u8 { _ = @as(usize, j); return sub[j + 1] + sub[i + 1]; }
         \\fn stores(a: u16, b: u16) u32 { if (a > 9) return 0; const x: u32 = a + 1; const y: u32 = b + 1; return x + y; }
+        // The same count of tokens, of other kinds: `a + b` is not `a.b`.
+        \\fn kinds(sub: []const u8, a: P, b: u8) u8 { _ = @as(usize, a + b); return sub[a.b + 1]; }
+        \\const P = struct { b: u8 };
     ,
         \\1:74 j + 1 (j u8, overflows at 255)
         \\2:91 b + 1 (b u16, overflows at 65535)
+        \\
+    );
+}
+
+test "a function is read once: each sum of an operand gets what it says of that operand, at its width (#420)" {
+    try expectNarrows(
+        // Asked of `off` three times, and of `at` between them, of which
+        // the function says something else: that it is cast no wider.
+        \\fn many(sub: []const u8, off: u8, at: u8) u8 {
+        \\    _ = .{ @as(usize, off), @as(u8, at) };
+        \\    return sub[off + 1] + sub[at + 1] + sub[off + 2] + sub[at + 2] + sub[off + 3];
+        \\}
+        // One name at two widths: a `u16` is wider than the first `n`, and no wider than the second.
+        \\fn widths(sub: []const u8, r: *Reader) !u8 {
+        \\    var sum: u8 = 0;
+        \\    {
+        \\        const n: u8 = try r.takeByte();
+        \\        sum += sub[n + 1];
+        \\        _ = @as(u16, n);
+        \\    }
+        \\    {
+        \\        const n: u16 = try r.takeInt(u16, .big);
+        \\        sum += sub[n + 1];
+        \\    }
+        \\    return sum;
+        \\}
+        // The second width asked first.
+        \\fn widthsTurned(sub: []const u8, r: *Reader) !u8 {
+        \\    var sum: u8 = 0;
+        \\    {
+        \\        const n: u16 = try r.takeInt(u16, .big);
+        \\        sum += sub[n + 1];
+        \\        _ = @as(u16, n);
+        \\    }
+        \\    {
+        \\        const n: u8 = try r.takeByte();
+        \\        sum += sub[n + 1];
+        \\    }
+        \\    return sum;
+        \\}
+        // A length asked for twice, and a sum kept narrow twice.
+        \\fn lengths(w: *Writer, len: u8, pad: u8) !void {
+        \\    try w.splatByteAll(' ', len + 1);
+        \\    try w.splatByteAll(' ', len + 2);
+        \\    try w.writeAll(w.buffer[0..len]);
+        \\    try w.splatByteAll(' ', pad + 1);
+        \\    try w.splatByteAll(' ', pad + 1);
+        \\    narrowly(pad + 1);
+        \\}
+        \\fn narrowly(n: u8) void { _ = n; }
+    ,
+        \\3:16 off + 1 (off u8, overflows at 255)
+        \\3:45 off + 2 (off u8, overflows at 254)
+        \\3:74 off + 3 (off u8, overflows at 253)
+        \\9:20 n + 1 (n u8, overflows at 255)
+        \\27:20 n + 1 (n u8, overflows at 255)
+        \\32:29 len + 1 (len u8, overflows at 255)
+        \\33:29 len + 2 (len u8, overflows at 254)
         \\
     );
 }
