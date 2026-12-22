@@ -99,7 +99,19 @@ an empty value, after the first statement that uses it, since one that
 fails while filling it leaves nothing to release. A statement that only
 sets a field of it to a value with no call in it
 (`gen.layouts = module.layouts;`) is not a use: it still holds nothing
-of its own.
+of its own. A first use that hands its address to a call under `try` is
+the exception
+([#437](https://github.com/kmoneil/zigvet/issues/437)):
+
+```zig
+var list: std.ArrayList([]u8) = .empty;
+try addAll(gpa, &list, names); // fails on the second name: the first stays
+defer freeAll(gpa, &list);
+```
+
+The call fills it through the pointer, and when it fails part way, what
+it had put in is the caller's to release. A method called on it
+(`try list.append(gpa, x)`) is not one: when that fails, nothing went in.
 
 Not reported: a local a `defer` or `errdefer` names before the failure,
 whether it releases it or hands it back
@@ -163,5 +175,10 @@ is empty (`if (versions.len == 0)`, in the standard library's Windows SDK
 finder), a path that releases the local itself when it still owns it
 (`if (!work.begun) work.destroy();`), and a code generator made by an
 `init` that cannot fail, with only its fields set before the failure.
+
+A fill through a pointer that fails (#437) adds two, both in Roc and both
+real: a list of binder ids whose `defer` comes after the call that
+appends to it, and an HTML writer's scratch buffer, released by hand
+after the call that prints through it.
 
 [All rules](index.md)

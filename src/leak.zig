@@ -57,6 +57,14 @@
 //! an empty value, after the first statement that uses it, other than one
 //! that sets a field of it to a value with no call in it.
 //!
+//! A first use that hands the empty value's address to a call under `try`
+//! is itself a failure that leaks (#437): the call fills it through the
+//! pointer, and one that fails part way leaves what it had put in.
+//!
+//!     var list: std.ArrayList([]u8) = .empty;
+//!     try addAll(gpa, &list, names); // fails on the second name
+//!     defer freeAll(gpa, &list);
+//!
 //! Not reported: a local a `defer` or `errdefer` names before the failure,
 //! in its block or a block around the failure (#183); one released before
 //! the failure on a path that goes on to it (`if (!work.begun)
@@ -304,12 +312,33 @@ const Rule = struct {
             const first = for (between, 0..) |later, k| {
                 if (mentions(tree, later, name) and !setsField(tree, later, name)) break k;
             } else return null;
-            between = between[first + 1 ..];
+            // A call handed its address fills it, and one that fails part
+            // way leaves what it had put in (#437).
+            between = between[if (try r.filledBy(between[first], name)) first else first + 1..];
         }
         if (between.len == 0 and !on_the_way) return null;
         _ = try r.parentsOf();
         if (try r.failure(between, name)) |point| return point;
         return if (on_the_way) try r.failureIn(end, end, name) else null;
+    }
+
+    /// Whether `statement` hands the address of the local `name` to a call
+    /// under `try` (`try addAll(gpa, &list, names);`): the call fills it
+    /// through the pointer, and when it fails part way, what it had put in
+    /// is the caller's to release (#437).
+    fn filledBy(r: *Rule, statement: Node.Index, name: []const u8) Allocator.Error!bool {
+        const tree = r.tree;
+        var nodes: std.ArrayList(Node.Index) = .empty;
+        try unlock.within(r.arena, tree, statement, &nodes);
+        for (nodes.items) |node| {
+            if (tree.nodeTag(node) != .@"try") continue;
+            var buffer: [1]Node.Index = undefined;
+            const call = tree.fullCall(&buffer, stripped(tree, tree.nodeData(node).node)) orelse continue;
+            for (call.ast.params) |param| {
+                if (tree.nodeTag(param) == .address_of and isName(tree, tree.nodeData(param).node, name)) return true;
+            }
+        }
+        return false;
     }
 
     /// The call `statement` is, if it releases the local `name`: as
@@ -963,6 +992,31 @@ test "a defer or errdefer written after a step that can fail (#339)" {
         \\6:95 buf <- Cache.init, defer gpa.free(buf)
         \\
     );
+}
+
+test "an empty local filled through a pointer by a call that can fail, released only after it (#437)" {
+    try expectLeaks(
+        \\fn count(gpa: Allocator, names: []const []const u8) !usize { var list: std.ArrayList([]u8) = .empty; try addAll(gpa, &list, names); defer freeAll(gpa, &list); return list.items.len; }
+        \\fn method(self: *B, gpa: Allocator, alt: Id) !void { var binders: List = .empty; try self.appendIds(alt, &binders); defer binders.deinit(gpa); use(binders.items); }
+        \\fn byHand(tree: *Tree, gpa: Allocator, w: *Writer) !void { var html = Html.init(w, gpa); try tree.render(&html, 0); html.deinit(); }
+        \\fn assigned(gpa: Allocator, names: []const []const u8) !usize { var list: List = .empty; const n = try fill(gpa, &list, names); defer list.deinit(gpa); return n; }
+    ,
+        \\1:102 list <- addAll, defer freeAll(gpa, &list)
+        \\2:82 binders <- self.appendIds, defer binders.deinit(gpa)
+        \\3:90 html <- tree.render, html.deinit()
+        \\4:100 list <- fill, defer list.deinit(gpa)
+        \\
+    );
+}
+
+test "not reported: a method on it, a call handed its value or one that cannot fail, a defer before the fill, a fill returned (#437)" {
+    try expectLeaks(
+        \\fn appended(gpa: Allocator) !void { var list: List = .empty; try list.append(gpa, 1); defer list.deinit(gpa); }
+        \\fn byValue(gpa: Allocator) !void { var list: List = .empty; try check(list); defer list.deinit(gpa); }
+        \\fn plain(gpa: Allocator) void { var list: List = .empty; fillSome(&list); defer list.deinit(gpa); use(list.items); }
+        \\fn before(gpa: Allocator, names: []const []const u8) !usize { var list: List = .empty; defer list.deinit(gpa); try addAll(gpa, &list, names); return list.items.len; }
+        \\fn handedOn(gpa: Allocator, names: []const []const u8) !List { var list: List = .empty; return try filled(gpa, &list, names); }
+    , "");
 }
 
 test "not reported: a defer right after, a step that cannot fail, nothing in it yet, an empty slice, a path that releases it (#339)" {
