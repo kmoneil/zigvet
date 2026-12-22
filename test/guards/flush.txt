@@ -1,0 +1,28 @@
+# flush's guards: each what keeps a report out, or keeps a run short, and
+# the edit that takes it away. Run with scripts/guardcheck.sh; with any one
+# of them gone, a test must fail.
+file src/flush.zig
+
+== a flush in a defer inside another defer is still in a defer (#443)
+-                .@"defer" => if (main > last) {
++                .@"defer" => if (true) {
+
+== a name is the writer it was last made to point at (#443)
+-                .eq => names[mid].token <= at,
++                .eq => names[mid].token <= at or true,
+
+== the ways out of a block's first sixteen writers are walked, no more (#443)
+-            if (made.deferred or !b.returns or walked == walked_writers) continue;
++            if (made.deferred or !b.returns) continue;
+
+== a writer a defer flushes has every way out covered (#424)
+-                if (in_defer) made.deferred = true else if (what == .flush and made.flushed == null) made.flushed = node;
++                if (false and in_defer) made.deferred = true else if (what == .flush and made.flushed == null) made.flushed = node;
+
+== a return that hands on the error it caught is the error's way out (#424)
+-        if (tag == .@"return" and all.pending() and !handling.leaves(tree, node)) try w.unflushed.append(w.arena, node);
++        if (tag == .@"return" and all.pending()) try w.unflushed.append(w.arena, node);
+
+== a return of an error is not a way out that wanted the flush (#424)
+-            if (unlock.returnsError(tree, parents.*, node)) continue;
++            if (false and unlock.returnsError(tree, parents.*, node)) continue;

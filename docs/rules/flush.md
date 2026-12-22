@@ -67,6 +67,14 @@ in a `catch` or an `else |err|` counts when it returns a value
 it hands on the error it caught (`catch |err| return fail(err)`), or when
 what failed was the writer itself (`w.print(...) catch return;`).
 
+A block's writers are read together, in one pass over the block however
+many it declares ([#443](https://github.com/kmoneil/zigvet/issues/443)),
+and a name is the writer it was last made to point at: `const w =
+&a.interface;` in one inner block and `const w = &b.interface;` in the
+next are two names, and a flush through the second is not one of `a`. In
+a block with more than sixteen writers flushed by hand, the first sixteen
+are the ones followed to each `return`.
+
 Not reported: an unbuffered writer (`&.{}`), which writes straight
 through; `Allocating` and `fixed` writers, whose buffer is the result; a
 reader; a writer handed to a call, which only the callee can judge; and a
@@ -90,5 +98,9 @@ that printed nothing for one mistake. Read without the two exceptions for
 an error's way out, it gave 46 more over the same code: 25 in one
 repo's examples, each a `catch |err| return fail(err, &diag)`, and ten in
 a C compiler's `w.print(...) catch return;`.
+
+Reading a block once for all its writers (#443) changes none of these
+reports. A generated file of 8,000 writers in one block, each written to
+and flushed, took 17 s, a block read 8,000 times, and takes 0.05 s.
 
 [All rules](index.md)

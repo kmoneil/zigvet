@@ -61,45 +61,18 @@ const types = @import("types.zig");
 const unlock = @import("unlock.zig");
 
 /// Appends a finding for every buffered writer written to and never
-/// flushed or handed on. Everything is allocated with `arena`.
+/// flushed or handed on, and for each `return` that leaves one unflushed
+/// which another way out flushes. Everything is allocated with `arena`.
 pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
     var parents: []const Node.OptionalIndex = &.{};
     for (0..tree.nodes.len) |i| {
-        const block: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [2]Node.Index = undefined;
-        const statements = tree.blockStatements(&buffer, block) orelse continue;
-        for (statements, 0..) |statement, at| {
-            const decl = tree.fullVarDecl(statement) orelse continue;
-            if (tree.tokenTag(decl.ast.mut_token) != .keyword_var) continue;
-            const init = decl.ast.init_node.unwrap() orelse continue;
-            const buffer_arg = bufferOf(tree, init, decl.ast.type_node) orelse continue;
-            const name = tree.tokenSlice(decl.ast.mut_token + 1);
-            var nodes: std.ArrayList(Node.Index) = .empty;
-            for (statements[at + 1 ..]) |next| try within(arena, tree, next, &nodes);
-            // `const w = &fw.interface;`: the writer by another name.
-            var aliases: std.ArrayList([]const u8) = .empty;
-            for (nodes.items) |node| {
-                const alias = tree.fullVarDecl(node) orelse continue;
-                const value = alias.ast.init_node.unwrap() orelse continue;
-                if (isInterfacePointer(tree, value, name)) try aliases.append(arena, tree.tokenSlice(alias.ast.mut_token + 1));
-            }
-            var ways: Ways = .{ .arena = arena, .tree = tree, .writer = .{
-                .name = name,
-                .aliases = aliases.items,
-                .buffer = tree.getNodeSource(buffer_arg),
-            } };
-            var written = false;
-            var settled = false;
-            for (nodes.items) |node| {
-                switch (use(tree, node, name, aliases.items)) {
-                    .none => {},
-                    .write => written = true,
-                    .flush, .handed => settled = true,
-                }
-            }
-            if (!written) continue;
-            try ways.report(findings, &parents, .{ .settled = settled, .declared = decl.ast.mut_token + 1 }, statements[at + 1 ..], nodes.items);
-        }
+        const statements = tree.blockStatements(&buffer, @fromBackingInt(@intCast(i))) orelse continue;
+        var block: Block = .{ .arena = arena, .tree = tree, .statements = statements };
+        try block.declared();
+        if (block.writers.items.len == 0) continue;
+        try block.read();
+        try block.report(findings, &parents);
     }
 }
 
@@ -111,24 +84,241 @@ const Writer = struct {
     buffer: []const u8,
 };
 
-/// The first flush of `writer` by hand among `nodes`, the ones after it
-/// is made, in source order. Null when there is none, or when a `defer`
-/// flushes it or hands it on, which covers every way out.
-fn flushedByHand(arena: Allocator, tree: *const Ast, nodes: []const Node.Index, writer: Writer) Allocator.Error!?Node.Index {
-    var first: ?Node.Index = null;
-    for (nodes) |node| {
-        if (tree.nodeTag(node) == .@"defer") {
-            var deferred: std.ArrayList(Node.Index) = .empty;
-            try within(arena, tree, node, &deferred);
-            for (deferred.items) |d| switch (use(tree, d, writer.name, writer.aliases)) {
-                .flush, .handed => return null,
-                .none, .write => {},
-            };
-        }
-        if (first == null and use(tree, node, writer.name, writer.aliases) == .flush) first = node;
+/// A buffered writer a block declares, and what the block does with it
+/// after.
+const Made = struct {
+    name: []const u8,
+    /// Its name where it is declared.
+    token: Ast.TokenIndex,
+    /// The buffer it was given, as written.
+    buffer: []const u8,
+    /// Its statement's place in the block.
+    at: usize,
+    written: bool = false,
+    /// Flushed or handed on somewhere.
+    settled: bool = false,
+    /// The first flush of it outside a `defer`.
+    flushed: ?Node.Index = null,
+    /// Whether a `defer` flushes it or hands it on, which covers every
+    /// way out.
+    deferred: bool = false,
+};
+
+/// A name one of a block's writers goes by: its own, or that of a local
+/// made with `&fw.interface`, and where the name is declared.
+const Named = struct {
+    name: []const u8,
+    token: Ast.TokenIndex,
+    writer: u32,
+    alias: bool,
+
+    /// By name, then by where it is declared: two blocks inside the one
+    /// read may each give a local the same name.
+    fn before(_: void, a: Named, b: Named) bool {
+        return switch (std.mem.order(u8, a.name, b.name)) {
+            .lt => true,
+            .gt => false,
+            .eq => a.token < b.token,
+        };
     }
-    return first;
-}
+
+    /// What `name` names where token `at` uses it: the last of that name
+    /// declared before it. `names` is sorted, and searched by halves: the
+    /// names are text from outside, so nothing is hashed.
+    fn find(names: []const Named, name: []const u8, at: Ast.TokenIndex) ?Named {
+        var low: usize = 0;
+        var high = names.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            const sooner = switch (std.mem.order(u8, names[mid].name, name)) {
+                .lt => true,
+                .gt => false,
+                .eq => names[mid].token <= at,
+            };
+            if (sooner) low = mid + 1 else high = mid;
+        }
+        if (low == 0 or !std.mem.eql(u8, names[low - 1].name, name)) return null;
+        return names[low - 1];
+    }
+};
+
+/// How many of one block's writers have their ways out walked (#424).
+/// Each walk reads the rest of the block, and a block that declares
+/// writers by the thousand is not one anybody wrote (#443).
+const walked_writers = 16;
+
+/// The buffered writers a block declares, read in one pass over what
+/// follows the first of them, whatever their number (#443).
+const Block = struct {
+    arena: Allocator,
+    tree: *const Ast,
+    statements: []const Node.Index,
+    writers: std.ArrayList(Made) = .empty,
+    /// Every node of the statements after the first writer, in source
+    /// order, `defer`s included, but not nested functions and types.
+    nodes: std.ArrayList(Node.Index) = .empty,
+    /// The names the writers go by, sorted.
+    names: std.ArrayList(Named) = .empty,
+    /// Whether a `return` is among `nodes`.
+    returns: bool = false,
+
+    /// Gathers the writers the block's own statements declare.
+    fn declared(b: *Block) Allocator.Error!void {
+        const tree = b.tree;
+        for (b.statements, 0..) |statement, at| {
+            const decl = tree.fullVarDecl(statement) orelse continue;
+            if (tree.tokenTag(decl.ast.mut_token) != .keyword_var) continue;
+            const init = decl.ast.init_node.unwrap() orelse continue;
+            const buffer_arg = bufferOf(tree, init, decl.ast.type_node) orelse continue;
+            try b.writers.append(b.arena, .{
+                .name = tree.tokenSlice(decl.ast.mut_token + 1),
+                .token = decl.ast.mut_token + 1,
+                .buffer = tree.getNodeSource(buffer_arg),
+                .at = at,
+            });
+        }
+    }
+
+    /// Reads what follows the first writer once, and notes for each
+    /// writer what is done with it.
+    fn read(b: *Block) Allocator.Error!void {
+        const tree = b.tree;
+        for (b.statements[b.writers.items[0].at + 1 ..]) |statement| try within(b.arena, tree, statement, &b.nodes);
+        for (b.writers.items, 0..) |made, k| {
+            try b.names.append(b.arena, .{ .name = made.name, .token = made.token, .writer = @intCast(k), .alias = false });
+        }
+        std.mem.sortUnstable(Named, b.names.items, {}, Named.before);
+        const own = b.names.items.len;
+        // `const w = &fw.interface;`: the writer by another name.
+        for (b.nodes.items) |node| {
+            const alias = tree.fullVarDecl(node) orelse continue;
+            const of = interfacePointer(tree, alias.ast.init_node.unwrap() orelse continue) orelse continue;
+            const named = Named.find(b.names.items[0..own], tree.tokenSlice(tree.nodeMainToken(of)), tree.nodeMainToken(of)) orelse continue;
+            try b.names.append(b.arena, .{ .name = tree.tokenSlice(alias.ast.mut_token + 1), .token = alias.ast.mut_token + 1, .writer = named.writer, .alias = true });
+        }
+        std.mem.sortUnstable(Named, b.names.items, {}, Named.before);
+        // The outermost `defer` a node is in, by its first and last token:
+        // one inside another is still inside it when it ends.
+        var first: Ast.TokenIndex = 1;
+        var last: Ast.TokenIndex = 0;
+        for (b.nodes.items) |node| {
+            const main = tree.nodeMainToken(node);
+            switch (tree.nodeTag(node)) {
+                .@"return" => b.returns = true,
+                .@"defer" => if (main > last) {
+                    first = main;
+                    last = tree.lastToken(node);
+                },
+                else => {},
+            }
+            b.touch(node, first <= main and main <= last);
+        }
+    }
+
+    /// Notes what `node` does with a writer of the block, as `use` reads
+    /// it for one writer: a write or a flush through its interface, its
+    /// own `flush` or `end`, or handing it on.
+    fn touch(b: *Block, node: Node.Index, in_defer: bool) void {
+        const tree = b.tree;
+        var buffer: [1]Node.Index = undefined;
+        if (tree.fullCall(&buffer, node)) |call| return b.called(call, node, in_defer);
+        switch (tree.nodeTag(node)) {
+            .@"return" => if (tree.nodeData(node).opt_node.unwrap()) |value| {
+                b.hand(value, node, in_defer);
+                const named = b.nameOf(value) orelse return;
+                if (!named.alias) b.mark(named.writer, .handed, node, in_defer);
+            },
+            .assign => b.hand(tree.nodeData(node).node_and_node[1], node, in_defer),
+            else => {
+                var init_buffer: [2]Node.Index = undefined;
+                const init = tree.fullStructInit(&init_buffer, node) orelse return;
+                for (init.ast.fields) |field| b.hand(field, node, in_defer);
+            },
+        }
+    }
+
+    /// For `touch`, a call: what it is handed, and what it is called on.
+    fn called(b: *Block, call: Ast.full.Call, node: Node.Index, in_defer: bool) void {
+        const tree = b.tree;
+        for (call.ast.params) |param| b.hand(param, node, in_defer);
+        if (tree.nodeTag(call.ast.fn_expr) != .field_access) return;
+        const receiver, const method_token = tree.nodeData(call.ast.fn_expr).node_and_token;
+        const method = tree.tokenSlice(method_token);
+        const through: Use = if (std.mem.eql(u8, method, "flush")) .flush else .write;
+        if (b.nameOf(receiver)) |named| {
+            if (named.alias) return b.mark(named.writer, through, node, in_defer);
+            // `fw.flush()`, a `File.Writer`'s own, and `fw.end()`.
+            if (through == .flush or std.mem.eql(u8, method, "end")) b.mark(named.writer, .flush, node, in_defer);
+            return;
+        }
+        const named = b.nameOf(interfaceOf(tree, receiver) orelse return) orelse return;
+        if (!named.alias) b.mark(named.writer, through, node, in_defer);
+    }
+
+    /// Notes the writer `value` hands on, if it is one: `&fw`,
+    /// `&fw.interface`, or a local that points at its interface.
+    fn hand(b: *Block, value: Node.Index, node: Node.Index, in_defer: bool) void {
+        const tree = b.tree;
+        if (tree.nodeTag(value) == .address_of) {
+            const operand = tree.nodeData(value).node;
+            const named = b.nameOf(interfaceOf(tree, operand) orelse operand) orelse return;
+            if (!named.alias) b.mark(named.writer, .handed, node, in_defer);
+            return;
+        }
+        const named = b.nameOf(value) orelse return;
+        if (named.alias) b.mark(named.writer, .handed, node, in_defer);
+    }
+
+    /// What `node`, a name, names among the block's writers and the
+    /// locals that point at them.
+    fn nameOf(b: *const Block, node: Node.Index) ?Named {
+        const tree = b.tree;
+        if (tree.nodeTag(node) != .identifier) return null;
+        return Named.find(b.names.items, tree.tokenSlice(tree.nodeMainToken(node)), tree.nodeMainToken(node));
+    }
+
+    fn mark(b: *Block, writer: u32, what: Use, node: Node.Index, in_defer: bool) void {
+        const made = &b.writers.items[writer];
+        switch (what) {
+            .none => {},
+            .write => made.written = true,
+            .flush, .handed => {
+                made.settled = true;
+                if (in_defer) made.deferred = true else if (what == .flush and made.flushed == null) made.flushed = node;
+            },
+        }
+    }
+
+    /// Appends the findings for the block's writers: one written to that
+    /// nothing flushes or hands on, and each `return` that leaves one
+    /// unflushed which the function flushes by hand elsewhere, and in no
+    /// `defer` (#424).
+    fn report(b: *Block, findings: *std.ArrayList(Finding), parents: *[]const Node.OptionalIndex) Allocator.Error!void {
+        var walked: usize = 0;
+        for (b.writers.items, 0..) |made, k| {
+            if (!made.written) continue;
+            var ways: Ways = .{ .arena = b.arena, .tree = b.tree, .writer = .{ .name = made.name, .aliases = &.{}, .buffer = made.buffer } };
+            if (!made.settled) {
+                try ways.never(findings, made.token);
+                continue;
+            }
+            const flushed = made.flushed orelse continue;
+            if (made.deferred or !b.returns or walked == walked_writers) continue;
+            walked += 1;
+            ways.writer.aliases = try b.aliasesOf(@intCast(k));
+            try ways.report(findings, parents, b.statements[made.at + 1 ..], flushed);
+        }
+    }
+
+    /// The locals that point at the interface of writer `writer`.
+    fn aliasesOf(b: *const Block, writer: u32) Allocator.Error![]const []const u8 {
+        var aliases: std.ArrayList([]const u8) = .empty;
+        for (b.names.items) |named| {
+            if (named.alias and named.writer == writer) try aliases.append(b.arena, named.name);
+        }
+        return aliases.items;
+    }
+};
 
 /// What has happened to a writer on the way to a place: the last write
 /// through it and the last flush of it, or handing on, by their tokens.
@@ -210,20 +400,12 @@ const Ways = struct {
         });
     }
 
-    /// Appends the finding for a writer that nothing flushes or hands on
-    /// (`seen.settled` is false), at `seen.declared`, its name's token.
-    /// Or else one for each `return` that leaves it unflushed, but one of
-    /// an error, when the function flushes it by hand somewhere among
-    /// `nodes`, all that `later`, the statements after the writer is made,
-    /// hold. `parents` is made at the first such `return`.
-    fn report(w: *Ways, findings: *std.ArrayList(Finding), parents: *[]const Node.OptionalIndex, seen: struct { settled: bool, declared: Ast.TokenIndex }, later: []const Node.Index, nodes: []const Node.Index) Allocator.Error!void {
-        if (!seen.settled) return w.never(findings, seen.declared);
+    /// Appends a finding for each `return` among `later`, the statements
+    /// after the writer is made, that leaves it unflushed, but one of an
+    /// error. `flushed` is the flush another way out has. `parents` is
+    /// made at the first such `return`.
+    fn report(w: *Ways, findings: *std.ArrayList(Finding), parents: *[]const Node.OptionalIndex, later: []const Node.Index, flushed: Node.Index) Allocator.Error!void {
         const tree = w.tree;
-        // Most functions have one way out, and nothing more to read.
-        for (nodes) |node| {
-            if (tree.nodeTag(node) == .@"return") break;
-        } else return;
-        const flushed = try flushedByHand(w.arena, tree, nodes, w.writer) orelse return;
         var state: Path = .{};
         for (later) |statement| state = try w.after(statement, state, .{});
         if (w.unflushed.items.len == 0) return;
@@ -315,13 +497,19 @@ fn bufferOf(tree: *const Ast, init: Node.Index, type_node: Node.OptionalIndex) ?
     return last;
 }
 
-/// Whether `node` is `&name.interface`.
-fn isInterfacePointer(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    if (tree.nodeTag(node) != .address_of) return false;
-    const operand = tree.nodeData(node).node;
-    if (tree.nodeTag(operand) != .field_access) return false;
-    const of, const field = tree.nodeData(operand).node_and_token;
-    return std.mem.eql(u8, tree.tokenSlice(field), "interface") and isNamed(tree, of, name);
+/// The writer `node` points into, when it is `&fw.interface`: `fw`.
+fn interfacePointer(tree: *const Ast, node: Node.Index) ?Node.Index {
+    if (tree.nodeTag(node) != .address_of) return null;
+    return interfaceOf(tree, tree.nodeData(node).node);
+}
+
+/// The writer `node` reaches the interface of, when it is `fw.interface`:
+/// `fw`.
+fn interfaceOf(tree: *const Ast, node: Node.Index) ?Node.Index {
+    if (tree.nodeTag(node) != .field_access) return null;
+    const of, const field = tree.nodeData(node).node_and_token;
+    if (!std.mem.eql(u8, tree.tokenSlice(field), "interface")) return null;
+    return if (tree.nodeTag(of) == .identifier) of else null;
 }
 
 const Use = enum { none, write, flush, handed };
@@ -470,6 +658,56 @@ test "not reported: a flush in a defer, nothing written yet, flushed or handed o
         \\fn failed(io: Io) !void { var buf: [64]u8 = undefined; var fw = std.Io.File.stdout().writer(io, &buf); try fw.interface.writeAll("x"); if (bad()) return error.Bad; try fw.interface.flush(); }
         \\fn handedOn(io: Io) !void { var buf: [64]u8 = undefined; var fw = std.Io.File.stdout().writer(io, &buf); try fw.interface.writeAll("x"); step() catch |err| return fail(err); if (check()) |_| {} else |err| return fail(err); try fw.interface.flush(); }
         \\fn broken(io: Io) void { var buf: [64]u8 = undefined; var fw = std.Io.File.stderr().writer(io, &buf); const w = &fw.interface; w.writeAll("x") catch return; w.writeByte('\n') catch return; w.flush() catch return; }
+    , "");
+}
+
+test "each of a block's writers is judged by itself, under whichever name it goes by (#443)" {
+    try expectFlush(
+        // Three in one block: flushed, never flushed, handed on.
+        \\fn three(io: Io, f: File) !void { var buf: [64]u8 = undefined; var a = f.writer(io, &buf); var b = f.writer(io, &buf); var c = f.writer(io, &buf); try a.interface.writeAll("a"); try b.interface.writeAll("b"); try c.interface.writeAll("c"); try a.interface.flush(); try render(&c.interface); }
+        // One name for two writers, each in a block of its own: the flush
+        // through it is of the second, and the first is never flushed.
+        \\fn renamed(io: Io, f: File) !void { var buf: [64]u8 = undefined; var a = f.writer(io, &buf); var b = f.writer(io, &buf); { const w = &a.interface; try w.writeAll("a"); } { const w = &b.interface; try w.writeAll("b"); try w.flush(); } }
+        // The second's `return` is the one that leaves it unflushed.
+        \\fn ways(io: Io, f: File, n: u8) !u8 { var buf: [64]u8 = undefined; var a = f.writer(io, &buf); var b = f.writer(io, &buf); try a.interface.writeAll("a"); try a.interface.flush(); try b.interface.writeAll("b"); if (n == 1) return 1; try b.interface.flush(); return 0; }
+    ,
+        \\1:96 b &buf
+        \\2:70 a &buf
+        \\3:223 b &buf returns without b.interface.flush()
+        \\
+    );
+}
+
+test "a block of many writers is read once, and the ways out of its first sixteen (#443)" {
+    const gpa = std.testing.allocator;
+    var source: std.Io.Writer.Allocating = .init(gpa);
+    defer source.deinit();
+    var expected: std.Io.Writer.Allocating = .init(gpa);
+    defer expected.deinit();
+    // Every other writer is never flushed.
+    try source.writer.writeAll("fn many(io: Io, f: File) !void {\nvar buf: [64]u8 = undefined;\n");
+    for (0..400) |i| {
+        try source.writer.print("var w{d} = f.writer(io, &buf); try w{d}.interface.writeAll(\"x\");", .{ i, i });
+        if (i % 2 == 0) try source.writer.print(" try w{d}.interface.flush();", .{i});
+        try source.writer.writeByte('\n');
+        if (i % 2 == 1) try expected.writer.print("{d}:5 w{d} &buf\n", .{ i + 3, i });
+    }
+    // Twenty flushed by hand after a `return`: sixteen are followed to it.
+    try source.writer.writeAll("}\nfn early(io: Io, f: File, n: u32) !u32 {\nvar buf: [64]u8 = undefined;\n");
+    for (0..20) |i| {
+        try source.writer.print("var e{d} = f.writer(io, &buf); try e{d}.interface.writeAll(\"x\");\nif (n == {d}) return 1;\ntry e{d}.interface.flush();\n", .{ i, i, i, i });
+        if (i < walked_writers) try expected.writer.print("{d}:{d} e{d} &buf returns without e{d}.interface.flush()\n", .{ 406 + 3 * i + 1, 12 + std.fmt.count("{d}", .{i}), i, i });
+    }
+    try source.writer.writeAll("return 0;\n}\n");
+    const text = try gpa.dupeSentinel(u8, source.written(), 0);
+    defer gpa.free(text);
+    try expectFlush(text, expected.written());
+}
+
+test "not reported: a flush in a defer inside another (#443)" {
+    try expectFlush(
+        \\fn nested(io: Io, f: File) !u8 { var buf: [64]u8 = undefined; var fw = f.writer(io, &buf); defer { defer f.close(io); fw.interface.flush() catch {}; } try fw.interface.writeAll("x"); if (bad()) return 1; return 0; }
+        \\fn inBlock(io: Io, f: File) !u8 { var buf: [64]u8 = undefined; var fw = f.writer(io, &buf); try fw.interface.writeAll("x"); { defer fw.interface.flush() catch {}; if (bad()) return 1; } return 0; }
     , "");
 }
 
