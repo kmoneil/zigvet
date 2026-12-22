@@ -38,8 +38,8 @@ file src/alias.zig
 +            if (false and !h.declared) return false;
 
 == a field of the place, tested for null or an error, is not the place
--    for (stored) |s| if (s == .header and s.header.field == null and s.header.mark == mark and read.eql(s.header.place)) return s;
-+    for (stored) |s| if (s == .header and s.header.field == null and s.header.mark == mark and read.inside(s.header.place)) return s;
+-        read.eql(s.header.place) and target.eql(s.header.target)) return s;
++        read.inside(s.header.place) and target.eql(s.header.target)) return s;
 
 == the place a test of a mark reads is reported once
 -            if (tests != null and child == tests.?.operand) continue;

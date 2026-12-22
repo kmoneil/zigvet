@@ -153,8 +153,16 @@ check() {
 		uncovered=$((uncovered + 1))
 		return
 	fi
-	local failed
-	failed=$(grep -c "^error: '.*' failed" "$tmp/out" || true)
+	# The test that every guard's lines are in its file (src/guards.zig)
+	# fails under each edit, which takes those lines away. It shows that
+	# the tests ran; it is not a test that holds the guard.
+	local failed lines_test="^error: 'guards\.test\.every guard's lines"
+	failed=$(grep "^error: '.*' failed" "$tmp/out" | grep -vc "$lines_test" || true)
+	if [ "$failed" = 0 ] && grep -q "$lines_test" "$tmp/out"; then
+		echo "$label: no test fails"
+		uncovered=$((uncovered + 1))
+		return
+	fi
 	if [ "$failed" = 0 ]; then
 		echo "$label: does not build, or fails some other way:"
 		grep -m 3 'error' "$tmp/out" | sed 's/^/    /' || true
@@ -162,7 +170,8 @@ check() {
 		return
 	fi
 	if [ "$failed" = 1 ]; then echo "$label: 1 test fails"; else echo "$label: $failed tests fail"; fi
-	failures "$tmp/out"
+	grep -v "$lines_test" "$tmp/out" >"$tmp/held" || true
+	failures "$tmp/held"
 	covered=$((covered + 1))
 }
 
