@@ -189,6 +189,29 @@ canceled in the fetch is told the fetch failed. A client whose type the
 file does not write (`var client = makeClient();`), or declares in another
 file, is beyond the syntax.
 
+An `Io` also reaches a call inside an argument
+([#426](https://github.com/kmoneil/zigvet/issues/426)): as a field of a
+struct literal (`.{ .io = io, .host = host }`), or in what a helper given
+one returns (`options(io, host)`), one call deep. A TLS client's `init`
+takes its options so:
+
+```zig
+pub fn connect(io: Io, host: []const u8) error{TlsFailed}!Client {
+    return Client.init(options(io, host)) catch |err| {
+        log.warn("TLS with {s} failed: {t}", .{ host, err });
+        return error.TlsFailed;
+    };
+}
+```
+
+And a call to a function the same file declares is an `Io` call, whatever
+its arguments, when the function's error set as written names
+`error.Canceled`: in an `error{...}`, as `std.Io.Cancelable`, or through a
+name the file declares
+(`const InitError = error{ TlsAlert, EndOfStream } || Io.Cancelable;`).
+Not `cancel` or `await`, and not a function whose set is inferred, which
+shows nothing.
+
 And in any function, a wait whose handler returns a value in its place
 ([#284](https://github.com/kmoneil/zigvet/issues/284)), in the same
 shapes: `catch return false`, a block's last statement, or the `else` of
