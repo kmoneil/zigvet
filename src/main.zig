@@ -69,6 +69,10 @@ const Survey = struct {
     /// For narrow: the parameters of an unsigned integer type each file's
     /// functions declare, that a call written in another may widen a sum to.
     parameters: [][]const narrow.Param,
+    /// For narrow: the fields of an unsigned integer type each file's
+    /// structs declare, that an initializer written in another may widen
+    /// a sum to.
+    fields: [][]const narrow.Field,
     /// Whether any file declares a wrapper: most runs have none, and
     /// hoard then has no call to look for.
     wraps: bool,
@@ -83,14 +87,16 @@ const Survey = struct {
         const functions = try arena.alloc([]const twice_rule.Fn, paths.len);
         const takers = try arena.alloc([]const orphan.Taker, paths.len);
         const parameters = try arena.alloc([]const narrow.Param, paths.len);
+        const fields = try arena.alloc([]const narrow.Field, paths.len);
         var any = false;
-        for (paths, summaries, fuzz_wrappers, functions, takers, parameters) |path, *summary, *wrappers, *declared, *taking, *params| {
+        for (paths, summaries, fuzz_wrappers, functions, takers, parameters, fields) |path, *summary, *wrappers, *declared, *taking, *params, *held| {
             summary.* = .{ .path = path, .unparsed = true };
             defer summary.named = !walked.contains(path);
             wrappers.* = &.{};
             declared.* = &.{};
             taking.* = &.{};
             params.* = &.{};
+            held.* = &.{};
             const source = cwd.readFileAllocOptions(io, path, gpa, .limited(max_source_bytes), .of(u8), 0) catch |err| switch (err) {
                 error.OutOfMemory => |e| return e,
                 else => continue,
@@ -103,6 +109,7 @@ const Survey = struct {
             if (tree.errors.len == 0) declared.* = try twice_rule.functions(gpa, arena, &tree);
             taking.* = try orphan.takers(gpa, arena, &tree);
             params.* = try narrow.parameters(arena, &tree);
+            held.* = try narrow.fields(arena, &tree);
             any = any or wrappers.len > 0;
         }
         return .{
@@ -111,6 +118,7 @@ const Survey = struct {
             .functions = functions,
             .takers = takers,
             .parameters = parameters,
+            .fields = fields,
             .wraps = any,
             .resolver = try .init(arena, summaries),
         };
@@ -123,7 +131,7 @@ const Survey = struct {
             .wrapped = if (s.wraps) .{ .wrappers = s.fuzz_wrappers, .resolver = &s.resolver, .file = f } else null,
             .elsewhere = .{ .functions = s.functions, .resolver = &s.resolver, .file = f },
             .takers = .{ .takers = s.takers, .resolver = &s.resolver, .file = f },
-            .parameters = .{ .params = s.parameters, .resolver = &s.resolver, .file = f },
+            .parameters = .{ .params = s.parameters, .fields = s.fields, .resolver = &s.resolver, .file = f },
         };
     }
 };

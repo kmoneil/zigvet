@@ -8,12 +8,66 @@ file src/narrow.zig
 +            if (narrow.bits >= 64) continue;
 
 == the function says the operand is an offset into a slice
--                .index => if (uses.offset != null) .{ .index, "usize" } else continue,
+-                .index => if (uses.offset != null) .{ .index, "usize" } else null,
 +                .index => .{ .index, "usize" },
 
 == a constant bound keeps it out
--            if (uses.bounded) continue;
-+            if (false and uses.bounded) continue;
+-            if (uses.bounded) return null;
++            if (false and uses.bounded) return null;
+
+== a constant bound keeps a stored sum out
+-            return if (r.usesIn(c.t, function, x, narrow.bits).bounded) null else place;
++            return place;
+
+== a declaration stores the sum wider only where its type is wider
+-            const type_expr = decl.ast.type_node.unwrap().?;
+-            if (!wider(tree, type_expr, narrow.bits)) return null;
++            const type_expr = decl.ast.type_node.unwrap().?;
+
+== an assignment stores the sum wider only where the place is declared wider
+-            const type_expr = ints.declaredType(t, place, 0) orelse return null;
+-            if (!wider(tree, type_expr, narrow.bits)) return null;
++            const type_expr = ints.declaredType(t, place, 0) orelse return null;
+
+== a field stores the sum wider only where it is declared wider
+-            if (declared.bits <= narrow.bits) return null;
++            if (false and declared.bits <= narrow.bits) return null;
+
+== a stored operand that is itself a cast is of the type its author chose
+-    if (isCast(tree, x)) return null;
++    if (false and isCast(tree, x)) return null;
+
+== an operand known at compile time
+-            if (known(t, x)) continue;
++            if (false and known(t, x)) continue;
+
+== a local is known only as the operand itself, a const set to a number
+-    if (t.localInit(root)) |value| return root == x and constantNumber(t, value);
++    if (t.localInit(root) != null) return true;
+
+== what the function says of one operand is not kept for another
+-            if (last.function == function and last.bits == bits and sameTokens(r.tree, last.x, x)) return last.uses;
++            if (last.function == function and last.bits == bits) return last.uses;
+
+== a local known at compile time is set to a number
+-    if (tree.nodeTag(ints.unparen(tree, value)) != .number_literal) return false;
++    if (false and tree.nodeTag(ints.unparen(tree, value)) != .number_literal) return false;
+
+== a local known at compile time is a const
+-    return tree.tokenTag(decl.ast.mut_token) == .keyword_const;
++    return tree.tokenTag(decl.ast.mut_token) == .keyword_const or true;
+
+== a parameter is known at compile time only when it is comptime
+-            return tree.tokenTag(param.comptime_noalias orelse return false) == .keyword_comptime;
++            return true;
+
+== a container's variable, or one declared elsewhere, is not known at compile time
+-        if (tree.tokenTag(decl.ast.mut_token) != .keyword_const or decl.ast.init_node == .none) return false;
++        if (false) return false;
+
+== a container's constant declared a pointer is read when the program runs
+-        return tree.fullPtrType(decl.ast.type_node.unwrap() orelse return true) == null;
++        return true;
 
 == widened to a wider type only
 -    if (!wider(tree, to, bits)) return .nothing;

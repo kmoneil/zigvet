@@ -1,6 +1,6 @@
 //! Rule twenty-four, narrow: a narrow unsigned integer plus or times a
-//! constant as a slice's bound, an index or a call's argument, computed in
-//! its own narrow type.
+//! constant as a slice's bound, an index or a call's argument, or stored
+//! where a wider type is written, computed in its own narrow type.
 //!
 //!     if (offset == 0 or @as(usize, offset) + 6 > sub.len) return null;
 //!     if (std.mem.readInt(u16, sub[offset + 4 ..][0..2], .big) != 0x8000) return null;
@@ -47,6 +47,29 @@
 //! those checked cannot be read, and is left: the rule misses rather than
 //! reports. Nor is `x` a length where a test's `expect...` takes it alone,
 //! which only compares it.
+//!
+//! A sum stored where a wider unsigned type is written (#418) is reported
+//! with nothing else asked of the function, since the wider type is what
+//! says the sum can pass the narrow one's top:
+//!
+//!     const Base = struct { num: u32, den: u32 };
+//!     return .{ .num = 1 + std.mem.readInt(u16, bytes[0..2], .little), ... };
+//!
+//! A declaration with its type written (`const sum: u32 = a + 1;`), an
+//! assignment to a name or a field declared so (`self.num = a + 1;`), or a
+//! field of a struct initializer, of a struct this file declares or
+//! another file checked does: the struct the initializer names, or for
+//! `.{ ... }` the one the function returns, a declaration or the place
+//! assigned to is declared with, or a field of an initializer around it is
+//! (`stored`). Over the same code that is one place, a COFF header's
+//! `20 + optional_header_size` into a `usize`. Not an operand that is
+//! itself a cast (`@as(u8, bits) + 3`), whose author chose the type. The
+//! same sum returned from a function declared wider, or inside
+//! `@as(u32, ...)`, was three places there, none a bug, and is left.
+//!
+//! Nowhere is an operand reported that the syntax shows is known at
+//! compile time (`known`): Zig makes the sum then, and one that overflows
+//! does not compile.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -62,9 +85,9 @@ const Types = types.Types;
 const unrun = @import("unrun.zig");
 
 /// Appends a finding for every narrow sum or product of a constant that
-/// slices, indexes or is passed to a wider parameter, reading a function
-/// another file declares in `elsewhere` when the run has one. Everything
-/// is allocated with `arena`.
+/// slices, indexes, is passed to a wider parameter or is stored in a wider
+/// place, reading a function or a struct another file declares in
+/// `elsewhere` when the run has one. Everything is allocated with `arena`.
 pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding), elsewhere: ?Elsewhere) Allocator.Error!void {
     var r: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .elsewhere = elsewhere };
     var candidates: std.ArrayList(Node.Index) = .empty;
@@ -92,6 +115,27 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
                     try r.consider(candidates.items, .{ .argument = .{ .call = node, .index = index } });
                 }
             },
+            .simple_var_decl, .local_var_decl, .global_var_decl => {
+                const decl = tree.fullVarDecl(node).?;
+                // Only an unsigned integer can be the wider place.
+                if (widthOf(tree, decl.ast.type_node.unwrap() orelse continue) == null) continue;
+                candidates.clearRetainingCapacity();
+                try arithmetic(arena, tree, decl.ast.init_node.unwrap() orelse continue, &candidates);
+                try r.consider(candidates.items, .{ .local = node });
+            },
+            .assign => {
+                candidates.clearRetainingCapacity();
+                try arithmetic(arena, tree, tree.nodeData(node).node_and_node[1], &candidates);
+                try r.consider(candidates.items, .{ .assigned = node });
+            },
+            .struct_init_one, .struct_init_one_comma, .struct_init_dot_two, .struct_init_dot_two_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init, .struct_init_comma => {
+                var buffer: [2]Node.Index = undefined;
+                for (tree.fullStructInit(&buffer, node).?.ast.fields) |value| {
+                    candidates.clearRetainingCapacity();
+                    try arithmetic(arena, tree, value, &candidates);
+                    try r.consider(candidates.items, .{ .field = .{ .init = node, .value = value } });
+                }
+            },
             else => {},
         }
     }
@@ -104,13 +148,22 @@ const Rule = struct {
     elsewhere: ?Elsewhere,
     /// Made at the first candidate, as most files have none.
     types: ?Types = null,
+    /// What the function last read for an operand said of it.
+    read: ?Read = null,
 
-    /// Where a candidate is written: a slice's bound or an index, or
-    /// argument `index` of `call`.
-    const Site = union(enum) {
-        index,
-        argument: struct { call: Node.Index, index: usize },
-    };
+    const Read = struct { function: Node.Index, x: Node.Index, bits: u16, uses: Uses };
+
+    /// `usesOf`, kept for the candidate after: sums of one operand come
+    /// together (`buf[off + 1]`, then `buf[off + 2]`), and each reading is
+    /// a pass over the file.
+    fn usesIn(r: *Rule, t: Types, function: Node.Index, x: Node.Index, bits: u16) Uses {
+        if (r.read) |last| {
+            if (last.function == function and last.bits == bits and sameTokens(r.tree, last.x, x)) return last.uses;
+        }
+        const uses = usesOf(t, function, x, bits);
+        r.read = .{ .function = function, .x = x, .bits = bits, .uses = uses };
+        return uses;
+    }
 
     fn consider(r: *Rule, candidates: []const Node.Index, site: Site) Allocator.Error!void {
         const tree = r.tree;
@@ -121,14 +174,10 @@ const Rule = struct {
             const c: Calls = .{ .t = t, .arena = r.arena, .elsewhere = r.elsewhere };
             const narrow = narrowType(t, x) orelse continue;
             if (narrow.bits >= 32) continue;
+            if (known(t, x)) continue;
             const function = enclosingFn(tree, t.parents, candidate) orelse continue;
-            const uses = usesOf(t, function, x, narrow.bits);
-            if (uses.bounded) continue;
             const top, const constant = chain(tree, t.parents, candidate, k);
-            const into: Finding.Narrow.Into, const target = switch (site) {
-                .index => if (uses.offset != null) .{ .index, "usize" } else continue,
-                .argument => |a| try argument(c, function, a.call, a.index, top, x, narrow, uses) orelse continue,
-            };
+            const into, const target = try widened(r, c, site, function, top, x, narrow) orelse continue;
             try r.findings.append(r.arena, .{
                 .offset = tree.tokenStart(tree.firstToken(top)),
                 .hint = try hint(r.arena, tree, top, x, target),
@@ -143,6 +192,204 @@ const Rule = struct {
         }
     }
 };
+
+/// Where a candidate is written: a slice's bound or an index, argument
+/// `index` of `call`, or a place whose type is written.
+const Site = union(enum) {
+    index,
+    argument: struct { call: Node.Index, index: usize },
+    /// The value of this declaration, which writes its type.
+    local: Node.Index,
+    /// The value of this assignment.
+    assigned: Node.Index,
+    /// The value `value` of a field of the struct initializer `init`.
+    field: struct { init: Node.Index, value: Node.Index },
+};
+
+/// What a finding says of where a sum is widened, and the type it is
+/// widened to.
+const Widened = struct { Finding.Narrow.Into, []const u8 };
+
+/// What widens `sum`, written at `site` in `function` with `x` its narrow
+/// operand: an index, where the function says `x` is an offset
+/// (`uses.offset`); a call (`argument`); or a place declared wider
+/// (`stored`). Null where the function compares `x` with a number literal,
+/// which bounds it.
+fn widened(r: *Rule, c: Calls, site: Site, function: Node.Index, sum: Node.Index, x: Node.Index, narrow: Width) Allocator.Error!?Widened {
+    switch (site) {
+        .index, .argument => {
+            const uses = r.usesIn(c.t, function, x, narrow.bits);
+            if (uses.bounded) return null;
+            return switch (site) {
+                .index => if (uses.offset != null) .{ .index, "usize" } else null,
+                .argument => |a| argument(c, function, a.call, a.index, sum, x, narrow, uses),
+                .local, .assigned, .field => unreachable,
+            };
+        },
+        .local, .assigned, .field => {
+            // Before the function is read for `x`: few sums are stored wider.
+            const place = try stored(c, site, x, narrow) orelse return null;
+            return if (r.usesIn(c.t, function, x, narrow.bits).bounded) null else place;
+        },
+    }
+}
+
+/// The place `site` stores a sum of `x` in, where it is declared an
+/// unsigned integer type wider than `x`'s: the wider type written there is
+/// what says the sum can pass the narrow one's top (#418). A declaration
+/// with its type written (`const sum: u32 = a + 1;`), an assignment to a
+/// name or a field declared so (`self.num = a + 1;`), or a field of a
+/// struct initializer (`.num = a + 1`: `fieldOf`). Null for a place
+/// declared no wider, one whose type nothing shows, and an operand that is
+/// itself a cast (`@as(u8, bits) + 3`), whose author chose the type the
+/// sum is made in: the standard library's inflate adds 3 to a `u3` it
+/// widens to a `u8` so.
+fn stored(c: Calls, site: Site, x: Node.Index, narrow: Width) Allocator.Error!?Widened {
+    const t = c.t;
+    const tree = t.tree;
+    if (isCast(tree, x)) return null;
+    switch (site) {
+        .index, .argument => unreachable,
+        .local => |node| {
+            const decl = tree.fullVarDecl(node).?;
+            const type_expr = decl.ast.type_node.unwrap().?;
+            if (!wider(tree, type_expr, narrow.bits)) return null;
+            const written = tree.getNodeSource(type_expr);
+            return .{ .{ .place = .{ .name = tree.tokenSlice(decl.ast.mut_token + 1), .type = written } }, written };
+        },
+        .assigned => |node| {
+            const place = tree.nodeData(node).node_and_node[0];
+            const type_expr = ints.declaredType(t, place, 0) orelse return null;
+            if (!wider(tree, type_expr, narrow.bits)) return null;
+            const written = tree.getNodeSource(type_expr);
+            return .{ .{ .place = .{ .name = tree.getNodeSource(place), .type = written } }, written };
+        },
+        .field => |f| {
+            const declared = try fieldOf(c, f.init, f.value) orelse return null;
+            if (declared.bits <= narrow.bits) return null;
+            return .{ .{ .field = .{ .name = declared.name, .type = declared.type } }, declared.type };
+        },
+    }
+}
+
+/// Whether `x` is `@as(T, ...)`.
+fn isCast(tree: *const Ast, x: Node.Index) bool {
+    return switch (tree.nodeTag(x)) {
+        .builtin_call_two, .builtin_call_two_comma => std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(x)), "@as"),
+        else => false,
+    };
+}
+
+/// Whether the syntax shows `x` is known at compile time, where Zig makes
+/// the sum too and one that overflows does not compile: a local `const`
+/// set to a number, or a name, or a field of one, that is a `comptime`
+/// parameter or a constant of a container (`const depth: u8 = 12;` at the
+/// top of a file). The standard library's ML-KEM takes `2 * eta` of a
+/// `comptime eta: u8` so.
+fn known(t: Types, x: Node.Index) bool {
+    const tree = t.tree;
+    var root = x;
+    while (tree.nodeTag(root) == .field_access) root = ints.unparen(tree, tree.nodeData(root).node_and_token[0]);
+    if (tree.nodeTag(root) != .identifier) return false;
+    // A parameter first: it is found without reading the block.
+    if (comptimeParameter(t, root)) |is_comptime| return is_comptime;
+    if (t.localInit(root)) |value| return root == x and constantNumber(t, value);
+    return containerConstant(t, root);
+}
+
+/// Whether `value` is a number that initializes a `const`.
+fn constantNumber(t: Types, value: Node.Index) bool {
+    const tree = t.tree;
+    if (tree.nodeTag(ints.unparen(tree, value)) != .number_literal) return false;
+    const decl = tree.fullVarDecl(t.parents[@backingInt(value)].unwrap() orelse return false) orelse return false;
+    return tree.tokenTag(decl.ast.mut_token) == .keyword_const;
+}
+
+/// Whether the parameter `use`, an identifier, names is a `comptime` one:
+/// of the function around it, or of one around that, whose `comptime`
+/// parameters a function declared inside it reads. Null when it names no
+/// parameter.
+fn comptimeParameter(t: Types, use: Node.Index) ?bool {
+    const tree = t.tree;
+    const name = tree.tokenSlice(tree.nodeMainToken(use));
+    var function = enclosingFn(tree, t.parents, use);
+    while (function) |fn_decl| : (function = enclosingFn(tree, t.parents, fn_decl)) {
+        var buffer: [1]Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
+        var params = proto.iterate(tree);
+        while (params.next()) |param| {
+            if (!std.mem.eql(u8, tree.tokenSlice(param.name_token orelse continue), name)) continue;
+            return tree.tokenTag(param.comptime_noalias orelse return false) == .keyword_comptime;
+        }
+    }
+    return null;
+}
+
+/// Whether `use`, an identifier, names a constant of a container around
+/// it, which Zig knows at compile time. Not one declared a pointer, whose
+/// fields are read when the program runs (`const live: *State = &state;`).
+fn containerConstant(t: Types, use: Node.Index) bool {
+    const tree = t.tree;
+    const name = tree.tokenSlice(tree.nodeMainToken(use));
+    var around = t.enclosingContainer(use);
+    while (around) |container| : (around = t.enclosingContainer(container)) {
+        const decl = tree.fullVarDecl(types.memberDecl(tree, container, name) orelse continue).?;
+        if (tree.tokenTag(decl.ast.mut_token) != .keyword_const or decl.ast.init_node == .none) return false;
+        return tree.fullPtrType(decl.ast.type_node.unwrap() orelse return true) == null;
+    }
+    return false;
+}
+
+/// The field that `value` gives in the struct initializer `init`, where it
+/// is declared an unsigned integer type: by a struct of the file, or by
+/// one of another file checked (`Elsewhere.field`).
+fn fieldOf(c: Calls, init: Node.Index, value: Node.Index) Allocator.Error!?Declared {
+    const t = c.t;
+    const tree = t.tree;
+    const type_expr = madeBy(t, init, 0) orelse return null;
+    const name = tree.tokenSlice(tree.firstToken(value) - 2);
+    if (t.containerOf(type_expr, 0)) |container| {
+        const declared = types.fieldType(tree, container, name) orelse return null;
+        return .{ .name = name, .type = tree.getNodeSource(declared), .bits = widthOf(tree, declared) orelse return null };
+    }
+    const e = c.elsewhere orelse return null;
+    return e.field(c.arena, t, type_expr, name);
+}
+
+/// The type the file writes for what the struct initializer `init` makes:
+/// the one it names (`Base{ ... }`), or for `.{ ... }` the one the place it
+/// is written in is declared with (`placed`), through an optional.
+fn madeBy(t: Types, init: Node.Index, depth: u8) ?Node.Index {
+    const tree = t.tree;
+    var buffer: [2]Node.Index = undefined;
+    const full = tree.fullStructInit(&buffer, init) orelse return null;
+    if (full.ast.type_expr.unwrap()) |type_expr| return type_expr;
+    const type_expr = placed(t, init, depth) orelse return null;
+    return if (tree.nodeTag(type_expr) == .optional_type) tree.nodeData(type_expr).node else type_expr;
+}
+
+/// The type the file writes for the place `.{ ... }` is written in: what
+/// the function returns, a declaration's annotation, what it is assigned
+/// to, or the field of a struct initializer around it, of a struct the
+/// file declares.
+fn placed(t: Types, init: Node.Index, depth: u8) ?Node.Index {
+    const tree = t.tree;
+    if (depth > 4) return null;
+    const parent = t.parents[@backingInt(init)].unwrap() orelse return null;
+    switch (tree.nodeTag(parent)) {
+        .@"return" => return types.returned(tree, enclosingFn(tree, t.parents, parent) orelse return null),
+        .simple_var_decl, .local_var_decl, .global_var_decl => return tree.fullVarDecl(parent).?.ast.type_node.unwrap(),
+        .assign => {
+            const place, const value = tree.nodeData(parent).node_and_node;
+            return if (value == init) ints.declaredType(t, place, 0) else null;
+        },
+        .struct_init_one, .struct_init_one_comma, .struct_init_dot_two, .struct_init_dot_two_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init, .struct_init_comma => {
+            const container = t.containerOf(madeBy(t, parent, depth + 1) orelse return null, 0) orelse return null;
+            return types.fieldType(tree, container, tree.tokenSlice(tree.firstToken(init) - 2));
+        },
+        else => return null,
+    }
+}
 
 /// What the rule reads a call's parameters with: the file's types, and
 /// what the other files checked declare, when the run has them.
@@ -163,7 +410,7 @@ const Calls = struct {
 /// the function also passes to a parameter declared no wider, which keeps
 /// it narrow by design (`indent + 4` to the function's own `indent: u8`),
 /// or nothing that says `x` is a length.
-fn argument(c: Calls, function: Node.Index, call_node: Node.Index, index: usize, sum: Node.Index, x: Node.Index, narrow: Width, uses: Uses) Allocator.Error!?struct { Finding.Narrow.Into, []const u8 } {
+fn argument(c: Calls, function: Node.Index, call_node: Node.Index, index: usize, sum: Node.Index, x: Node.Index, narrow: Width, uses: Uses) Allocator.Error!?Widened {
     const tree = c.t.tree;
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, call_node).?;
@@ -324,13 +571,37 @@ fn widens(c: Calls, call: Ast.full.Call, index: usize, bits: u16) Allocator.Erro
 }
 
 /// What the run knows of the other files checked with this one: the
-/// parameters of an unsigned integer type each file's functions declare,
-/// by the file's place among them, where a name written in this one
-/// leads, and this file's place.
+/// parameters of an unsigned integer type each file's functions declare
+/// and the fields of one its structs declare, by the file's place among
+/// them, where a name written in this one leads, and this file's place.
 pub const Elsewhere = struct {
     params: []const []const Param,
+    fields: []const []const Field,
     resolver: *unrun.Resolver,
     file: usize,
+
+    /// The field `name` of the struct `type_expr` names, which is no
+    /// struct of this file, where it is declared an unsigned integer
+    /// type: as another file checked declares it at its top, reached
+    /// through the constants that import it (`timing.Base`), or as a field
+    /// of a file that is a struct itself. Null for anything else, a file
+    /// that is not checked among them.
+    fn field(e: Elsewhere, arena: Allocator, t: Types, type_expr: Node.Index, name: []const u8) Allocator.Error!?Declared {
+        const place = switch (try e.resolver.leadElsewhere(arena, e.file, t.tree, type_expr) orelse return null) {
+            .unchecked => return null,
+            .place => |place| place,
+        };
+        const container = switch (place.names.len) {
+            0 => "",
+            1 => place.names[0],
+            else => return null,
+        };
+        for (e.fields[place.file]) |f| {
+            if (!std.mem.eql(u8, f.name, name) or !std.mem.eql(u8, f.container, container)) continue;
+            return .{ .name = f.name, .type = f.type, .bits = f.bits };
+        }
+        return null;
+    }
 
     /// The parameter argument `index` of the function `fn_expr` calls,
     /// which is no function of this file, takes: as another file checked
@@ -391,6 +662,55 @@ pub const Param = struct {
     bits: u16,
 };
 
+/// A field of an unsigned integer type that a struct of a file declares,
+/// for an initializer written in another file.
+pub const Field = struct {
+    /// The type, declared at the top of the file, that it is a field of.
+    /// Empty for a field of the file itself.
+    container: []const u8,
+    name: []const u8,
+    /// Its type as written, and that type's bits, `usize` taken as 64.
+    type: []const u8,
+    bits: u16,
+};
+
+/// The fields of an unsigned integer type that `tree` declares at its top
+/// and in the types it declares there, copied into `arena`, for
+/// `Elsewhere`.
+pub fn fields(arena: Allocator, tree: *const Ast) Allocator.Error![]const Field {
+    if (tree.errors.len > 0) return &.{};
+    var found: std.ArrayList(Field) = .empty;
+    try fieldsOf(arena, tree, .root, "", &found);
+    for (tree.rootDecls()) |member| {
+        const decl = tree.fullVarDecl(member) orelse continue;
+        const value = decl.ast.init_node.unwrap() orelse continue;
+        var buffer: [2]Node.Index = undefined;
+        if (tree.fullContainerDecl(&buffer, value) == null) continue;
+        try fieldsOf(arena, tree, value, tree.tokenSlice(decl.ast.mut_token + 1), &found);
+    }
+    return found.items;
+}
+
+/// Appends to `found` the fields of an unsigned integer type of
+/// `container`, named `container_name`.
+fn fieldsOf(arena: Allocator, tree: *const Ast, container: Node.Index, container_name: []const u8, found: *std.ArrayList(Field)) Allocator.Error!void {
+    var name: ?[]const u8 = null;
+    var buffer: [2]Node.Index = undefined;
+    for (tree.fullContainerDecl(&buffer, container).?.ast.members) |member| {
+        const full = tree.fullContainerField(member) orelse continue;
+        if (full.ast.tuple_like) continue;
+        const type_expr = full.ast.type_expr.unwrap() orelse continue;
+        const bits = widthOf(tree, type_expr) orelse continue;
+        if (name == null) name = try arena.dupe(u8, container_name);
+        try found.append(arena, .{
+            .container = name.?,
+            .name = try arena.dupe(u8, tree.tokenSlice(full.ast.main_token)),
+            .type = try arena.dupe(u8, tree.getNodeSource(type_expr)),
+            .bits = bits,
+        });
+    }
+}
+
 /// The parameters of an unsigned integer type of the functions `tree`
 /// declares at its top and in the types it declares there, copied into
 /// `arena`, for `Elsewhere`.
@@ -449,11 +769,17 @@ const Width = struct { bits: u16, name: []const u8 };
 /// integer of a fixed width.
 fn narrowType(t: Types, x: Node.Index) ?Width {
     const tree = t.tree;
-    if (ints.declaredType(t, x, 0)) |declared| {
-        return .{ .bits = ints.unsignedBits(tree, declared) orelse return null, .name = tree.getNodeSource(declared) };
-    }
-    if (tree.nodeTag(x) != .identifier) return null;
-    return readOf(tree, t.localInit(x) orelse return null);
+    if (tree.nodeTag(x) != .identifier) return unsignedType(tree, ints.declaredType(t, x, 0) orelse return null);
+    // As `ints.declaredType` reads a name, the local looked up once.
+    if (t.bindingType(x, 0)) |declared| return unsignedType(tree, declared);
+    const value = t.localInit(x) orelse return null;
+    if (ints.declaredType(t, value, 1)) |declared| return unsignedType(tree, declared);
+    return readOf(tree, value);
+}
+
+/// `type_expr` as a `Width`, when it names an unsigned integer type.
+fn unsignedType(tree: *const Ast, type_expr: Node.Index) ?Width {
+    return .{ .bits = ints.unsignedBits(tree, type_expr) orelse return null, .name = tree.getNodeSource(type_expr) };
 }
 
 /// What a read of an integer off the wire gives, through a `try`: `T` of
@@ -525,7 +851,11 @@ fn hint(arena: Allocator, tree: *const Ast, top: Node.Index, x: Node.Index, targ
     const name = tree.getNodeSource(x);
     const from = tree.tokenStart(tree.firstToken(x)) - tree.tokenStart(tree.firstToken(top));
     const fixed = try arena.print("{s}@as({s}, {s}){s}", .{ source[0..from], target, name, source[from + name.len ..] });
-    return arena.print("widen it before the arithmetic, `{s}`, or declare `{s}` a `{s}`", .{ fixed, name, target });
+    return switch (tree.nodeTag(x)) {
+        .identifier, .field_access => arena.print("widen it before the arithmetic, `{s}`, or declare `{s}` a `{s}`", .{ fixed, name, target }),
+        // A read or a cast has no declaration to widen.
+        else => arena.print("widen it before the arithmetic, `{s}`", .{fixed}),
+    };
 }
 
 /// Appends `node` and every operand under it, through `+`, `-`, `*` and
@@ -828,21 +1158,23 @@ fn expectNarrowsAcross(sources: []const [2][:0]const u8, expected: []const u8) !
     const trees = try arena.alloc(Ast, sources.len);
     const summaries = try arena.alloc(unrun.Summary, sources.len);
     const declared = try arena.alloc([]const Param, sources.len);
+    const structs = try arena.alloc([]const Field, sources.len);
     var parsed: usize = 0;
     defer for (trees[0..parsed]) |*tree| tree.deinit(gpa);
-    for (sources, trees, summaries, declared) |file, *tree, *summary, *found| {
+    for (sources, trees, summaries, declared, structs) |file, *tree, *summary, *found, *held| {
         tree.* = try Ast.parse(gpa, file[1], .{});
         parsed += 1;
         try std.testing.expectEqual(0, tree.errors.len);
         summary.* = try unrun.summarize(gpa, arena, try std.Io.Dir.path.resolveAlloc(arena, &.{file[0]}), tree);
         found.* = try parameters(arena, tree);
+        held.* = try fields(arena, tree);
     }
     var resolver: unrun.Resolver = try .init(arena, summaries);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (sources, trees, 0..) |file, *tree, f| {
         var findings: std.ArrayList(Finding) = .empty;
-        try check(arena, tree, &findings, .{ .params = declared, .resolver = &resolver, .file = f });
+        try check(arena, tree, &findings, .{ .params = declared, .fields = structs, .resolver = &resolver, .file = f });
         std.mem.sort(Finding, findings.items, {}, struct {
             fn before(_: void, a: Finding, b: Finding) bool {
                 return a.offset < b.offset;
@@ -856,6 +1188,8 @@ fn expectNarrowsAcross(sources: []const [2][:0]const u8, expected: []const u8) !
                 .index => try out.writer.writeAll("index\n"),
                 .parameter => |p| try out.writer.print("{s}'s {s}: {s}\n", .{ p.function, p.name, p.type }),
                 .argument => |a| try out.writer.print("{s}\n", .{a.callee}),
+                .place => |p| try out.writer.print("{s}: {s}\n", .{ p.name, p.type }),
+                .field => |d| try out.writer.print(".{s}: {s}\n", .{ d.name, d.type }),
             }
         }
     }
@@ -912,6 +1246,127 @@ test "a test's expect is no length: it only compares the operand (#395)" {
         \\fn sliced(hsd: *Decoder, held: u16) !void { try std.testing.expectEqual(held, 5); try hsd.ensure(held + 2); _ = hsd.slice(held); }
     ,
         \\2:98 held + 2 (held u16, overflows at 65534)
+        \\
+    );
+}
+
+test "a narrow sum stored where a wider type is written: a declaration, an assignment, a struct's field (#418)" {
+    try expectNarrows(
+        \\const Base = struct { num: u32, den: u32, inner: Inner = .{ .n = 0 } };
+        \\const Inner = struct { n: usize };
+        \\const State = struct { level: u8 };
+        \\var state: State = .{ .level = 0 };
+        \\const live: *State = &state;
+        \\var count: u16 = 0;
+        \\fn baseOf(bytes: *const [6]u8) Base { return .{ .num = 1 + std.mem.readInt(u16, bytes[0..2], .little), .den = 1 + std.mem.readInt(u32, bytes[2..6], .little) % 100_000 }; }
+        \\fn widened(a: u16) u32 { const sum: u32 = a + 1; return sum; }
+        \\fn named(a: u8) Base { return Base{ .num = a * 2, .den = 1 }; }
+        \\fn maybe(a: u16) ?Base { return .{ .num = a + 1, .den = 1 }; }
+        \\fn failing(a: u16) !Base { return .{ .num = a + 1, .den = 1 }; }
+        \\fn local(a: u16) Base { const b: Base = .{ .num = a + 1, .den = 1 }; return b; }
+        \\fn nested(a: u16) Base { return .{ .num = 1, .den = 1, .inner = .{ .n = a + 1 } }; }
+        \\fn set(b: *Base, a: u16) void { b.num = a + 1; b.* = .{ .num = 2 + a, .den = 1 }; }
+        \\fn assigned(a: u8) usize { var total: usize = 0; total = a + 2 + 1; return total; }
+        \\fn seconds(s: u16) u32 { const ms: u32 = s * 1000; return ms; }
+        \\fn mutable() u32 { var k: u8 = 200; k += 1; const sum: u32 = k + 1; return sum; }
+        \\fn global() u32 { const sum: u32 = count + 1; return sum; }
+        \\fn pointed() u32 { const sum: u32 = live.level + 1; return sum; }
+        \\fn part(a: u16, wide: u32) u32 { const sum: u32 = wide - (a + 1); return sum; }
+        \\fn read(b: []const u8) u32 { const n = std.mem.readInt(u16, b[0..2], .little); const sum: u32 = 2 + n; return sum; }
+        \\extern const limit: u16;
+        \\fn external() u32 { const sum: u32 = limit + 1; return sum; }
+    ,
+        \\7:56 1 + std.mem.readInt(u16, bytes[0..2], .little) (std.mem.readInt(u16, bytes[0..2], .little) u16, overflows at 65535)
+        \\8:43 a + 1 (a u16, overflows at 65535)
+        \\9:44 a * 2 (a u8, overflows at 128)
+        \\10:43 a + 1 (a u16, overflows at 65535)
+        \\11:45 a + 1 (a u16, overflows at 65535)
+        \\12:51 a + 1 (a u16, overflows at 65535)
+        \\13:73 a + 1 (a u16, overflows at 65535)
+        \\14:41 a + 1 (a u16, overflows at 65535)
+        \\14:64 2 + a (a u16, overflows at 65534)
+        \\15:58 a + 2 + 1 (a u8, overflows at 253)
+        \\16:42 s * 1000 (s u16, overflows at 66)
+        \\17:62 k + 1 (k u8, overflows at 255)
+        \\18:36 count + 1 (count u16, overflows at 65535)
+        \\19:37 live.level + 1 (live.level u8, overflows at 255)
+        \\20:59 a + 1 (a u16, overflows at 65535)
+        \\21:97 2 + n (n u16, overflows at 65534)
+        \\23:38 limit + 1 (limit u16, overflows at 65535)
+        \\
+    );
+}
+
+test "not stored wider: no wider, no type written, a signed place, bounded, a cast, known at compile time" {
+    try expectNarrows(
+        \\const Base = struct { num: u32, small: u16, wide: i32 };
+        \\const depth: u8 = 12;
+        \\const Config = struct { depth: u8 };
+        \\const config: Config = .{ .depth = 4 };
+        \\fn same(a: u16) u16 { const sum: u16 = a + 1; return sum; }
+        \\fn sameAssigned(a: u16) u16 { var sum: u16 = 0; sum = a + 1; return sum; }
+        \\fn sameField(a: u16) Base { return .{ .num = 1, .small = a + 1, .wide = 0 }; }
+        \\fn untyped(a: u16) u32 { const sum = a + 1; return sum; }
+        \\fn untypedPlace(a: u16) void { var x = a; x = a + 1; }
+        \\fn signedPlace(a: u16) Base { return .{ .num = 1, .small = 1, .wide = a + 1 }; }
+        \\fn bounded(a: u16) u32 { if (a > 1000) return 0; const sum: u32 = a + 1; return sum; }
+        \\fn cast(bits: u3) usize { const n: usize = @as(u8, bits) + 3; return n; }
+        \\fn constant() u32 { const sum: u32 = depth + 1; return sum; }
+        \\fn constantField() u32 { const sum: u32 = config.depth + 1; return sum; }
+        \\fn generic(comptime eta: u8) usize { const n: usize = 2 * eta; return n; }
+        \\fn literal() u32 { const k: u8 = 200; const sum: u32 = k + 1; return sum; }
+        \\fn wrapping(a: u16) u32 { const sum: u32 = a +% 1; return sum; }
+        \\fn wideOperand(a: u32) u64 { const sum: u64 = a + 1; return sum; }
+        \\fn passed(a: u16) void { take(.{ .num = a + 1, .small = 0, .wide = 0 }); }
+        \\fn take(b: Base) void { _ = b; }
+        \\fn elsewhere(a: u16) other.Base { return .{ .num = a + 1 }; }
+        \\fn returned(a: u16) u32 { return a + 1; }
+        \\fn asCast(a: u16) u32 { return @as(u32, a + 1); }
+    , "");
+}
+
+test "a field of a struct another file checked declares is read there (#418)" {
+    try expectNarrowsAcross(&.{
+        .{
+            "timing.zig",
+            \\pub const Base = struct { num: u32, den: u32, small: u16 };
+            \\
+        },
+        .{
+            "Rate.zig",
+            \\num: u32,
+            \\small: u16,
+            \\
+        },
+        .{
+            "use.zig",
+            \\const timing = @import("timing.zig");
+            \\const Base = @import("timing.zig").Base;
+            \\const Rate = @import("Rate.zig");
+            \\const gone = @import("gone.zig");
+            \\fn through(a: u16) timing.Base { return .{ .num = a + 1, .den = 1, .small = 0 }; }
+            \\fn alias(a: u16) Base { return Base{ .num = 1, .den = a * 2, .small = 0 }; }
+            \\fn fileStruct(a: u16) Rate { return .{ .num = a + 1, .small = 0 }; }
+            \\fn sameWidth(a: u16) Base { return .{ .num = 1, .den = 1, .small = a + 1 }; }
+            \\fn noField(a: u16) Base { return .{ .other = a + 1 }; }
+            \\fn unread(a: u16) gone.Base { return .{ .num = a + 1 }; }
+            \\
+        },
+    },
+        \\use.zig:5:51 a + 1 -> .num: u32
+        \\use.zig:6:55 a * 2 -> .den: u32
+        \\use.zig:7:47 a + 1 -> .num: u32
+        \\
+    );
+}
+
+test "what the function says of one operand is not taken for the next" {
+    try expectNarrows(
+        \\fn two(sub: []const u8, i: u8, j: u8) u8 { _ = @as(usize, j); return sub[j + 1] + sub[i + 1]; }
+        \\fn stores(a: u16, b: u16) u32 { if (a > 9) return 0; const x: u32 = a + 1; const y: u32 = b + 1; return x + y; }
+    ,
+        \\1:74 j + 1 (j u8, overflows at 255)
+        \\2:91 b + 1 (b u16, overflows at 65535)
         \\
     );
 }
