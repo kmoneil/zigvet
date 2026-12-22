@@ -144,3 +144,7 @@ not apply, or one that does not build. A guards file in `test/guards/`
 lists a rule's guards, each a label and the edit that removes it as exact
 lines, `-` for what is there and `+` for what replaces it, so when a guard
 is rewritten its edit fails to apply rather than passing unchecked.
+`zig build test` checks the cheap half of that for every rule at once: a
+guard whose `-` lines are not in the file it names exactly once fails a
+test (`src/guards.zig`), so a change that rewords a guarded line says so
+where it is made, and not at the next run of the script on that rule.

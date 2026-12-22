@@ -828,6 +828,7 @@ test {
     _ = @import("flush.zig");
     _ = @import("freed.zig");
     _ = @import("grow.zig");
+    _ = @import("guards.zig");
     _ = @import("hoard.zig");
     _ = @import("ints.zig");
     _ = @import("positional.zig");
