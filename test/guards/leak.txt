@@ -16,7 +16,7 @@ file src/leak.zig
 +        if (false and try assigns(r.arena, tree, between, name)) return null;
 
 == an empty value holds nothing until its first use
--            between = between[first + 1 ..];
+-            between = between[if (try r.filledBy(between[first], name)) first else first + 1..];
 +            between = between[first..];
 
 == code in a test block
@@ -90,6 +90,10 @@ file src/leak.zig
 == an if taken only when the local is empty, which holds nothing to release (#339)
 -        if (tree.fullIf(parent)) |full| return child == full.ast.then_expr and isEmptyTest(tree, full.ast.cond_expr, name);
 +        if (tree.fullIf(parent)) |full| return child == full.ast.then_expr and false and isEmptyTest(tree, full.ast.cond_expr, name);
+
+== a first use that fills it is a call handed its address, not its value (#437)
+-                if (tree.nodeTag(param) == .address_of and isName(tree, tree.nodeData(param).node, name)) return true;
++                if (isName(tree, stripped(tree, param), name)) return true;
 
 == a field of an empty value set to what makes nothing is not its first use (#339)
 -                if (mentions(tree, later, name) and !setsField(tree, later, name)) break k;
