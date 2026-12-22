@@ -101,7 +101,18 @@ const pointee = types.pointee;
 /// Appends a finding for every escape in `tree`. Everything, findings
 /// included, is allocated with `arena`, which must outlive the findings.
 pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .types = try .init(arena, tree) };
+    return checkWalking(arena, tree, findings, walked_scope);
+}
+
+/// How many bindings in scope a name is looked for among by walking them.
+/// Past it, the file's names are numbered (`Numbered`). A function a
+/// person wrote stays well under it, so only generated code, or a file
+/// made to be slow, pays for the numbering.
+const walked_scope = 128;
+
+/// `check`, with a scope walked for a name up to `walked` bindings.
+fn checkWalking(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding), walked: usize) Allocator.Error!void {
+    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .types = try .init(arena, tree), .walked = walked };
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         if (tree.nodeTag(node) != .fn_decl) continue;
@@ -162,6 +173,10 @@ const Rule = struct {
     /// Every binding in the file; `scope` indexes the ones in scope.
     bindings: std.ArrayList(Binding) = .empty,
     scope: std.ArrayList(u32) = .empty,
+    /// How long a scope is walked for a name, and the file's names
+    /// numbered, once one has grown past that (#423).
+    walked: usize,
+    numbered: ?Numbered = null,
     /// Identifier node to the binding it names. Absent means a
     /// container-level declaration or a primitive, both comptime-known.
     resolved: std.AutoHashMapUnmanaged(Node.Index, u32) = .empty,
@@ -299,7 +314,7 @@ const Rule = struct {
         const proto = tree.fullFnProto(&buffer, proto_node).?;
 
         r.function_name = if (proto.name_token) |t| tree.tokenSlice(t) else "function";
-        r.scope.clearRetainingCapacity();
+        r.leave(0);
         r.sinks.clearRetainingCapacity();
         r.deferred_resets.clearRetainingCapacity();
         r.reported.clearRetainingCapacity();
@@ -566,18 +581,7 @@ const Rule = struct {
             .tagged_union_enum_tag_trailing,
             => {},
 
-            .identifier => {
-                const name = tree.tokenSlice(tree.nodeMainToken(node));
-                var i = r.scope.items.len;
-                while (i > 0) {
-                    i -= 1;
-                    const index = r.scope.items[i];
-                    if (std.mem.eql(u8, r.bindings.items[index].name, name)) {
-                        try r.resolved.put(r.arena, node, index);
-                        return;
-                    }
-                }
-            },
+            .identifier => if (r.bound(tree.tokenSlice(tree.nodeMainToken(node)))) |index| try r.resolved.put(r.arena, node, index),
 
             .local_var_decl, .simple_var_decl, .aligned_var_decl => try r.localDecl(node),
 
@@ -586,7 +590,7 @@ const Rule = struct {
                 try r.blocks.append(r.arena, node);
                 defer _ = r.blocks.pop();
                 try r.walkChildren(node);
-                r.scope.shrinkRetainingCapacity(outer);
+                r.leave(outer);
             },
 
             .if_simple, .@"if" => {
@@ -595,7 +599,7 @@ const Rule = struct {
                 const outer = r.scope.items.len;
                 if (full.payload_token) |t| try r.declareCaptures(t, false, &.{full.ast.cond_expr}, .@"if");
                 try r.walk(full.ast.then_expr);
-                r.scope.shrinkRetainingCapacity(outer);
+                r.leave(outer);
                 try r.walkElse(full.ast.else_expr, full.error_token);
             },
 
@@ -606,7 +610,7 @@ const Rule = struct {
                 if (full.payload_token) |t| try r.declareCaptures(t, full.inline_token != null, &.{full.ast.cond_expr}, .@"while");
                 if (full.ast.cont_expr.unwrap()) |cont| try r.walk(cont);
                 try r.walk(full.ast.then_expr);
-                r.scope.shrinkRetainingCapacity(outer);
+                r.leave(outer);
                 try r.walkElse(full.ast.else_expr, full.error_token);
             },
 
@@ -616,7 +620,7 @@ const Rule = struct {
                 const outer = r.scope.items.len;
                 try r.declareCaptures(full.payload_token, full.inline_token != null, full.ast.inputs, .@"for");
                 try r.walk(full.ast.then_expr);
-                r.scope.shrinkRetainingCapacity(outer);
+                r.leave(outer);
                 if (full.ast.else_expr.unwrap()) |else_expr| try r.walk(else_expr);
             },
 
@@ -626,7 +630,7 @@ const Rule = struct {
                 const outer = r.scope.items.len;
                 if (full.payload_token) |t| try r.declareCaptures(t, full.inline_token != null, &.{}, .other);
                 try r.walk(full.ast.target_expr);
-                r.scope.shrinkRetainingCapacity(outer);
+                r.leave(outer);
             },
 
             .@"catch" => {
@@ -636,7 +640,7 @@ const Rule = struct {
                 const catch_token = tree.nodeMainToken(node);
                 if (tree.tokenTag(catch_token + 1) == .pipe) try r.declareCaptures(catch_token + 2, false, &.{}, .other);
                 try r.walk(rhs);
-                r.scope.shrinkRetainingCapacity(outer);
+                r.leave(outer);
             },
 
             .@"comptime" => {
@@ -680,7 +684,7 @@ const Rule = struct {
         const outer = r.scope.items.len;
         if (error_token) |t| try r.declareCaptures(t, false, &.{}, .other);
         try r.walk(expr);
-        r.scope.shrinkRetainingCapacity(outer);
+        r.leave(outer);
     }
 
     /// Declares the local `node` declares, after walking its initializer,
@@ -751,8 +755,43 @@ const Rule = struct {
         b.is_comptime = b.is_comptime or r.comptime_depth > 0;
         b.depth = @intCast(r.blocks.items.len);
         b.block = if (r.blocks.items.len > 0) r.blocks.items[r.blocks.items.len - 1].toOptional() else .none;
-        try r.scope.append(r.arena, @intCast(r.bindings.items.len));
+        const index: u32 = @intCast(r.bindings.items.len);
+        try r.scope.append(r.arena, index);
         try r.bindings.append(r.arena, b);
+        if (r.numbered) |numbered| return numbered.enter(r.bindings.items, index);
+        if (r.scope.items.len <= r.walked) return;
+        // The scope has outgrown a walk: number the names, and enter what
+        // is in scope, in the order it was declared.
+        const numbered: Numbered = try .init(r.arena, r.tree);
+        for (r.scope.items) |in_scope| numbered.enter(r.bindings.items, in_scope);
+        r.numbered = numbered;
+    }
+
+    /// The binding `name` names: the last declared of that name that is
+    /// in scope.
+    fn bound(r: *const Rule, name: []const u8) ?u32 {
+        if (r.numbered) |numbered| return numbered.inScope(name);
+        var i = r.scope.items.len;
+        while (i > 0) {
+            i -= 1;
+            const index = r.scope.items[i];
+            if (std.mem.eql(u8, r.bindings.items[index].name, name)) return index;
+        }
+        return null;
+    }
+
+    /// Ends the scopes entered since `outer` bindings were in scope: the
+    /// last declared goes first, so that a name gets back the binding it
+    /// had before.
+    fn leave(r: *Rule, outer: usize) void {
+        if (r.numbered) |numbered| {
+            var i = r.scope.items.len;
+            while (i > outer) {
+                i -= 1;
+                numbered.exit(r.bindings.items[r.scope.items[i]]);
+            }
+        }
+        r.scope.shrinkRetainingCapacity(outer);
     }
 
     /// Declares `|a, *b|` starting at the token after the opening `|`.
@@ -2447,8 +2486,82 @@ const Binding = struct {
     /// innermost of them (#278).
     depth: u16 = 0,
     block: Node.OptionalIndex = .none,
+    /// Its name's number and the binding that name had before it, where
+    /// the file's names are numbered (`Numbered`).
+    number: u32 = Numbered.none,
+    hid: u32 = Numbered.none,
 
     const Kind = enum { local, parameter, capture };
+};
+
+/// Every name written in a file, numbered, so that the binding a name has
+/// in scope is found by the name's number and not by walking the scope
+/// (#423): walked, each use of a name in a function of 80,000 locals was
+/// up to 80,000 compares, and the file's time grew with the square of its
+/// length. Made only for a file with a scope past `walked_scope`. The
+/// names are sorted and a number is found by halves: not hashed, since
+/// they are text from outside.
+const Numbered = struct {
+    /// Each name once, sorted: a name's number is its place.
+    names: []const []const u8,
+    /// By number, the binding in scope that last declared the name.
+    latest: []u32,
+
+    const none = std.math.maxInt(u32);
+
+    fn init(arena: Allocator, tree: *const Ast) Allocator.Error!Numbered {
+        var names: std.ArrayList([]const u8) = .empty;
+        for (tree.tokens.items(.tag), 0..) |tag, i| {
+            if (tag == .identifier) try names.append(arena, tree.tokenSlice(@intCast(i)));
+        }
+        std.mem.sortUnstable([]const u8, names.items, {}, struct {
+            fn before(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.before);
+        var kept: usize = 0;
+        for (names.items) |name| {
+            if (kept > 0 and std.mem.eql(u8, names.items[kept - 1], name)) continue;
+            names.items[kept] = name;
+            kept += 1;
+        }
+        const latest = try arena.alloc(u32, kept);
+        @memset(latest, none);
+        return .{ .names = names.items[0..kept], .latest = latest };
+    }
+
+    fn number(n: Numbered, name: []const u8) ?u32 {
+        var low: usize = 0;
+        var high: usize = n.names.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            switch (std.mem.order(u8, n.names[middle], name)) {
+                .lt => low = middle + 1,
+                .gt => high = middle,
+                .eq => return @intCast(middle),
+            }
+        }
+        return null;
+    }
+
+    /// The binding in scope that `name` names.
+    fn inScope(n: Numbered, name: []const u8) ?u32 {
+        const index = n.latest[n.number(name) orelse return null];
+        return if (index == none) null else index;
+    }
+
+    /// Brings binding `index` into scope: its name now names it.
+    fn enter(n: Numbered, bindings: []Binding, index: u32) void {
+        const b = &bindings[index];
+        b.number = n.number(b.name) orelse return;
+        b.hid = n.latest[b.number];
+        n.latest[b.number] = index;
+    }
+
+    /// Takes `b`, the last brought into scope, out of it.
+    fn exit(n: Numbered, b: Binding) void {
+        if (b.number != none) n.latest[b.number] = b.hid;
+    }
 };
 
 /// What declares a capture: a loop, an `if`, or anything else (a `switch`
@@ -2871,14 +2984,28 @@ fn storageOfLocal(tree: *const Ast, type_node: Node.OptionalIndex, init_node: No
 /// Runs the rule over `source` and compares one line per finding,
 /// `line:col what -> function through sink`, in source order.
 fn expectEscapes(source: [:0]const u8, expected: []const u8) !void {
-    const gpa = std.testing.allocator;
+    // Twice: a name found by walking the scope, as in all code but the
+    // longest, and by its number from the first binding on (#423).
+    try expectEscapesWalking(source, expected, walked_scope);
+    try expectEscapesWalking(source, expected, 0);
+}
+
+fn expectEscapesWalking(source: [:0]const u8, expected: []const u8, walked: usize) !void {
+    const found = try escapesWalking(std.testing.allocator, source, walked);
+    defer std.testing.allocator.free(found);
+    try expect.findings(@src(), expected, found);
+}
+
+/// The findings of `source` as `expectEscapes` compares them, with a
+/// scope walked for a name up to `walked` bindings.
+fn escapesWalking(gpa: Allocator, source: [:0]const u8, walked: usize) ![]u8 {
     var tree = try Ast.parse(gpa, source, .{});
     defer tree.deinit(gpa);
     try std.testing.expectEqual(0, tree.errors.len);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try checkWalking(arena_state.allocator(), &tree, &findings, walked);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;
@@ -2901,7 +3028,41 @@ fn expectEscapes(source: [:0]const u8, expected: []const u8) !void {
             try out.writer.print("{d}:{d} {s} -> {s} through {s}\n", .{ loc.line + 1, loc.column + 1, e.what, e.function, e.sink.text() });
         }
     }
-    try expect.findings(@src(), expected, out.written());
+    return out.toOwnedSlice();
+}
+
+test "a scope too long to walk: a name found by its number names what the walk finds (#423)" {
+    const gpa = std.testing.allocator;
+    var source: std.Io.Writer.Allocating = .init(gpa);
+    defer source.deinit();
+    const w = &source.writer;
+    // An escape while the scope is short, 300 locals that take it past
+    // what is walked, a block that declares two of the names again (it
+    // parses, which is all a file must do) and ends, a capture, and
+    // escapes after each. Then a function whose scope starts anew.
+    try w.writeAll("fn long(n: u8, items: []const [4]u8) []const u8 {\n");
+    try w.writeAll("    var first: [4]u8 = .{ n, n, n, n };\n    if (n == 0) return &first;\n");
+    for (0..300) |i| try w.print("    var s{d}: [1]u8 = .{{n}};\n", .{i});
+    try w.writeAll("    {\n        var first: [2]u8 = .{ n, n };\n        var s7: [3]u8 = .{ n, n, n };\n");
+    try w.writeAll("        if (n == 1) return &first;\n        if (n == 2) return &s7;\n    }\n");
+    try w.writeAll("    for (items) |s8| if (n == 3) return &s8;\n");
+    for (0..300) |i| try w.print("    if (n == {d}) return &s{d};\n", .{ i + 4, i });
+    try w.writeAll("    return &first;\n}\n");
+    try w.writeAll("fn short(n: u8) []const u8 { var s0: [1]u8 = .{n}; var first: u8 = n; _ = &first; return &s0; }\n");
+    const text = try source.toOwnedSliceSentinel(0);
+    defer gpa.free(text);
+
+    const walked = try escapesWalking(gpa, text, std.math.maxInt(usize));
+    defer gpa.free(walked);
+    try std.testing.expectEqual(306, std.mem.count(u8, walked, "\n"));
+    try std.testing.expect(std.mem.find(u8, walked, "address of local 's299' -> long through return") != null);
+    // Numbered from the first binding, and from the 129th, in the middle
+    // of the function.
+    for ([_]usize{ 0, walked_scope }) |up_to| {
+        const numbered = try escapesWalking(gpa, text, up_to);
+        defer gpa.free(numbered);
+        try std.testing.expectEqualStrings(walked, numbered);
+    }
 }
 
 test "the measured shapes Zig 0.17.0 compiles without a diagnostic" {
