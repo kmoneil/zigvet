@@ -108,3 +108,62 @@ it. `t.* = undefined;` before the fields does not count as filling it.
 - Uses in a `defer` or `errdefer`.
 
 `std.heap.MemoryPool`'s `create()`, which takes no type, is not followed.
+
+## An array left partly unwritten
+
+The same memory nobody wrote, by another road
+([#435](https://github.com/kmoneil/zigvet/issues/435)): an array made
+`undefined`, handed to a function that fills it a slot at a time and can
+fail before the last, and read where that failure is handled.
+
+```zig
+/// Writes errs[i] for each address tried, and returns at the deadline.
+fn connectAny(errs: []ConnectError, deadline: Deadline) ConnectError!Socket {
+    for (errs, 0..) |*e, i| {
+        if (deadline.passed()) {
+            e.* = error.TimedOut;
+            return error.TimedOut;
+        }
+        e.* = tryAddress(i) catch |err| err;
+    }
+    return errs[errs.len - 1];
+}
+
+pub fn connect(deadline: Deadline) error{CannotConnect}!Socket {
+    var errs: [3]ConnectError = undefined;
+    return connectAny(&errs, deadline) catch {
+        for (errs) |e| log.warn("{t}", .{e});
+        return error.CannotConnect;
+    };
+}
+```
+
+When the deadline passes at the second address, the third slot is as
+`connect` made it. `{t}` of an error value that no error has is
+`@errorName` of it, which no build mode checks: it prints an empty name
+in Debug and in ReleaseSafe (Zig 0.17.1), and a formatter that looks the
+name up can crash on it. A test of the failure in Debug passes.
+
+Have the function that fills write every slot before it returns an
+error, `@memset(errs[i + 1 ..], error.NotTried)`, or return how many it
+wrote and read only those; or give the array a value where it is
+declared.
+
+Reported, at the read: a local array declared `= undefined`, with
+nothing naming it between its declaration and the call, handed as
+`&errs` or `errs[0..n]` to a function that fills that parameter, and
+read in the call's `catch` or `else |err|`. A function fills a parameter
+when it is declared at the top of a file and has a `for` over the
+parameter, or a slice of it, by pointer (`|*e|`), whose body assigns
+through the pointer and can leave with an error: a `try`, or a `return
+error.X`. It is read where it is declared, in this file or in another
+file checked that reaches it through the constants that import it
+(`sys.connectAny(&errs, ...)`), so name the project's directory.
+
+Not reported: an array with a value (`= @splat(...)`); one named before
+the call, which may have filled it; a use in the handler that assigns to
+it, `@memset`s it, or takes its address, which may fill it again; a read
+after the handler, which may have left; a function that fills with no
+way out of its loop but the end; a method, or a function of a file that
+is not checked; and a declaration more than a few hundred tokens above
+the call.

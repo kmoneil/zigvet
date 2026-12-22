@@ -79,6 +79,10 @@ pub const Across = struct {
     /// declare that an initializer may, and how this file's names reach
     /// them.
     parameters: ?narrow.Elsewhere = null,
+    /// For unset: the functions the files declare that fill what a
+    /// parameter points at in a loop an error can leave, and how this
+    /// file's names reach them.
+    fillers: ?unset.Elsewhere = null,
 };
 
 /// Writes `source`'s parse errors or, if it parses, its findings to `out`,
@@ -156,7 +160,7 @@ pub fn findings(arena: Allocator, tree: *const Ast, across: Across) Allocator.Er
     try lenient.check(arena, tree, &all);
     try unclosed.check(arena, tree, &all);
     try stale.check(arena, tree, &all);
-    try unset.check(arena, tree, &all);
+    try unset.check(arena, tree, &all, across.fillers);
     try skipped.check(arena, tree, &all);
     try moot.check(arena, tree, &all);
     try unseen.check(arena, tree, &all);

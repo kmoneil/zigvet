@@ -94,7 +94,7 @@ run every example: the first trips its rule, and the fix reports nothing.
 - hollow: an optional given `@as(T, undefined)` of a pointer, slice or
   error set, or any optional given a bare `undefined`, then unwrapped.
 - unset: a struct from `create` filled field by field, a field with a
-  default never set, which only a struct literal applies.
+  default never set; an undefined array read after a failed fill.
 - nameless: `@tagName`, or a `{t}` that prints with it, on a value of an
   enum left open with `_`, which panics for a value it has no name for.
 - race: a container-level optional holding atomics or a lock, asked
@@ -1096,6 +1096,12 @@ fn make(gpa: std.mem.Allocator, count: u32) !*Thing {
     return t;
 }
 ```
+
+Reported too: an array declared `= undefined`, handed to a function that
+fills it in a loop an error can leave (`for (errs) |*e|` with a `try` or
+a `return error.X`), and read in that call's `catch`. The slots it did
+not reach are undefined. Have it write every slot before it fails, or
+return how many it wrote.
 
 Fill it with a literal in place, which applies every default.
 

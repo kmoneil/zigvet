@@ -642,16 +642,19 @@ pub const Finding = struct {
     };
 
     pub const Unset = struct {
-        /// The local `create` made: `t`.
+        /// The local `create` made: `t`. Or the array made undefined.
         local: []const u8,
         /// The type it made, as written: `Thing`.
-        made: []const u8,
+        made: []const u8 = "",
         /// The first field with a default never set through it, and the
         /// default as written.
-        field: []const u8,
-        default: []const u8,
+        field: []const u8 = "",
+        default: []const u8 = "",
         /// How many more fields with a default are never set.
-        more: usize,
+        more: usize = 0,
+        /// For an array read after the call that was to fill it failed
+        /// (#435): that call's function, as written. Empty otherwise.
+        filler: []const u8 = "",
     };
 
     pub const Moot = struct {
@@ -1051,6 +1054,7 @@ fn writeStale(w: *Writer, s: Finding.Stale) Writer.Error!void {
 /// unset's message: what made the local, the field never set and its
 /// default, and how many more.
 fn writeUnset(w: *Writer, u: Finding.Unset) Writer.Error!void {
+    if (u.filler.len > 0) return w.print("`{s}` is read here after `{s}` failed: it was handed over undefined to be filled, and that function can return an error part way through the loop that fills it, so the slots it did not reach are still undefined", .{ u.local, u.filler });
     try w.print("`{s}` is made by `create({s})` and filled field by field, but `{s}.{s}` is never set: only a struct literal applies its default (`{s}`), so it holds whatever bytes the allocator gave", .{ u.local, u.made, u.local, u.field, u.default });
     if (u.more == 1) try w.writeAll(", as does 1 more field with a default");
     if (u.more > 1) try w.print(", as do {d} more fields with defaults", .{u.more});

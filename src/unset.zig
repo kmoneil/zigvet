@@ -42,6 +42,34 @@
 //! or its address is taken (`&t.list`), or a method is called on it
 //! (`t.map.clear()`), which may set it whole. Uses in a `defer` or
 //! `errdefer` are left out.
+//!
+//! And an array left partly unwritten (#435):
+//!
+//!     var errs: [3]ConnectError = undefined;
+//!     return connectAny(&errs, deadline) catch {
+//!         for (errs) |e| log.warn("{t}", .{e}); // every slot, written or not
+//!         return error.CannotConnect;
+//!     };
+//!
+//! `connectAny` writes a slot for each address it tries and returns at
+//! the deadline, so the slots after it are as the caller made them:
+//! undefined. Where the failure is handled they are read all the same,
+//! and `{t}` of an error value no error has is `@errorName` of it, which
+//! no build mode checks: an empty name in Debug and ReleaseSafe alike,
+//! and a crash in a formatter that looks the name up.
+//!
+//! What fills is a function at the top of a file with a `for` over a
+//! parameter, or a slice of it, by pointer (`|*e|`), whose body assigns
+//! through the pointer and can leave with an error, a `try` or a `return
+//! error.X` (`fillers`). It is read in the file that declares it, and in
+//! another file checked that reaches it through the constants that
+//! import it (`sys.connectAny`). Reported, at the read: a local array
+//! declared `= undefined` in the function, with nothing naming it before
+//! it is handed to such a function, as `&errs` or `errs[0..n]`, in the
+//! place of the parameter filled, and read in that call's `catch` or
+//! `else |err|`. Not a use there that assigns it, `@memset`s it or takes
+//! its address, which may fill it again; not a read after the handler,
+//! which may have left; and not a function that cannot be read.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -53,11 +81,13 @@ const report = @import("report.zig");
 const Finding = report.Finding;
 const types = @import("types.zig");
 const unlock = @import("unlock.zig");
+const unrun = @import("unrun.zig");
 
 /// Appends a finding for every struct made by `create`, filled field by
 /// field and handed on, with a field whose default is never set.
 /// Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding), across: ?Elsewhere) Allocator.Error!void {
+    try unfilled(arena, tree, findings, across);
     // Made at the first `create`, so a file with none pays nothing.
     var t: ?types.Types = null;
     for (0..tree.nodes.len) |i| {
@@ -76,6 +106,255 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
             try local.add(arena, findings, decl.ast.mut_token + 1, made);
         }
     }
+}
+
+/// A function of a file that fills what a parameter points at a slot at
+/// a time, in a loop an error can leave part way (#435).
+pub const Filler = struct {
+    /// The function, one at the top of its file.
+    name: []const u8,
+    /// The parameter it fills, by its place.
+    param: usize,
+
+    fn among(list: []const Filler, name: []const u8, param: usize) bool {
+        for (list) |filler| {
+            if (filler.param == param and std.mem.eql(u8, filler.name, name)) return true;
+        }
+        return false;
+    }
+};
+
+/// The fillers the files checked declare, and how this file's names
+/// reach them.
+pub const Elsewhere = struct {
+    fillers: []const []const Filler,
+    resolver: *unrun.Resolver,
+    file: usize,
+};
+
+/// The functions at the top of `tree` that fill what a parameter points
+/// at so: a `for` over the parameter, or a slice of it, by pointer
+/// (`|*e|`), whose body assigns through the pointer (`e.* = ...`) and
+/// can leave with an error (`try`, `return error.X`) before the last
+/// turn. The names are copied into `arena`: they outlive the tree.
+pub fn fillers(arena: Allocator, tree: *const Ast) Allocator.Error![]const Filler {
+    if (tree.errors.len > 0) return &.{};
+    var found: std.ArrayList(Filler) = .empty;
+    const roots = tree.rootDecls();
+    for (0..tree.nodes.len) |i| {
+        const node: Node.Index = @fromBackingInt(@intCast(i));
+        const loop = tree.fullFor(node) orelse continue;
+        if (!leavesPartWay(tree, loop.ast.then_expr)) continue;
+        const function = functionAround(tree, roots, tree.firstToken(node)) orelse continue;
+        var buffer: [1]Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, function).?;
+        const name = proto.name_token orelse continue;
+        var capture = loop.payload_token;
+        for (loop.ast.inputs) |input| {
+            const by_pointer = tree.tokenTag(capture) == .asterisk;
+            if (by_pointer) capture += 1;
+            defer capture += 2;
+            if (!by_pointer or !assignedThrough(tree, loop.ast.then_expr, tree.tokenSlice(capture))) continue;
+            const param = paramNamed(tree, proto, sliced(tree, input) orelse continue) orelse continue;
+            try found.append(arena, .{ .name = try arena.dupe(u8, tree.tokenSlice(name)), .param = param });
+        }
+    }
+    return found.items;
+}
+
+/// Whether `body`, a loop's, can leave with an error: a `try` in it, or
+/// a `return error.X`.
+fn leavesPartWay(tree: *const Ast, body: Node.Index) bool {
+    var token = tree.firstToken(body);
+    const last = tree.lastToken(body);
+    while (token <= last) : (token += 1) switch (tree.tokenTag(token)) {
+        .keyword_try => return true,
+        .keyword_return => if (token + 2 <= last and tree.tokenTag(token + 1) == .keyword_error and tree.tokenTag(token + 2) == .period) return true,
+        else => {},
+    };
+    return false;
+}
+
+/// Whether `body` assigns through the pointer `capture`: `e.* = ...`.
+fn assignedThrough(tree: *const Ast, body: Node.Index, capture: []const u8) bool {
+    var token = tree.firstToken(body);
+    const last = tree.lastToken(body);
+    while (token + 2 <= last) : (token += 1) {
+        if (tree.tokenTag(token) != .identifier or tree.tokenTag(token + 1) != .period_asterisk or tree.tokenTag(token + 2) != .equal) continue;
+        if (std.mem.eql(u8, tree.tokenSlice(token), capture)) return true;
+    }
+    return false;
+}
+
+/// The function among `roots`, the declarations at the top of the file
+/// in their order, that the token `at` is in.
+fn functionAround(tree: *const Ast, roots: []const Node.Index, at: Ast.TokenIndex) ?Node.Index {
+    var low: usize = 0;
+    var high = roots.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        if (tree.firstToken(roots[mid]) <= at) low = mid + 1 else high = mid;
+    }
+    if (low == 0) return null;
+    const root = roots[low - 1];
+    return if (tree.nodeTag(root) == .fn_decl and tree.lastToken(root) >= at) root else null;
+}
+
+/// The name `node` is, or is a slice of: `errs` of `errs[0..n]`.
+fn sliced(tree: *const Ast, node: Node.Index) ?[]const u8 {
+    var of = node;
+    while (tree.fullSlice(of)) |slice| of = slice.ast.sliced;
+    return if (tree.nodeTag(of) == .identifier) tree.tokenSlice(tree.nodeMainToken(of)) else null;
+}
+
+/// The place of `proto`'s parameter `name` among those it declares.
+fn paramNamed(tree: *const Ast, proto: Ast.full.FnProto, name: []const u8) ?usize {
+    var params = proto.iterate(tree);
+    var index: usize = 0;
+    while (params.next()) |param| : (index += 1) {
+        const token = param.name_token orelse continue;
+        if (std.mem.eql(u8, tree.tokenSlice(token), name)) return index;
+    }
+    return null;
+}
+
+/// How far above the call an array's declaration is looked for.
+const declared_within = 512;
+
+/// Appends a finding for each array made undefined, handed to a function
+/// that can fail part way through filling it (`Filler`), and read where
+/// that failure is handled, in the call's `catch` or its `else |err|`
+/// (#435). The function is one of this file's, or one `across` shows.
+fn unfilled(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding), across: ?Elsewhere) Allocator.Error!void {
+    // The file's own fillers, made at the first array handed over so.
+    var own: ?[]const Filler = null;
+    for (0..tree.nodes.len) |i| {
+        const node: Node.Index = @fromBackingInt(@intCast(i));
+        const handled = handledCall(tree, node) orelse continue;
+        var buffer: [1]Node.Index = undefined;
+        const call = tree.fullCall(&buffer, handled.call) orelse continue;
+        for (call.ast.params, 0..) |param, index| {
+            const name = handedOver(tree, param) orelse continue;
+            if (!madeUndefined(tree, name, tree.firstToken(node))) continue;
+            const read = readIn(tree, handled.handler, name) orelse continue;
+            if (own == null) own = try fillers(arena, tree);
+            if (!try fills(arena, tree, own.?, across, call.ast.fn_expr, index)) continue;
+            const filler = tree.getNodeSource(call.ast.fn_expr);
+            try findings.append(arena, .{
+                .offset = tree.tokenStart(read),
+                .hint = try arena.print("have `{s}` write every slot before it returns an error (`@memset` of the rest), or return how many it wrote and read only those; or give `{s}` a value where it is declared", .{ filler, name }),
+                .detail = .{ .unset = .{ .local = name, .filler = filler } },
+            });
+        }
+    }
+}
+
+/// The call `node` handles the failure of, and what handles it: the left
+/// and right of a `catch`, or the condition of an `if` and its
+/// `else |err|`.
+fn handledCall(tree: *const Ast, node: Node.Index) ?struct { call: Node.Index, handler: Node.Index } {
+    if (tree.nodeTag(node) == .@"catch") {
+        const call, const handler = tree.nodeData(node).node_and_node;
+        return .{ .call = call, .handler = handler };
+    }
+    const full = tree.fullIf(node) orelse return null;
+    if (full.error_token == null) return null;
+    return .{ .call = full.ast.cond_expr, .handler = full.ast.else_expr.unwrap() orelse return null };
+}
+
+/// The local an argument hands a function to write into: `errs` of
+/// `&errs` or of `errs[0..n]`. Not one passed as it is, by value.
+fn handedOver(tree: *const Ast, param: Node.Index) ?[]const u8 {
+    const whole = tree.nodeTag(param) == .address_of;
+    const of = if (whole) tree.nodeData(param).node else param;
+    if (!whole and tree.fullSlice(of) == null) return null;
+    return sliced(tree, of);
+}
+
+/// Whether the local `name` is an array declared `= undefined` above the
+/// token `before`, in the same function, with nothing naming it between:
+/// what names it may have filled it.
+fn madeUndefined(tree: *const Ast, name: []const u8, before: Ast.TokenIndex) bool {
+    var token = before;
+    var left: usize = declared_within;
+    while (token > 1 and left > 0) : (left -= 1) {
+        token -= 1;
+        switch (tree.tokenTag(token)) {
+            .keyword_fn => return false,
+            .identifier => {},
+            else => continue,
+        }
+        if (tree.tokenTag(token - 1) == .period or !std.mem.eql(u8, tree.tokenSlice(token), name)) continue;
+        // The nearest use above the call, if it is not the declaration:
+        // the array has been used since, and may be filled.
+        if (tree.tokenTag(token - 1) != .keyword_var) return false;
+        return declaresUndefined(tree, token, before);
+    }
+    return false;
+}
+
+/// Whether the name at `token`, after a `var`, is declared an array with
+/// no value, `var name: [n]T = undefined;`, and not a slice.
+fn declaresUndefined(tree: *const Ast, token: Ast.TokenIndex, before: Ast.TokenIndex) bool {
+    if (tree.tokenTag(token + 1) != .colon) return false;
+    if (tree.tokenTag(token + 2) != .l_bracket or tree.tokenTag(token + 3) == .r_bracket) return false;
+    var at = token + 3;
+    while (at < before and tree.tokenTag(at) != .equal and tree.tokenTag(at) != .semicolon) at += 1;
+    return tree.tokenTag(at) == .equal and std.mem.eql(u8, tree.tokenSlice(at + 1), "undefined") and tree.tokenTag(at + 2) == .semicolon;
+}
+
+/// Where `handler` first reads the local `name`: a use of it that is not
+/// an assignment to it or to part of it, a `@memset` or `@memcpy` into
+/// it, or its address taken, which hands it to something that may fill
+/// it again.
+fn readIn(tree: *const Ast, handler: Node.Index, name: []const u8) ?Ast.TokenIndex {
+    var token = tree.firstToken(handler);
+    const last = tree.lastToken(handler);
+    while (token <= last) : (token += 1) {
+        if (tree.tokenTag(token) != .identifier or !std.mem.eql(u8, tree.tokenSlice(token), name)) continue;
+        switch (tree.tokenTag(token - 1)) {
+            .period, .ampersand => continue,
+            .l_paren => if (tree.tokenTag(token - 2) == .builtin) {
+                const builtin = tree.tokenSlice(token - 2);
+                if (std.mem.eql(u8, builtin, "@memset") or std.mem.eql(u8, builtin, "@memcpy")) continue;
+            },
+            else => {},
+        }
+        if (!assigned(tree, token, last)) return token;
+    }
+    return null;
+}
+
+/// Whether the name at `token` is assigned to, whole or in part:
+/// `buf = ...`, `buf[0..3].* = ...`, `buf[i] = ...`.
+fn assigned(tree: *const Ast, token: Ast.TokenIndex, last: Ast.TokenIndex) bool {
+    var at = token + 1;
+    var depth: usize = 0;
+    while (at <= last) : (at += 1) switch (tree.tokenTag(at)) {
+        .l_bracket => depth += 1,
+        .r_bracket => {
+            if (depth == 0) return false;
+            depth -= 1;
+        },
+        .period_asterisk => {},
+        .equal => if (depth == 0) return true,
+        else => if (depth == 0) return false,
+    };
+    return false;
+}
+
+/// Whether the function `fn_expr` calls fills its argument `index`: a
+/// function of this file called by its name, or one of another file
+/// checked, reached through the constants that import it
+/// (`sys.connectAny`). One that cannot be read is taken not to.
+fn fills(arena: Allocator, tree: *const Ast, own: []const Filler, across: ?Elsewhere, fn_expr: Node.Index, index: usize) Allocator.Error!bool {
+    if (tree.nodeTag(fn_expr) == .identifier) return Filler.among(own, tree.tokenSlice(tree.nodeMainToken(fn_expr)), index);
+    const e = across orelse return false;
+    const lead = try e.resolver.leadElsewhere(arena, e.file, tree, fn_expr) orelse return false;
+    return switch (lead) {
+        .unchecked => false,
+        .place => |place| place.names.len == 1 and Filler.among(e.fillers[place.file], place.names[0], index),
+    };
 }
 
 /// The type `init` makes with `create(T)` or `alignedCreate(T, ...)`,
@@ -357,12 +636,16 @@ fn expectUnset(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), &tree, &findings, null);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {
         const loc = report.location(source, finding.offset);
         const u = finding.detail.unset;
+        if (u.filler.len > 0) {
+            try out.writer.print("{d}:{d} {s} <- {s}\n", .{ loc.line + 1, loc.column + 1, u.local, u.filler });
+            continue;
+        }
         try out.writer.print("{d}:{d} {s}.{s} = {s}", .{ loc.line + 1, loc.column + 1, u.local, u.field, u.default });
         if (u.more > 0) try out.writer.print(" +{d}", .{u.more});
         try out.writer.writeByte('\n');
@@ -434,4 +717,226 @@ test "not reported: a literal in place, every default set, a default of undefine
         \\fn cleared(gpa: Allocator) !*Maps { const m = try gpa.create(Maps); m.initInPlace(); return m; }
         \\fn labeled(gpa: Allocator) !*Thing { const t = blk: { const made = try gpa.create(Thing); made.gpa = gpa; made.count = 0; break :blk made; }; t.* = .{ .gpa = gpa, .count = 0 }; return t; }
     , "");
+}
+
+/// A function that fills `errs` a slot at a time and leaves at a
+/// deadline, and one that fills `out` with a `try` in the loop.
+const fillers_source =
+    \\const std = @import("std");
+    \\pub const E = error{ Refused, TimedOut };
+    \\pub fn connectAny(errs: []E, passed_at: usize) E!u32 {
+    \\    for (errs, 0..) |*e, i| {
+    \\        if (i == passed_at) {
+    \\            e.* = error.TimedOut;
+    \\            return error.TimedOut;
+    \\        }
+    \\        e.* = error.Refused;
+    \\    }
+    \\    return errs[errs.len - 1];
+    \\}
+    \\pub fn readAll(r: anytype, out: []u32) !void {
+    \\    for (out) |*o| o.* = try r.takeInt(u32, .little);
+    \\}
+    \\
+;
+
+test "an array made undefined, read where the call that was to fill it failed (#435)" {
+    // `{t}` of the slot the deadline left prints an empty name in Debug
+    // and ReleaseSafe alike (Zig 0.17.1): no mode checks it.
+    try expectUnset(fillers_source ++
+        \\pub fn connect(passed_at: usize) error{CannotConnect}!u32 {
+        \\    var errs: [3]E = undefined;
+        \\    return connectAny(&errs, passed_at) catch {
+        \\        for (errs) |e| std.log.warn("{t}", .{e});
+        \\        return error.CannotConnect;
+        \\    };
+        \\}
+        \\fn part(n: usize, passed_at: usize) !u32 {
+        \\    var errs: [8]E = undefined;
+        \\    return connectAny(errs[0..n], passed_at) catch |err| {
+        \\        std.log.warn("{any}", .{errs[0..n]});
+        \\        return err;
+        \\    };
+        \\}
+        \\fn header(r: anytype) [4]u32 {
+        \\    var words: [4]u32 = undefined;
+        \\    if (readAll(r, &words)) |_| {} else |_| return words;
+        \\    return words;
+        \\}
+        \\
+    ,
+        \\19:14 errs <- connectAny
+        \\26:33 errs <- connectAny
+        \\32:52 words <- readAll
+        \\
+    );
+}
+
+test "not reported: an array with a value, one written where the failure is handled, a call that fills nothing part way" {
+    try expectUnset(fillers_source ++
+        \\// Every slot written, with no way out of the loop but its end.
+        \\fn refuseAll(errs: []E) E!u32 {
+        \\    for (errs) |*e| e.* = error.Refused;
+        \\    return error.Refused;
+        \\}
+        \\// A pointer taken to read through: nothing is assigned.
+        \\fn check(items: []Item) !void {
+        \\    for (items) |*item| try item.validate();
+        \\}
+        \\// Filled, but not the second parameter.
+        \\fn copyInto(out: []E, from: []const E) E!void {
+        \\    for (out, from) |*o, f| {
+        \\        if (f == error.TimedOut) return error.TimedOut;
+        \\        o.* = f;
+        \\    }
+        \\}
+        \\// What the slots point at is set, not the slots.
+        \\fn setAll(ptrs: []*u32, r: anytype) !void {
+        \\    for (ptrs) |p| p.* = try r.takeInt(u32, .little);
+        \\}
+        \\fn valued(passed_at: usize) !u32 {
+        \\    var errs: [3]E = @splat(error.Refused);
+        \\    return connectAny(&errs, passed_at) catch |err| {
+        \\        std.log.warn("{any}", .{errs});
+        \\        return err;
+        \\    };
+        \\}
+        \\// Named between its declaration and the call: that may fill it.
+        \\fn filledFirst(passed_at: usize) !u32 {
+        \\    var errs: [3]E = undefined;
+        \\    @memset(&errs, error.Refused);
+        \\    return connectAny(&errs, passed_at) catch |err| {
+        \\        std.log.warn("{any}", .{errs});
+        \\        return err;
+        \\    };
+        \\}
+        \\// Where the failure is handled the array is written, handed on to
+        \\// be filled again, or not named.
+        \\fn refilled(passed_at: usize, r: anytype) !u32 {
+        \\    var errs: [3]E = undefined;
+        \\    const a = connectAny(&errs, passed_at) catch |err| {
+        \\        errs[0] = err;
+        \\        @memset(errs[1..], err);
+        \\        errs = @splat(err);
+        \\        return connectAny(&errs, 0);
+        \\    };
+        \\    var words: [4]u32 = undefined;
+        \\    readAll(r, &words) catch return a;
+        \\    return a + words[0];
+        \\}
+        \\// A function that fills nothing part way, one that is not this
+        \\// file's, and a method.
+        \\fn others(passed_at: usize, items: []Item, pool: anytype) !void {
+        \\    var errs: [3]E = undefined;
+        \\    _ = refuseAll(&errs) catch std.log.warn("{any}", .{errs});
+        \\    var more: [3]E = undefined;
+        \\    _ = far.connectAny(&more, passed_at) catch std.log.warn("{any}", .{more});
+        \\    var third: [3]E = undefined;
+        \\    _ = pool.connectAny(&third, passed_at) catch std.log.warn("{any}", .{third});
+        \\    check(items) catch {};
+        \\    var made: [2]Item = undefined;
+        \\    check(&made) catch std.log.warn("{any}", .{made});
+        \\    var ptrs: [2]*u32 = undefined;
+        \\    setAll(&ptrs, pool) catch std.log.warn("{any}", .{ptrs});
+        \\}
+        \\// Handed over in the place of a parameter that is not filled, as
+        \\// it is and not by its address, and as a slice with no memory.
+        \\fn places(passed_at: usize) !void {
+        \\    var from: [3]E = undefined;
+        \\    var out: [3]E = @splat(error.Refused);
+        \\    copyInto(&out, &from) catch std.log.warn("{any}", .{from});
+        \\    var whole: [3]E = undefined;
+        \\    _ = connectAny(whole, passed_at) catch std.log.warn("{any}", .{whole});
+        \\    var none: []E = undefined;
+        \\    _ = connectAny(none[0..], passed_at) catch std.log.warn("{any}", .{none});
+        \\}
+        \\// Declared outside the function: not looked for.
+        \\var table: [3]E = undefined;
+        \\fn shared(passed_at: usize) !u32 {
+        \\    return connectAny(&table, passed_at) catch |err| {
+        \\        std.log.warn("{any}", .{table});
+        \\        return err;
+        \\    };
+        \\}
+        \\
+    , "");
+}
+
+test "an array's declaration is looked for a number of tokens above the call" {
+    const gpa = std.testing.allocator;
+    var source: std.Io.Writer.Allocating = .init(gpa);
+    defer source.deinit();
+    try source.writer.writeAll(fillers_source);
+    try source.writer.writeAll("fn far(passed_at: usize) !u32 {\n    var errs: [3]E = undefined;\n");
+    for (0..declared_within / 4) |_| try source.writer.writeAll("    _ = passed_at;\n");
+    try source.writer.writeAll("    return connectAny(&errs, passed_at) catch |err| {\n        std.log.warn(\"{any}\", .{errs});\n        return err;\n    };\n}\n");
+    const text = try gpa.dupeSentinel(u8, source.written(), 0);
+    defer gpa.free(text);
+    try expectUnset(text, "");
+}
+
+/// Runs the rule over `sources`, each a path and its source, checked
+/// together as one run checks them, and compares one line per finding,
+/// `path:line:col local <- filler`.
+fn expectUnfilledAcross(sources: []const [2][:0]const u8, expected: []const u8) !void {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const trees = try arena.alloc(Ast, sources.len);
+    const summaries = try arena.alloc(unrun.Summary, sources.len);
+    const filling = try arena.alloc([]const Filler, sources.len);
+    var parsed: usize = 0;
+    defer for (trees[0..parsed]) |*tree| tree.deinit(gpa);
+    for (sources, trees, summaries, filling) |file, *tree, *summary, *found| {
+        tree.* = try Ast.parse(gpa, file[1], .{});
+        parsed += 1;
+        try std.testing.expectEqual(0, tree.errors.len);
+        summary.* = try unrun.summarize(gpa, arena, try std.Io.Dir.path.resolveAlloc(arena, &.{file[0]}), tree);
+        found.* = try fillers(arena, tree);
+    }
+    var resolver: unrun.Resolver = try .init(arena, summaries);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for (sources, trees, 0..) |file, *tree, f| {
+        var findings: std.ArrayList(Finding) = .empty;
+        try check(arena, tree, &findings, .{ .fillers = filling, .resolver = &resolver, .file = f });
+        for (findings.items) |finding| {
+            const loc = report.location(file[1], finding.offset);
+            const u = finding.detail.unset;
+            try out.writer.print("{s}:{d}:{d} {s} <- {s}\n", .{ file[0], loc.line + 1, loc.column + 1, u.local, u.filler });
+        }
+    }
+    try expect.findings(@src(), expected, out.written());
+}
+
+test "a function another file checked declares is read there, and one a file not checked declares is left (#435)" {
+    try expectUnfilledAcross(&.{
+        .{ "runtime/sys.zig", fillers_source },
+        .{
+            "db/postgres.zig",
+            \\const std = @import("std");
+            \\const sys = @import("../runtime/sys.zig");
+            \\const far = @import("../vendor/far.zig");
+            \\pub fn open(passed_at: usize, r: anytype) !u32 {
+            \\    var errs: [3]sys.E = undefined;
+            \\    const fd = sys.connectAny(&errs, passed_at) catch {
+            \\        std.log.warn("cannot connect: {any}", .{errs[0..2]});
+            \\        return error.CannotOpen;
+            \\    };
+            \\    // Not the parameter it fills, and a function it does not have.
+            \\    var words: [4]u32 = undefined;
+            \\    sys.readAll(&words, r) catch std.log.warn("{any}", .{words});
+            \\    sys.close(&words) catch std.log.warn("{any}", .{words});
+            \\    // A file that is not among those checked.
+            \\    var more: [3]sys.E = undefined;
+            \\    _ = far.connectAny(&more, passed_at) catch std.log.warn("{any}", .{more});
+            \\    return fd;
+            \\}
+            \\
+        },
+    },
+        \\db/postgres.zig:7:49 errs <- sys.connectAny
+        \\
+    );
 }
