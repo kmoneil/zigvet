@@ -85,8 +85,9 @@ can the same version built elsewhere. Homebrew's Zig, built against its own
 LLVM, writes `Linker: Homebrew LLD` into the two Linux binaries where the
 release has `Linker: LLD`, so those two say FAILED while the macOS and
 Windows ones match (`strings -a zigvet-linux-arm64 | grep Linker:` shows
-which). CI builds every change on Linux and on macOS and compares them. To
-check one yourself:
+which). CI builds every change on two hosts and compares them: x86-64 Linux
+and arm64 Linux for now, macOS being left out while GitHub is short of
+runners for it. To check one yourself:
 
 ```sh
 git clone --depth 1 --branch <tag> https://github.com/kmoneil/zigvet && cd zigvet
