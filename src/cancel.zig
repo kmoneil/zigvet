@@ -18,7 +18,12 @@
 //! cancels.
 //!
 //! An Io call is known by name: one passed `io` or a field named `io`
-//! (`self.io`), or called on one (`io.sleep(...)`). Or by its receiver's
+//! (`self.io`), or called on one (`io.sleep(...)`). The Io may ride inside
+//! an argument (#426): a struct literal's field (`.{ .io = io }`), or what
+//! a helper given one returns (`options(io, host)`). Or by what it is
+//! declared to return: a function of the file's own whose error set, as
+//! written, names error.Canceled (`InitError!Client` with
+//! `const InitError = error{...} || Io.Cancelable;`). Or by its receiver's
 //! type: a method of std.http.Client that uses the `io` the client holds
 //! (`fetch`, `request`, the `connect...` ones and `initDefaultProxies`),
 //! on a value the file declares as a `std.http.Client` or a pointer to
@@ -240,6 +245,8 @@ const Rule = struct {
     findings: *std.ArrayList(Finding),
     /// The file's types, for the calls that need them: `fileTypes`.
     types: ?Types = null,
+    /// Whether the file writes `Cancel` anywhere: `returnsCanceled`.
+    writes_cancel: ?bool = null,
 
     /// Reports every Io call whose handler returns another error in place
     /// of whatever the call returned: a wait in any function, and any other
@@ -304,9 +311,12 @@ const Rule = struct {
     }
 
     /// The callee of `node` if it is an Io call: one `ioCallee` knows by
-    /// name, or a method of std.http.Client that uses the `io` the client
-    /// holds, on a value the file declares as one (`client: *std.http.Client`),
-    /// which is passed no `io` (#304).
+    /// name; a function of the file's own whose error set, as written,
+    /// names error.Canceled, whose Io rides inside an argument, a struct
+    /// literal's field or what a helper returns (#426); or a method of
+    /// std.http.Client that uses the `io` the client holds, on a value the
+    /// file declares as one (`client: *std.http.Client`), which is passed
+    /// no `io` (#304).
     fn ioCall(r: *Rule, node: Node.Index) Allocator.Error!?Node.Index {
         const tree = r.tree;
         if (ioCallee(tree, node)) |callee| return callee;
@@ -314,12 +324,29 @@ const Rule = struct {
         while (tree.nodeTag(made) == .grouped_expression) made = tree.nodeData(made).node_and_token[0];
         var buffer: [1]Node.Index = undefined;
         const callee = (tree.fullCall(&buffer, made) orelse return null).ast.fn_expr;
+        if (try r.returnsCanceled(callee)) return callee;
         if (tree.nodeTag(callee) != .field_access) return null;
         const receiver, const name = tree.nodeData(callee).node_and_token;
         if (!client_calls.has(tree.tokenSlice(name))) return null;
         const t = try r.fileTypes();
         const written = t.typeOf(receiver, 0) orelse return null;
         return if (namesStd(t, types.pointee(tree, written) orelse written, &.{ "std", "http", "Client" }, 0)) callee else null;
+    }
+
+    /// Whether `callee` names a function of the file's own whose error set,
+    /// as written, names error.Canceled (#426): the call can return it
+    /// whether or not an `io` is among its arguments. Never `cancel` or
+    /// `await`, as in `ioCallee`. Asked only of a file that writes
+    /// `Cancel` somewhere, since most do not, and need no types made.
+    fn returnsCanceled(r: *Rule, callee: Node.Index) Allocator.Error!bool {
+        const tree = r.tree;
+        if (r.writes_cancel == null) r.writes_cancel = std.mem.find(u8, tree.source, "Cancel") != null;
+        if (!r.writes_cancel.?) return false;
+        const name = calleeName(tree, callee) orelse return false;
+        if (std.mem.eql(u8, name, "cancel") or std.mem.eql(u8, name, "await")) return false;
+        const t = try r.fileTypes();
+        const fn_decl, _ = t.callee(callee) orelse return false;
+        return holdsCanceled(t, errorSetOf(tree, fn_decl) orelse return false, 0);
     }
 
     /// The file's types, made the first time they are asked for.
@@ -589,7 +616,8 @@ const Rule = struct {
 };
 
 /// The callee of `node` if it is an Io call: passed `io` or a field named
-/// `io`, or called on one. Never `cancel` or `await`.
+/// `io`, alone or inside an argument (`carriesIo`), or called on one.
+/// Never `cancel` or `await`.
 fn ioCallee(tree: *const Ast, node: Node.Index) ?Node.Index {
     if (tree.nodeTag(node) == .grouped_expression) return ioCallee(tree, tree.nodeData(node).node_and_token[0]);
     var buffer: [1]Node.Index = undefined;
@@ -600,8 +628,25 @@ fn ioCallee(tree: *const Ast, node: Node.Index) ?Node.Index {
         if (std.mem.eql(u8, tree.tokenSlice(name), "cancel") or std.mem.eql(u8, tree.tokenSlice(name), "await")) return null;
         if (namesIo(tree, receiver)) return callee;
     }
-    for (call.ast.params) |param| if (namesIo(tree, param)) return callee;
+    for (call.ast.params) |param| if (carriesIo(tree, param)) return callee;
     return null;
+}
+
+/// Whether the argument `node` is an Io or carries one into the call
+/// (#426): `io` or `self.io` itself, a struct literal with one for a
+/// field (`.{ .io = io, .host = host }`), or what a call given one returns
+/// (`options(io, host)`), a helper that builds such a struct.
+fn carriesIo(tree: *const Ast, node: Node.Index) bool {
+    if (namesIo(tree, node)) return true;
+    var fields: [2]Node.Index = undefined;
+    if (tree.fullStructInit(&fields, node)) |init| {
+        for (init.ast.fields) |value| if (namesIo(tree, value)) return true;
+        return false;
+    }
+    var buffer: [1]Node.Index = undefined;
+    const helper = tree.fullCall(&buffer, node) orelse return false;
+    for (helper.ast.params) |param| if (namesIo(tree, param)) return true;
+    return false;
 }
 
 fn isWait(name: []const u8) bool {
@@ -672,13 +717,50 @@ fn promisedSet(t: Types, node: Node.Index) ?[]const u8 {
 /// The error set `fn_decl` is declared to return, as written, when it is
 /// written out without error.Canceled, as `promisedSet` reads it.
 fn writtenSet(t: Types, fn_decl: Node.Index) ?[]const u8 {
-    const tree = t.tree;
+    const written = errorSetOf(t.tree, fn_decl) orelse return null;
+    return if (withoutCanceled(t, written, 0)) t.tree.getNodeSource(written) else null;
+}
+
+/// The error set `fn_decl` is declared to return, as written: `E` of
+/// `E!T`. Null for an inferred set (`!T`) and for no error at all.
+fn errorSetOf(tree: *const Ast, fn_decl: Node.Index) ?Node.Index {
     var buffer: [1]Node.Index = undefined;
     const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
     const return_type = proto.ast.return_type.unwrap() orelse return null;
     if (tree.nodeTag(return_type) != .error_union) return null;
-    const written = tree.nodeData(return_type).node_and_node[0];
-    return if (withoutCanceled(t, written, 0)) tree.getNodeSource(written) else null;
+    return tree.nodeData(return_type).node_and_node[0];
+}
+
+/// Whether `set`, an error set as written, names error.Canceled: in an
+/// `error{...}`, as std's `Io.Cancelable`, by a name the file declares as
+/// either (`InitError`, `Client.InitError`), or in a part of a merge
+/// (`error{ TlsAlert, EndOfStream } || Io.Cancelable`).
+fn holdsCanceled(t: Types, set: Node.Index, depth: u8) bool {
+    const tree = t.tree;
+    if (depth > 8) return false;
+    switch (tree.nodeTag(set)) {
+        .grouped_expression => return holdsCanceled(t, tree.nodeData(set).node_and_token[0], depth + 1),
+        .error_set_decl => {
+            for (tree.firstToken(set)..tree.lastToken(set) + 1) |token| {
+                if (std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "Canceled")) return true;
+            }
+            return false;
+        },
+        .merge_error_sets => {
+            const lhs, const rhs = tree.nodeData(set).node_and_node;
+            return holdsCanceled(t, lhs, depth + 1) or holdsCanceled(t, rhs, depth + 1);
+        },
+        .identifier => return holdsCanceled(t, declaredValue(t, set) orelse return false, depth + 1),
+        .field_access => {
+            if (namesStd(t, set, &.{ "std", "Io", "Cancelable" }, 0)) return true;
+            // A set a type of the file declares: `Client.InitError`.
+            const of, const name = tree.nodeData(set).node_and_token;
+            const container = t.containerOf(of, 0) orelse return false;
+            const decl = t.member(container, .variable, tree.tokenSlice(name)) orelse return false;
+            return holdsCanceled(t, tree.fullVarDecl(decl).?.ast.init_node.unwrap() orelse return false, depth + 1);
+        },
+        else => return false,
+    }
 }
 
 /// Whether `set`, an error set as written, is known whole and holds no
@@ -1203,6 +1285,64 @@ test "not reported: a merge with a part that may hold Canceled: from elsewhere, 
         \\const Round = Around || error{Missing};
         \\const Around = Round;
         \\fn round(io: Io, dir: Io.Dir) Round!Io.File { return dir.openFile(io, "a", .{}) catch return error.Missing; }
+    , "");
+}
+
+test "an Io inside an argument, a struct literal or a helper's result, and a callee declared to return Canceled (#426)" {
+    try expectDropped(
+        \\const std = @import("std");
+        \\const Io = std.Io;
+        \\const Client = struct { const Options = struct { io: Io, host: []const u8 }; const InitError = error{ TlsAlert, EndOfStream } || Io.Cancelable; fn init(o: Options) InitError!Client { try o.io.checkCancel(); return .{}; } };
+        \\fn options(io: Io, host: []const u8) Client.Options { return .{ .io = io, .host = host }; }
+        \\pub fn inLiteral(io: Io, host: []const u8) error{TlsFailed}!Client { return Client.init(.{ .io = io, .host = host }) catch return error.TlsFailed; }
+        \\pub fn inHelper(io: Io, host: []const u8) error{TlsFailed}!Client { return Client.init(options(io, host)) catch |err| { log(err); return error.TlsFailed; }; }
+        // Declared to return Canceled, by a name, a type's name or in the signature, with no Io in sight.
+        \\pub fn held(c: *Conn) error{TlsFailed}!Client { return Client.init(c.options) catch return error.TlsFailed; }
+        \\fn shake(c: *Conn) Client.InitError!void { _ = c; }
+        \\pub fn byType(c: *Conn) error{Down}!void { return shake(c) catch return error.Down; }
+        \\fn listed(c: *Conn) error{ Canceled, Refused }!void { _ = c; }
+        \\pub fn byList(c: *Conn) error{Down}!void { return listed(c) catch return error.Down; }
+        // A callee nothing shows: a struct with an Io among its fields, a helper given one.
+        \\pub fn other(s: *Server, host: []const u8) error{Down}!void { tls.connect(.{ .host = host, .io = s.io }) catch return error.Down; }
+        \\pub fn built(s: *Server, host: []const u8) error{Down}!void { tls.connect(s.options(s.io, host)) catch return error.Down; }
+        // Dropped in a task's loop, as a call passed `io` is.
+        \\fn worker(c: *Conn) void { while (true) { shake(c) catch {}; } }
+        \\fn start(io: Io, c: *Conn) void { _ = io.concurrent(worker, .{c}) catch return; }
+    ,
+        \\5:118 Client.init mapped: return error.TlsFailed
+        \\6:107 Client.init mapped: return error.TlsFailed
+        \\7:79 Client.init mapped: return error.TlsFailed
+        \\9:60 shake mapped: return error.Down
+        \\11:61 listed mapped: return error.Down
+        \\12:106 tls.connect mapped: return error.Down
+        \\13:98 tls.connect mapped: return error.Down
+        \\14:52 shake catch {}
+        \\
+    );
+}
+
+test "not reported: no Io in the argument, a helper given none, two calls deep, or a callee with no Canceled written (#426)" {
+    try expectDropped(
+        \\const std = @import("std");
+        \\const Io = std.Io;
+        // A callee of the file's own whose set, written out, has no Canceled (#295), whatever rides in its argument.
+        \\fn dial(o: Options) error{Refused}!void { _ = o; }
+        \\pub fn a(io: Io) error{Down}!void { dial(.{ .io = io }) catch return error.Down; }
+        // A struct with no Io, a helper given none, and an Io two calls deep.
+        \\pub fn b(host: []const u8) error{Down}!void { tls.connect(.{ .host = host }) catch return error.Down; }
+        \\pub fn c(host: []const u8) error{Down}!void { tls.connect(options(host)) catch return error.Down; }
+        \\pub fn d(io: Io, host: []const u8) error{Down}!void { tls.connect(wrap(options(io, host))) catch return error.Down; }
+        // A set inferred shows nothing, and `cancel` and `await` are the task's own result.
+        \\fn inferred(c: *Conn) !void { _ = c; }
+        \\pub fn e(c: *Conn) error{Down}!void { inferred(c) catch return error.Down; }
+        \\const Job = struct { fn cancel(j: *Job) Io.Cancelable!void { _ = j; } fn await(j: *Job) Io.Cancelable!void { _ = j; } };
+        \\pub fn f(j: *Job) error{Down}!void { j.cancel() catch return error.Down; j.await() catch return error.Down; }
+        // A Cancelable that is not std's, and the function's own set inferred.
+        \\const Mine = struct { const Cancelable = error{Stopped}; };
+        \\fn mine(c: *Conn) Mine.Cancelable!void { _ = c; }
+        \\pub fn g(c: *Conn) error{Down}!void { mine(c) catch return error.Down; }
+        \\fn shake(c: *Conn) Io.Cancelable!void { _ = c; }
+        \\pub fn h(c: *Conn) !void { shake(c) catch return error.Down; }
     , "");
 }
 

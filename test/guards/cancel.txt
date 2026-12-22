@@ -29,6 +29,26 @@ file src/cancel.zig
 +        .field_access => return namesStd(t, set, &.{ "std", "mem", "Allocator", "Error" }, 0),
 +        else => return true,
 
+== an Io in a struct literal only when a field's value is one (#426)
+-        for (init.ast.fields) |value| if (namesIo(tree, value)) return true;
++        for (init.ast.fields) |value| if (true or namesIo(tree, value)) return true;
+
+== an Io in a helper's result only when the helper is given one, one call deep (#426)
+-    for (helper.ast.params) |param| if (namesIo(tree, param)) return true;
++    for (helper.ast.params) |param| if (true or namesIo(tree, param)) return true;
+
+== a callee of the file's own only when its written set names Canceled (#426)
+-        return holdsCanceled(t, errorSetOf(tree, fn_decl) orelse return false, 0);
++        return errorSetOf(tree, fn_decl) == null or true;
+
+== never a cancel or an await of the file's own (#426)
+-        if (std.mem.eql(u8, name, "cancel") or std.mem.eql(u8, name, "await")) return false;
++        if (false and (std.mem.eql(u8, name, "cancel") or std.mem.eql(u8, name, "await"))) return false;
+
+== a Cancelable only std's (#426)
+-            if (namesStd(t, set, &.{ "std", "Io", "Cancelable" }, 0)) return true;
++            if (true or namesStd(t, set, &.{ "std", "Io", "Cancelable" }, 0)) return true;
+
 == a merge is known whole only when its first part is (#425)
 -            return withoutCanceled(t, lhs, depth + 1) and withoutCanceled(t, rhs, depth + 1);
 +            return (true or withoutCanceled(t, lhs, depth + 1)) and withoutCanceled(t, rhs, depth + 1);
