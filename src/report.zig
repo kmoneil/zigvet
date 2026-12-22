@@ -755,14 +755,43 @@ pub const Finding = struct {
 /// Where byte `offset` of `source` is, counted as `Ast.tokenLocation`
 /// counts: lines and columns from 0, a column a byte.
 pub fn location(source: []const u8, offset: usize) Ast.Location {
-    const line_start = if (std.mem.findScalarLast(u8, source[0..offset], '\n')) |i| i + 1 else 0;
-    return .{
-        .line = std.mem.count(u8, source[0..line_start], "\n"),
-        .column = offset - line_start,
-        .line_start = line_start,
-        .line_end = std.mem.findScalarPos(u8, source, offset, '\n') orelse source.len,
-    };
+    var from_the_top: Locator = .{ .source = source };
+    return from_the_top.at(offset);
 }
+
+/// Where byte `offset` of `source` starts its line.
+pub fn lineStart(source: []const u8, offset: usize) usize {
+    return if (std.mem.findScalarLast(u8, source[0..offset], '\n')) |i| i + 1 else 0;
+}
+
+/// `location` for one place after another of a file: each is counted on
+/// from the line of the one before, so the findings of a file, in source
+/// order, cost one reading of the file and not one each (#420). A place
+/// before the last is counted again from the top.
+pub const Locator = struct {
+    source: []const u8,
+    /// The line last asked for, counted from 0, and where it starts.
+    line: usize = 0,
+    line_start: usize = 0,
+    /// Where that line ends; null before any is asked for.
+    line_end: ?usize = null,
+
+    pub fn at(l: *Locator, offset: usize) Ast.Location {
+        const source = l.source;
+        if (offset < l.line_start) l.* = .{ .source = source };
+        const end = l.line_end orelse std.mem.findScalarPos(u8, source, l.line_start, '\n') orelse source.len;
+        l.line_end = end;
+        if (offset > end) {
+            // On a later line. What lies between starts with the newline
+            // that ends this one.
+            const between = source[end..offset];
+            l.line += std.mem.count(u8, between, "\n");
+            l.line_start = end + (std.mem.findScalarLast(u8, between, '\n') orelse 0) + 1;
+            l.line_end = std.mem.findScalarPos(u8, source, offset, '\n') orelse source.len;
+        }
+        return .{ .line = l.line, .column = offset - l.line_start, .line_start = l.line_start, .line_end = l.line_end.? };
+    }
+};
 
 /// Every rule's name, for a message that lists them.
 const rule_names = names: {
@@ -1404,6 +1433,34 @@ test "location: counted as Ast.tokenLocation counts" {
         const token: Ast.TokenIndex = @intCast(i);
         try std.testing.expectEqual(tree.tokenLocation(0, token), location(source, tree.tokenStart(token)));
     }
+}
+
+test "Locator: a place counted on from the last is where it is counted from the top" {
+    const source = "fn f() []const u8 {\n\treturn &.{g()};\n}\n\n\nconst a = 1;\r\nconst b = 2;";
+    const fromTheTop = struct {
+        fn at(text: []const u8, offset: usize) Ast.Location {
+            const line_start = if (std.mem.findScalarLast(u8, text[0..offset], '\n')) |i| i + 1 else 0;
+            return .{
+                .line = std.mem.count(u8, text[0..line_start], "\n"),
+                .column = offset - line_start,
+                .line_start = line_start,
+                .line_end = std.mem.findScalarPos(u8, text, offset, '\n') orelse text.len,
+            };
+        }
+    }.at;
+    // Every place in turn, then by strides that skip lines, then back.
+    for ([_]usize{ 1, 3, 17, 40 }) |stride| {
+        var where: Locator = .{ .source = source };
+        var offset: usize = 0;
+        while (offset <= source.len) : (offset += stride) {
+            try std.testing.expectEqual(fromTheTop(source, offset), where.at(offset));
+            try std.testing.expectEqual(fromTheTop(source, offset), where.at(offset));
+        }
+        offset = source.len;
+        while (offset >= stride) : (offset -= stride) try std.testing.expectEqual(fromTheTop(source, offset), where.at(offset));
+    }
+    var empty: Locator = .{ .source = "" };
+    try std.testing.expectEqual(fromTheTop("", 0), empty.at(0));
 }
 
 test "Tally: nothing, one, and several kinds in the rules' order" {

@@ -98,7 +98,9 @@ pub fn vetSource(gpa: Allocator, path: []const u8, source: [:0]const u8, across:
     defer arena_state.deinit();
 
     const kept = try findings(arena_state.allocator(), &tree, across);
-    for (kept) |finding| try out.finding(path, report.location(source, finding.offset), finding);
+    // In source order, so each is counted on from the one before.
+    var where: report.Locator = .{ .source = source };
+    for (kept) |finding| try out.finding(path, where.at(finding.offset), finding);
     return kept.len;
 }
 
@@ -171,7 +173,7 @@ fn keep(arena: Allocator, source: []const u8, all: []const Finding) Allocator.Er
     var kept: std.ArrayList(Finding) = .empty;
     for (all) |finding| {
         if (finding.rule()) |rule| {
-            const line_start = report.location(source, finding.offset).line_start;
+            const line_start = report.lineStart(source, finding.offset);
             if (allow.covering(source, line_start, rule)) |start| {
                 for (comments, used) |comment, *u| {
                     if (comment.start == start) u.* = true;
