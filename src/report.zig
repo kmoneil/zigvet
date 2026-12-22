@@ -393,6 +393,13 @@ pub const Finding = struct {
             parameter: struct { function: []const u8, name: []const u8, type: []const u8, use: []const u8 },
             /// An argument of a call the file does not declare: `hsd.ensure`.
             argument: struct { callee: []const u8, use: []const u8 },
+            /// A place declared wider that the sum is stored in: `sum` and
+            /// `u32` for `const sum: u32 = a + 1;`, `self.num` for an
+            /// assignment to a field declared `u32`.
+            place: struct { name: []const u8, type: []const u8 },
+            /// A field declared wider that a struct initializer gives the
+            /// sum: `num` and `u32` for `.num = 1 + n` with `num: u32`.
+            field: struct { name: []const u8, type: []const u8 },
         };
     };
 
@@ -1120,6 +1127,8 @@ fn writeNarrow(w: *Writer, n: Finding.Narrow) Writer.Error!void {
         .index => try w.writeAll("before it is widened to the `usize` the index takes"),
         .parameter => |p| try w.print("before it is widened to the `{s}` that `{s}`'s `{s}` takes; the function takes `{s}` for a length or an offset in `{s}`", .{ p.type, p.function, p.name, n.operand, p.use }),
         .argument => |a| try w.print("before it is passed to `{s}`; the function takes `{s}` for a length or an offset in `{s}`", .{ a.callee, n.operand, a.use }),
+        .place => |p| try w.print("before it is widened to the `{s}` `{s}` is declared with", .{ p.type, p.name }),
+        .field => |f| try w.print("before it is widened to the `{s}` the field `{s}` is declared with", .{ f.type, f.name }),
     }
 }
 

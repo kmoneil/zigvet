@@ -74,8 +74,9 @@ pub const Across = struct {
     /// them.
     takers: ?orphan.Elsewhere = null,
     /// For narrow: the parameters the files' functions declare that a
-    /// call in this one may widen a sum to, and how this file's names
-    /// reach them.
+    /// call in this one may widen a sum to, the fields their structs
+    /// declare that an initializer may, and how this file's names reach
+    /// them.
     parameters: ?narrow.Elsewhere = null,
 };
 

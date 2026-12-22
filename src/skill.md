@@ -102,8 +102,8 @@ and the fix reports nothing.
   whether it is null by value.
 - wrap: a test for unsigned wraparound after a plain `+`, which panics
   rather than wraps.
-- narrow: a `u8` or `u16` offset plus a constant as an index or a
-  `usize` argument, computed in the narrow type before it is widened.
+- narrow: a `u8` or `u16` plus a constant as an index, a `usize`
+  argument or a wider place's value, computed narrow, then widened.
 - counter: a `u8` or `u16` counter stepped while it is less than the
   `.len` of the slice it walks.
 - remainder: a remainder by hand, `x - @divFloor(x, d) * d`, whose
@@ -1231,6 +1231,11 @@ pub fn tagged(sub: []const u8, offset: u16) ?u32 {
 The same holds for a sum passed to a call that takes a `usize`, such as
 `hsd.ensure(len + 2 + 1)` with `len` a `u8` read off the wire, which
 overflows from 253, where the function also takes `len` for a length.
+And for one stored where a wider type is written: `const sum: u32 = a +
+1;` with `a: u16`, an assignment to a field declared `u32`, or
+`.num = 1 + std.mem.readInt(u16, ...)` in a struct initializer with
+`num: u32`. It overflows at 0xFFFF, the one value the wider place was
+written to hold.
 
 Widen before the arithmetic, `@as(usize, offset) + 4`, or take the offset
 as a `usize`, so no sum of it is computed narrow.

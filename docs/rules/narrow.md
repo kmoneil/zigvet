@@ -6,7 +6,8 @@ parent: Rules
 # narrow
 
 A narrow unsigned integer plus or times a constant, as a slice's bound,
-an index or a call's argument, computed in its own narrow type.
+an index or a call's argument, or stored where a wider type is written,
+computed in its own narrow type.
 
 ```zig
 /// The u32 at offset in sub, when the u16 at offset + 4 is 0x8000.
@@ -43,6 +44,26 @@ and in ReleaseFast a check of 0 to 2 bytes that passes, after which
 authenticated, so any server, or anyone in its path, can send it
 ([#368](https://github.com/kmoneil/zigvet/issues/368)).
 
+And so is a sum stored where a wider type is written
+([#418](https://github.com/kmoneil/zigvet/issues/418)):
+
+```zig
+const Base = struct { num: u32, den: u32 };
+
+/// The numerator is one more than a 16-bit number from a file: 1 to 65536.
+pub fn baseOf(bytes: *const [6]u8) Base {
+    return .{
+        .num = 1 + std.mem.readInt(u16, bytes[0..2], .little),
+        .den = 1 + std.mem.readInt(u32, bytes[2..6], .little) % 100_000,
+    };
+}
+```
+
+The field is a `u32` so that it can hold 65536, but the sum is made in
+`u16` and overflows at 0xFFFF, the one value the wider field was written
+for: a panic in Debug and ReleaseSafe, and a numerator of 0 in
+ReleaseFast. `const sum: u32 = a + 1;` with `a: u16` is the same.
+
 ## What narrow reports
 
 `x + k`, `k + x`, `x * k` or `k * x`, with `k` a number literal and `x`
@@ -62,8 +83,25 @@ Anywhere in a slice's start or end or an index (`sub[x + 4 ..]`,
 (`hsd.ensure(len + 3)`), through the arithmetic around it, but not into a
 call or a cast, whose result has a type of its own.
 
-Only in a function that also treats `x` itself, the same tokens, as an
-offset into a slice that can be longer than its type counts:
+Or stored where a wider unsigned type (or `usize`) is written:
+
+- a declaration with its type written: `const sum: u32 = a + 1;`;
+- an assignment to a name or a field declared so:
+  `rate.per_second = per_tick * 50;` with `per_second: u32`;
+- a field of a struct initializer, `.num = 1 + n` with `num: u32`. The
+  struct is the one the initializer names (`Base{ ... }`), or for
+  `.{ ... }` the one the place it is written in is declared with: what
+  the function returns (through `?T` and `!T`), a declaration's
+  annotation, the place it is assigned to, or a field of an initializer
+  around it. A struct is read where it is declared, like a function: in
+  the file, or at the top of another file checked in the same run.
+
+There the wider type is the evidence, and nothing else is asked of the
+function.
+
+A slice's bound, an index and a call's argument are reported only in a
+function that also treats `x` itself, the same tokens, as an offset into
+a slice that can be longer than its type counts:
 
 - it widens `x`: `@as(usize, x)` or any wider unsigned type, or a local
   declared wider with `x` as its initializer (`const end: usize = x;`);
@@ -106,6 +144,22 @@ Not reported:
 - a sum the function also passes to a parameter declared no wider, where
   it must fit the narrow type anyway (`indent + 4` to `appendNTimes` and
   to the function's own `indent: u8`);
+- a sum stored in a place declared no wider (`const next: u16 = a + 1;`),
+  or one with no type written, which takes the sum's own; and one stored
+  in a signed or a float place;
+- a stored sum whose operand is itself a cast, `@as(u8, bits) + 3`:
+  the author chose the type the sum is made in. The standard library's
+  inflate adds 3 to a `u3` so, widened to a `u8` first;
+- a sum returned from a function declared wider (`return a + 1;` as a
+  `u32`), or inside a cast (`@as(u32, a + 1)`): three places over the
+  same code, none a bug;
+- a field of a struct whose declaration cannot be read: one of a file
+  that is not checked, or an initializer whose type nothing written
+  shows, as a call's argument (`take(.{ .num = a + 1 })`);
+- an operand the syntax shows is known at compile time: a `comptime`
+  parameter, a constant of a container (`const max_depth: u8 = 12;`) or
+  a field of one, or a local `const` set to a number. Zig makes the sum
+  at compile time then, and one that overflows does not compile;
 - `x +% k`, which wraps on purpose, and `x - k`, which underflows at the
   same value however wide it is;
 - `usize`, `u32` and wider operands, and signed ones.
@@ -123,6 +177,15 @@ is taken for a length, and the hint widens to the parameter's type:
 ```
 ... before it is widened to the `usize` that `ensure`'s `amt` takes; the function takes `len` for a length or an offset in `buf[1..][0..len]`
 ... before it is passed to `hsd.ensure`; the function takes `len` for a length or an offset in `hsd.slice(len)`
+```
+
+For a stored sum it ends with the place and the type it is declared
+with. The hint's second half is left out where the operand is a read or
+a cast, which has no declaration to widen:
+
+```
+... before it is widened to the `u32` `sum` is declared with
+... before it is widened to the `u32` the field `num` is declared with
 ```
 
 ## Found in real code
@@ -148,5 +211,17 @@ allocates `64 * params.r` and `params.p * 128 * params.r` with `r` and
 `p` declared `u30`. Its parameter checks pass `p` = 1 << 23 with `r` = 1,
 and `params.p * 128` then overflows: a panic in Debug and ReleaseSafe
 (checked on Zig 0.17.1), undefined behavior in ReleaseFast.
+
+The stored form came from a program that makes test values from random
+bytes ([#418](https://github.com/kmoneil/zigvet/issues/418)): a time
+base's numerator, `1 + readInt(u16, ...)` as a `u32` field, which ran for
+a while before the bytes were 0xFFFF. Over the same code as above, about
+4,100 sums with a constant are stored in a typed declaration or a
+struct's field; the syntax shows a narrow operand in 47 of them, and one
+goes to a wider place: a COFF reader in Roc's tests,
+`var section_offset: usize = 20 + optional_header_size;` with the size a
+`u16` read from the header, which overflows from 65516. Only its own
+tests call it, on object files the writer beside it made, so nothing
+reaches it today.
 
 [All rules](index.md)
