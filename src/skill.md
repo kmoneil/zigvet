@@ -39,9 +39,8 @@ checked and what each rule found.
 ## The rules
 
 Each rule is one lowercase word, the name a report and an allow comment
-use. `zigvet skill escape` prints escape's part; name several to print
-several. zigvet's tests run every example: the first trips its rule,
-and the fix reports nothing.
+use. `zigvet skill escape kept` prints two rules' parts. zigvet's tests
+run every example: the first trips its rule, and the fix reports nothing.
 
 - escape: a pointer or slice into stack memory leaves the function that
   made it.
@@ -121,8 +120,8 @@ and the fix reports nothing.
 - tail: `@call(.always_tail, ...)` with nothing that tests the backend,
   which every Debug build on x86_64 Linux fails to compile.
 - cached: a build script lists a directory, probes a path, runs a
-  program or reads the environment, and never tells Zig's configure
-  cache.
+  program or reads the environment, the configure cache not told; a
+  cached run step given a path as a string.
 - unrun: tests that never run, as nothing analysed names their
   file; a test step on a file with no test.
 - hoard: a fuzz target keeps memory past one input, from an allocator
@@ -1575,6 +1574,13 @@ goes for asking whether a path is there (`b.root.access(io, "locales",
 environment (`b.graph.environ_map.get("CC")`): later builds keep the
 first value. Read it where it is used, or take a `b.option`.
 
+A run step Zig caches, one that is checked (`expectExitCode`) or whose
+output is kept (`captureStdOut`), given a path as a plain string
+(`run.addArg("fixtures/broken")`) or a directory of the build root
+(`run.addDirectoryArg(b.path("fixtures"))`): a change there does not run
+it again. Use `addFileArg(b.path(...))`, `addFileInput`, or
+`has_side_effects = true`.
+
 ```zig
 pub fn build(b: *std.Build) !void {
     const io = b.graph.io;
@@ -1858,10 +1864,10 @@ what it could read.
 ## What catches agents out
 
 - Name the whole project, build.zig with it: `zigvet .`. unrun asks which
-  files the tests reach from the build's roots. A file named by itself,
-  as when only the files a change touched are given, is taken as reached,
-  so such a run reports no unrun; a directory is read as all there is, so
-  one without its test root can report a file the root reaches.
+  files the tests reach from the build's roots. A file named by itself
+  is taken as reached, so a run over only the files a change touched
+  reports no unrun; a directory is read as all there is, so one without
+  its test root can report a file the root reaches.
 - Hidden files and directories, `zig-out` and `zig-pkg` are skipped.
   `--exclude <path>` skips more, named as zigvet prints paths: relative
   to the current directory. A file named outright is checked whatever its
