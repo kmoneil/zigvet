@@ -48,6 +48,22 @@
 //! to a file. Name the project's directory, build.zig with it, for the
 //! build's roots to be seen.
 //!
+//! Reported too, in a build script, the other way round (#432): a test
+//! step whose root file holds no test.
+//!
+//!     const tool = b.addExecutable(.{ .name = "tool", .root_module = b.createModule(.{ .root_source_file = b.path("tool.zig") }) });
+//!     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tool.root_module })).step);
+//!
+//! A test binary's root is the test runner, so with no test in tool.zig
+//! nothing of the file is analysed: the step says "All 0 tests passed",
+//! and a type error in its `main` passes `zig build test`. It is read
+//! only where the script writes the root out: a module made by
+//! `b.createModule` or `b.addModule` with a `root_source_file` of
+//! `b.path("...")`, given to `addTest` there, through a local of the same
+//! function, or as `x.root_module` of a local made with one. The file is
+//! one of those checked, with no test and nothing else a test binary
+//! analyses unasked: a `comptime` block, a field, an export.
+//!
 //! A directory given is read as all there is. A file named by itself is
 //! not: `zigvet $(git diff --name-only)` gives the files a change touched
 //! and not the root that runs their tests, nor what else refers to them.
@@ -75,6 +91,9 @@ pub const Summary = struct {
     /// Its tests at the top level, and where the first one's `test` is.
     tests: usize = 0,
     first_test: usize = 0,
+    /// Whether it has something else that is analysed with it, unnamed:
+    /// a `comptime` block, a field, an exported declaration.
+    unasked: bool = false,
     decls: []const Decl = &.{},
     /// What is analysed with the file: its tests, `comptime` blocks,
     /// fields and exported declarations.
@@ -107,6 +126,17 @@ pub const Import = struct {
 pub const Build = struct {
     paths: []const []const u8,
     dirs: []const []const u8,
+    /// The root file of each `addTest` it makes, where the script writes
+    /// it out (#432).
+    tests: []const TestRoot = &.{},
+};
+
+/// An `addTest` of a build script, and the file its tests are.
+pub const TestRoot = struct {
+    /// The module's root source file, as `b.path` is given it.
+    path: []const u8,
+    /// Where the `addTest` is, in the script.
+    offset: usize,
 };
 
 /// A top-level declaration with a name.
@@ -200,6 +230,7 @@ pub fn summarize(gpa: Allocator, arena: Allocator, path: []const u8, tree: *cons
                 var buffer: [1]Node.Index = undefined;
                 const proto = tree.fullFnProto(&buffer, member).?;
                 if (proto.extern_export_inline_token) |t| if (tree.tokenTag(t) == .keyword_export) {
+                    summary.unasked = true;
                     try scan.walk(&always, member, .whole, false);
                     continue;
                 };
@@ -217,6 +248,7 @@ pub fn summarize(gpa: Allocator, arena: Allocator, path: []const u8, tree: *cons
             },
             else => if (tree.fullVarDecl(member)) |decl| {
                 if (decl.extern_export_token) |t| if (tree.tokenTag(t) == .keyword_export) {
+                    summary.unasked = true;
                     try scan.walk(&always, member, .whole, false);
                     continue;
                 };
@@ -237,6 +269,7 @@ pub fn summarize(gpa: Allocator, arena: Allocator, path: []const u8, tree: *cons
             },
         }
         // A field, a `comptime` block, an extern function.
+        summary.unasked = true;
         try scan.walk(&always, member, .whole, false);
     }
     summary.decls = decls.items;
@@ -245,8 +278,169 @@ pub fn summarize(gpa: Allocator, arena: Allocator, path: []const u8, tree: *cons
     summary.always = always.list.items;
     summary.imports = scan.imports.items;
     summary.imports_std = scan.imports_std;
-    if (scan.build) summary.build = .{ .paths = scan.build_paths.items, .dirs = scan.build_dirs.items };
+    if (scan.build) summary.build = .{
+        .paths = scan.build_paths.items,
+        .dirs = scan.build_dirs.items,
+        .tests = try testRoots(arena, scan.scratch, tree),
+    };
     return summary;
+}
+
+/// How many of one build script's `addTest`s have their root looked for.
+/// Each looks its names up among every local of the script, so the
+/// number bounds what a script made of nothing but test steps costs, and
+/// no script anybody wrote writes out more than this.
+const test_roots = 64;
+
+/// The locals of a build script that have a value, and what says whose
+/// they are.
+const Locals = struct {
+    list: []const Local,
+    /// The token of each `fn`, in order.
+    fns: []const Ast.TokenIndex,
+    /// The name of each function's `*std.Build` parameter: `b`.
+    builders: []const []const u8,
+
+    const Local = struct {
+        name: []const u8,
+        token: Ast.TokenIndex,
+        init: Node.Index,
+    };
+
+    fn init(scratch: Allocator, tree: *const Ast) Allocator.Error!Locals {
+        var list: std.ArrayList(Local) = .empty;
+        var builders: std.ArrayList([]const u8) = .empty;
+        for (0..tree.nodes.len) |i| {
+            const node: Node.Index = @fromBackingInt(@intCast(i));
+            var buffer: [1]Node.Index = undefined;
+            if (tree.fullFnProto(&buffer, node)) |proto| {
+                if (cached.buildParam(tree, proto)) |b| try builders.append(scratch, b);
+                continue;
+            }
+            const decl = tree.fullVarDecl(node) orelse continue;
+            const value = decl.ast.init_node.unwrap() orelse continue;
+            try list.append(scratch, .{ .name = tree.tokenSlice(decl.ast.mut_token + 1), .token = decl.ast.mut_token + 1, .init = value });
+        }
+        var fns: std.ArrayList(Ast.TokenIndex) = .empty;
+        for (tree.tokens.items(.tag), 0..) |tag, token| {
+            if (tag == .keyword_fn) try fns.append(scratch, @intCast(token));
+        }
+        return .{ .list = list.items, .fns = fns.items, .builders = builders.items };
+    }
+
+    /// Whether `callee` is `b.path`, `b` a `*std.Build` parameter of the
+    /// script. A dependency's `path` is relative to its own root, which
+    /// is not a directory read here.
+    fn ownPath(locals: Locals, tree: *const Ast, callee: Node.Index) bool {
+        if (tree.nodeTag(callee) != .field_access) return false;
+        const receiver, const name = tree.nodeData(callee).node_and_token;
+        if (tree.nodeTag(receiver) != .identifier or !std.mem.eql(u8, tree.tokenSlice(name), "path")) return false;
+        const text = tree.tokenSlice(tree.nodeMainToken(receiver));
+        for (locals.builders) |b| {
+            if (std.mem.eql(u8, b, text)) return true;
+        }
+        return false;
+    }
+
+    /// The value of the local `name` names, an identifier: the nearest
+    /// one of that name declared before it, in the same function. A
+    /// parameter of the name has no value here, and a local of another
+    /// function above is not it.
+    fn of(locals: Locals, tree: *const Ast, name: Node.Index) ?Node.Index {
+        if (tree.nodeTag(name) != .identifier) return null;
+        const at = tree.nodeMainToken(name);
+        const text = tree.tokenSlice(at);
+        var nearest: ?Local = null;
+        for (locals.list) |local| {
+            if (local.token >= at or !std.mem.eql(u8, local.name, text)) continue;
+            if (nearest == null or local.token > nearest.?.token) nearest = local;
+        }
+        const local = nearest orelse return null;
+        // A `fn` between the two: the local is another function's.
+        const next = std.sort.upperBound(Ast.TokenIndex, locals.fns, local.token, struct {
+            fn order(token: Ast.TokenIndex, each: Ast.TokenIndex) std.math.Order {
+                return std.math.order(token, each);
+            }
+        }.order);
+        if (next < locals.fns.len and locals.fns[next] < at) return null;
+        return local.init;
+    }
+};
+
+/// The root file of each `addTest` the build script `tree` makes, where
+/// the script writes it out (`rootOf`), copied into `arena`. `scratch`
+/// holds the script's locals while it is read.
+fn testRoots(arena: Allocator, scratch: Allocator, tree: *const Ast) Allocator.Error![]const TestRoot {
+    var found: std.ArrayList(TestRoot) = .empty;
+    // Made at the first `addTest`: most files read as build scripts for
+    // their `*std.Build` parameter have none.
+    var locals: ?Locals = null;
+    var read: usize = 0;
+    for (0..tree.nodes.len) |i| {
+        const node: Node.Index = @fromBackingInt(@intCast(i));
+        var buffer: [1]Node.Index = undefined;
+        const call = tree.fullCall(&buffer, node) orelse continue;
+        if (call.ast.params.len != 1 or !std.mem.eql(u8, lastName(tree, call.ast.fn_expr), "addTest")) continue;
+        const module = fieldOf(tree, call.ast.params[0], "root_module") orelse continue;
+        if (read == test_roots) break;
+        read += 1;
+        if (locals == null) locals = try .init(scratch, tree);
+        const path = rootOf(tree, locals.?, module, 0) orelse continue;
+        try found.append(arena, .{ .path = try arena.dupe(u8, path), .offset = tree.tokenStart(tree.firstToken(node)) });
+    }
+    return found.items;
+}
+
+/// The root source file of the module `value` is, as `b.path` is given
+/// it: of a module written out (`writtenRoot`), of a local declared as one,
+/// or of `tool.root_module` where `tool` is a local made with one
+/// (`made`). Null for a path the script works out (`b.path(b.fmt(...))`),
+/// a module from a dependency or a parameter, and anything more than a
+/// few names away.
+fn rootOf(tree: *const Ast, locals: Locals, value: Node.Index, depth: u8) ?[]const u8 {
+    if (depth == 4) return null;
+    return switch (tree.nodeTag(value)) {
+        .identifier => rootOf(tree, locals, locals.of(tree, value) orelse return null, depth + 1),
+        .field_access => rootOf(tree, locals, made(tree, locals, value) orelse return null, depth + 1),
+        else => writtenRoot(tree, locals, value),
+    };
+}
+
+/// The module `tool.root_module`, `access`, is: what the local `tool` was
+/// made with, as in `b.addExecutable(.{ .root_module = ... })`.
+fn made(tree: *const Ast, locals: Locals, access: Node.Index) ?Node.Index {
+    const artifact, const field = tree.nodeData(access).node_and_token;
+    if (!std.mem.eql(u8, tree.tokenSlice(field), "root_module")) return null;
+    var buffer: [1]Node.Index = undefined;
+    const call = tree.fullCall(&buffer, locals.of(tree, artifact) orelse return null) orelse return null;
+    if (call.ast.params.len != 1) return null;
+    return fieldOf(tree, call.ast.params[0], "root_module");
+}
+
+/// The root source file `module` is made with, as `b.path` is given it:
+/// of `b.createModule(.{ .root_source_file = b.path("tool.zig") })` or
+/// `b.addModule(name, .{ ... })`.
+fn writtenRoot(tree: *const Ast, locals: Locals, module: Node.Index) ?[]const u8 {
+    var buffer: [1]Node.Index = undefined;
+    const call = tree.fullCall(&buffer, module) orelse return null;
+    const callee = lastName(tree, call.ast.fn_expr);
+    if (!std.mem.eql(u8, callee, "createModule") and !std.mem.eql(u8, callee, "addModule")) return null;
+    if (call.ast.params.len == 0) return null;
+    const file = fieldOf(tree, call.ast.params[call.ast.params.len - 1], "root_source_file") orelse return null;
+    var path_buffer: [1]Node.Index = undefined;
+    const path = tree.fullCall(&path_buffer, file) orelse return null;
+    if (path.ast.params.len != 1 or !locals.ownPath(tree, path.ast.fn_expr)) return null;
+    return literal(tree, path.ast.params[0]);
+}
+
+/// The value the struct initializer `init` gives its field `name`.
+fn fieldOf(tree: *const Ast, init: Node.Index, name: []const u8) ?Node.Index {
+    var buffer: [2]Node.Index = undefined;
+    const full = tree.fullStructInit(&buffer, init) orelse return null;
+    for (full.ast.fields) |value| {
+        if (std.mem.eql(u8, tree.tokenSlice(tree.firstToken(value) - 2), name)) return value;
+    }
+    return null;
 }
 
 /// The name a top-level `member` declares, if it declares one.
@@ -478,12 +672,28 @@ fn identifier(tree: *const Ast, token: Ast.TokenIndex) []const u8 {
 
 /// One finding for each file in `files` with tests that nothing reached
 /// refers to, by the file's index. Allocated with `arena`.
-pub fn check(arena: Allocator, files: []const Summary) Allocator.Error![]?Finding {
+pub fn check(arena: Allocator, files: []const Summary) Allocator.Error![]const []const Finding {
     var r: Reach = try .init(arena, files);
-    return unreached(&r);
+    return findingsOf(&r);
 }
 
-/// `check`, over the files `r` was made with.
+/// `check`, over the files `r` was made with: for each, its tests that
+/// never run (`unreached`), and, in a build script, each test step whose
+/// root file holds no test (`Reach.untested`).
+fn findingsOf(r: *Reach) Allocator.Error![]const []const Finding {
+    const unrun = try unreached(r);
+    const all = try r.arena.alloc([]const Finding, r.files.len);
+    for (all, unrun, 0..) |*each, *maybe, f| {
+        var list: std.ArrayList(Finding) = .empty;
+        if (maybe.*) |finding| try list.append(r.arena, finding);
+        try r.untested(f, &list);
+        each.* = list.items;
+    }
+    return all;
+}
+
+/// One finding for each file with tests that nothing reached refers to,
+/// by the file's index.
 fn unreached(r: *Reach) Allocator.Error![]?Finding {
     const arena = r.arena;
     const files = r.files;
@@ -549,8 +759,8 @@ pub const Resolver = struct {
 
     /// `check`, over the files it was made with, which are read once for
     /// both. To call once.
-    pub fn check(r: *Resolver) Allocator.Error![]?Finding {
-        return unreached(&r.reach);
+    pub fn check(r: *Resolver) Allocator.Error![]const []const Finding {
+        return findingsOf(&r.reach);
     }
 
     /// The file `c`, written in file `f`, ends on, if it ends on one.
@@ -673,6 +883,46 @@ const Reach = struct {
     }
 
     /// The files whose tests run with nothing referring to them, analysed.
+    /// The directories a path the build script `file` names may be
+    /// relative to: its own, and, for a build helper, whose `b.path` is
+    /// relative to the build root, each directory above it with a
+    /// build.zig.
+    fn basesOf(r: *Reach, file: Summary) Allocator.Error![]const []const u8 {
+        var bases: std.ArrayList([]const u8) = .empty;
+        try bases.append(r.arena, std.Io.Dir.path.dirname(file.path) orelse ".");
+        for (r.files) |other| {
+            if (!std.mem.eql(u8, std.Io.Dir.path.basename(other.path), "build.zig")) continue;
+            const dir = std.Io.Dir.path.dirname(other.path) orelse ".";
+            if (within(file.path, dir)) try bases.append(r.arena, dir);
+        }
+        return bases.items;
+    }
+
+    /// Appends to `list` a finding for each `addTest` of the build script
+    /// `f` whose root file, one of those checked, holds no test and
+    /// nothing else a test binary analyses: no `comptime` block, field or
+    /// exported declaration (#432). The test runner is such a binary's
+    /// root, so nothing of the file is analysed, `main` least of all.
+    fn untested(r: *Reach, f: usize, list: *std.ArrayList(Finding)) Allocator.Error!void {
+        const file = r.files[f];
+        const build = file.build orelse return;
+        if (build.tests.len == 0) return;
+        const bases = try r.basesOf(file);
+        for (build.tests) |step| {
+            for (bases) |base| {
+                const resolved = try std.Io.Dir.path.resolveAlloc(r.arena, &.{ base, step.path });
+                const root = r.files[r.by_path.get(resolved) orelse continue];
+                if (root.unparsed or root.tests > 0 or root.unasked) break;
+                try list.append(r.arena, .{
+                    .offset = step.offset,
+                    .hint = "for the build to type-check the file, have the step depend on the compile step of what is built from it (`test_step.dependOn(&exe.step)`); to test it, give the file a test, one that names what it is to analyse (`test { _ = &main; }`)",
+                    .detail = .{ .unrun = .{ .tests = 0, .root = step.path } },
+                });
+                break;
+            }
+        }
+    }
+
     fn markRoots(r: *Reach) Allocator.Error!void {
         const files = r.files;
         // A file that does not parse may import anything.
@@ -681,16 +931,7 @@ const Reach = struct {
         };
         for (files) |file| {
             const build = file.build orelse continue;
-            // A build helper's `b.path` is relative to the build root, a
-            // directory above it with a build.zig.
-            var bases: std.ArrayList([]const u8) = .empty;
-            try bases.append(r.arena, std.Io.Dir.path.dirname(file.path) orelse ".");
-            for (files) |other| {
-                if (!std.mem.eql(u8, std.Io.Dir.path.basename(other.path), "build.zig")) continue;
-                const dir = std.Io.Dir.path.dirname(other.path) orelse ".";
-                if (within(file.path, dir)) try bases.append(r.arena, dir);
-            }
-            for (bases.items) |base| {
+            for (try r.basesOf(file)) |base| {
                 for (build.paths) |path| {
                     const resolved = try std.Io.Dir.path.resolveAlloc(r.arena, &.{ base, path });
                     if (r.by_path.get(resolved)) |t| r.root[t] = true;
@@ -964,14 +1205,16 @@ fn expectUnrunNamed(sources: []const [2][:0]const u8, named: []const []const u8,
             if (std.mem.eql(u8, path, file[0])) summary.named = true;
         }
     }
-    const found = try check(arena, summaries);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    for (found, sources) |maybe, file| {
-        const finding = maybe orelse continue;
+    for (try check(arena, summaries), sources) |findings, file| for (findings) |finding| {
         const loc = report.location(file[1], finding.offset);
+        if (finding.detail.unrun.root.len > 0) {
+            try out.writer.print("{s}:{d}:{d} tests {s}, which has none\n", .{ file[0], loc.line + 1, loc.column + 1, finding.detail.unrun.root });
+            continue;
+        }
         try out.writer.print("{s}:{d}:{d} {d} | {s}\n", .{ file[0], loc.line + 1, loc.column + 1, finding.detail.unrun.tests, finding.hint });
-    }
+    };
     std.mem.replaceScalar(u8, out.written(), std.Io.Dir.path.sep, '/');
     try expect.findings(@src(), expected, out.written());
 }
@@ -1482,4 +1725,214 @@ test "a build script named by itself is still read as one, which nothing imports
         \\tools/names.zig:2:1 1 | add `test { _ = names; }` to build.zig
         \\
     );
+}
+
+/// A tool with a `main` and no test: a test binary of it analyses nothing.
+const tool_source =
+    \\const std = @import("std");
+    \\pub fn main() void { std.debug.print("tool\n", .{}); }
+    \\
+;
+
+test "a test step whose root file holds no test (#432)" {
+    // `zig build test` passes with a type error in tool.zig's `main`,
+    // Zig 0.17.1: each of these says "All 0 tests passed".
+    try expectUnrun(&.{
+        .{
+            "build.zig",
+            \\const std = @import("std");
+            \\pub fn build(b: *std.Build) void {
+            \\    const tool = b.addExecutable(.{
+            \\        .name = "tool",
+            \\        .root_module = b.createModule(.{ .root_source_file = b.path("tool.zig"), .target = b.graph.host }),
+            \\    });
+            \\    const test_step = b.step("test", "Run the tests");
+            \\    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tool.root_module })).step);
+            \\    const mod = b.createModule(.{ .root_source_file = b.path("src/cli.zig"), .target = b.graph.host });
+            \\    const cli = b.addExecutable(.{ .name = "cli", .root_module = mod });
+            \\    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
+            \\    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cli.root_module })).step);
+            \\    const lib = b.addModule("lib", .{ .root_source_file = b.path("src/lib.zig") });
+            \\    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "lib", .root_module = lib })).step);
+            \\    test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+            \\        .root_module = b.createModule(.{ .root_source_file = b.path("tool.zig") }),
+            \\    })).step);
+            \\}
+            \\
+        },
+        .{ "tool.zig", tool_source },
+        .{ "src/cli.zig", tool_source },
+        .{ "src/lib.zig", "pub const c = @import(\"c.zig\");\n" },
+        .{ "src/c.zig", "pub const n = 1;\n" },
+    },
+        \\build.zig:8:42 tests tool.zig, which has none
+        \\build.zig:11:42 tests src/cli.zig, which has none
+        \\build.zig:12:42 tests src/cli.zig, which has none
+        \\build.zig:14:42 tests src/lib.zig, which has none
+        \\build.zig:15:42 tests tool.zig, which has none
+        \\
+    );
+    // A build helper's `b.path` is relative to the build root above it.
+    try expectUnrun(&.{
+        .{ "build.zig", "const std = @import(\"std\");\npub fn build(b: *std.Build) void { _ = b; }\n" },
+        .{
+            "build/tests.zig",
+            \\const std = @import("std");
+            \\pub fn add(b: *std.Build) *std.Build.Step.Compile {
+            \\    const mod = b.createModule(.{ .root_source_file = b.path("tools/dev.zig") });
+            \\    return b.addTest(.{ .root_module = mod });
+            \\}
+            \\
+        },
+        .{ "tools/dev.zig", tool_source },
+    },
+        \\build/tests.zig:4:12 tests tools/dev.zig, which has none
+        \\
+    );
+}
+
+test "not reported: a test step whose root has a test, is analysed anyway, or is not written out" {
+    try expectUnrun(&.{
+        .{
+            "build.zig",
+            \\const std = @import("std");
+            \\pub fn build(b: *std.Build) void {
+            \\    const test_step = b.step("test", "Run the tests");
+            \\    // Each root has a test, or something else analysed with it.
+            \\    for ([_][]const u8{ "a", "b" }) |name| _ = name;
+            \\    const tested = b.createModule(.{ .root_source_file = b.path("src/tested.zig") });
+            \\    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tested })).step);
+            \\    const block = b.createModule(.{ .root_source_file = b.path("src/block.zig") });
+            \\    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = block })).step);
+            \\    const exported = b.createModule(.{ .root_source_file = b.path("src/exported.zig") });
+            \\    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exported })).step);
+            \\    // A file that is not among those checked.
+            \\    const away = b.createModule(.{ .root_source_file = b.path("vendor/away.zig") });
+            \\    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = away })).step);
+            \\    // A path the script works out, a module of a dependency, a
+            \\    // path in one, and a module some other call makes.
+            \\    const worked = b.createModule(.{ .root_source_file = b.path(b.fmt("{s}.zig", .{"tool"})) });
+            \\    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = worked })).step);
+            \\    const dep = b.dependency("theirs", .{});
+            \\    const theirs = dep.module("tool");
+            \\    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = theirs })).step);
+            \\    const inside = b.createModule(.{ .root_source_file = dep.path("tool.zig") });
+            \\    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = inside })).step);
+            \\    const wrapped = wrap(b, .{ .root_source_file = b.path("tool.zig") });
+            \\    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = wrapped })).step);
+            \\    // More names away than are followed, and a name that is itself.
+            \\    const one = b.createModule(.{ .root_source_file = b.path("tool.zig") });
+            \\    const two = one;
+            \\    const three = two;
+            \\    const four = three;
+            \\    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = four })).step);
+            \\    const loop = loop;
+            \\    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = loop })).step);
+            \\    // Not `root_module`, and not `addTest`.
+            \\    const exe = b.addExecutable(.{ .name = "tool", .root_module = b.createModule(.{ .root_source_file = b.path("tool.zig") }) });
+            \\    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = exe.other_module })).step);
+            \\    test_step.dependOn(&b.addRunArtifact(b.addExecutable(.{ .name = "t", .root_module = exe.root_module })).step);
+            \\    test_step.dependOn(&exe.step);
+            \\}
+            \\fn made(b: *std.Build) *std.Build.Module {
+            \\    const mod = b.createModule(.{ .root_source_file = b.path("tool.zig") });
+            \\    return mod;
+            \\}
+            \\// `mod` is a parameter: the local above is another function's,
+            \\// and so is the one below.
+            \\fn add(b: *std.Build, mod: *std.Build.Module) *std.Build.Step.Compile {
+            \\    return b.addTest(.{ .root_module = mod });
+            \\}
+            \\fn later(b: *std.Build) *std.Build.Module {
+            \\    const mod = b.createModule(.{ .root_source_file = b.path("tool.zig") });
+            \\    return mod;
+            \\}
+            \\// `given` is not the local declared before it.
+            \\fn beside(b: *std.Build, given: *std.Build.Module) *std.Build.Step.Compile {
+            \\    const own = b.createModule(.{ .root_source_file = b.path("tool.zig") });
+            \\    _ = own;
+            \\    return b.addTest(.{ .root_module = given });
+            \\}
+            \\
+        },
+        .{ "tool.zig", tool_source },
+        .{ "src/tested.zig", "pub fn main() void {}\ntest \"tested\" {}\n" },
+        .{ "src/block.zig", "pub fn main() void {}\ncomptime {\n    _ = &main;\n}\n" },
+        .{ "src/exported.zig", "export fn add(a: i32, b: i32) i32 {\n    return a + b;\n}\n" },
+    }, "");
+    // An exported variable is analysed with its file, as a function is.
+    try expectUnrun(&.{
+        .{
+            "build.zig",
+            \\const std = @import("std");
+            \\pub fn build(b: *std.Build) void {
+            \\    _ = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("abi.zig") }) });
+            \\}
+            \\
+        },
+        .{ "abi.zig", "export var version: u32 = 3;\n" },
+    }, "");
+    // A file that is no build script: `addTest` there is any function.
+    try expectUnrun(&.{
+        .{
+            "src/suite.zig",
+            \\pub fn run(b: anytype) void {
+            \\    const mod = b.createModule(.{ .root_source_file = b.path("tool.zig") });
+            \\    _ = b.addTest(.{ .root_module = mod });
+            \\}
+            \\
+        },
+        .{ "src/tool.zig", tool_source },
+        .{ "tool.zig", tool_source },
+    }, "");
+}
+
+test "not reported: a test step whose root file does not parse" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const sources = [_][2][:0]const u8{
+        .{
+            "build.zig",
+            \\const std = @import("std");
+            \\pub fn build(b: *std.Build) void {
+            \\    _ = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("tool.zig") }) });
+            \\}
+            \\
+        },
+        // What it holds is not known: a test may be in it.
+        .{ "tool.zig", "pub fn main() void {\n" },
+    };
+    var summaries: [sources.len]Summary = undefined;
+    for (sources, &summaries) |file, *summary| {
+        var tree = try Ast.parse(gpa, file[1], .{});
+        defer tree.deinit(gpa);
+        summary.* = try summarize(gpa, arena, file[0], &tree);
+    }
+    try std.testing.expect(summaries[1].unparsed);
+    try std.testing.expectEqual(1, summaries[0].build.?.tests.len);
+    for (try check(arena, &summaries)) |findings| try std.testing.expectEqual(0, findings.len);
+}
+
+test "a build script's test steps are read up to a number of them" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var source: std.Io.Writer.Allocating = .init(gpa);
+    defer source.deinit();
+    try source.writer.writeAll("const std = @import(\"std\");\npub fn build(b: *std.Build) void {\n");
+    try source.writer.writeAll("    const mod = b.createModule(.{ .root_source_file = b.path(\"tool.zig\") });\n");
+    // The first has no root to read: it is counted all the same.
+    try source.writer.writeAll("    _ = b.addTest(.{ .root_module = b.dependency(\"theirs\", .{}).module(\"tool\") });\n");
+    for (0..test_roots + 8) |_| try source.writer.writeAll("    _ = b.addTest(.{ .root_module = mod });\n");
+    try source.writer.writeAll("}\n");
+    const text = try arena.dupeSentinel(u8, source.written(), 0);
+    var tree = try Ast.parse(gpa, text, .{});
+    defer tree.deinit(gpa);
+    try std.testing.expectEqual(0, tree.errors.len);
+    const summary = try summarize(gpa, arena, "build.zig", &tree);
+    try std.testing.expectEqual(test_roots - 1, summary.build.?.tests.len);
+    try std.testing.expectEqualStrings("tool.zig", summary.build.?.tests[0].path);
 }

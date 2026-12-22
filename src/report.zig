@@ -323,6 +323,10 @@ pub const Finding = struct {
     pub const Unrun = struct {
         /// How many tests the file has at the top level.
         tests: usize,
+        /// For a test step whose root file holds no test (#432), in the
+        /// build script: that file, as the script names it. Empty for a
+        /// file whose tests never run.
+        root: []const u8 = "",
     };
 
     pub const Leak = struct {
@@ -957,10 +961,7 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
             .ran => try w.print("runs `{s}` while the build configures, and nothing here tells Zig's configure cache, so later builds reuse what it printed and do not run it until something else changes the build", .{c.path}),
             .read => try w.print("reads `{s}` from the environment while the build configures, and Zig's configure cache does not go by the environment, so later builds go on with the value this one saw until something else changes the build", .{c.path}),
         },
-        .unrun => |u| if (u.tests == 1)
-            try w.writeAll("nothing the tests reach refers to this file, so its test never runs")
-        else
-            try w.print("nothing the tests reach refers to this file, so its {d} tests never run", .{u.tests}),
+        .unrun => |u| try writeUnrun(w, u),
         .leak => |l| try w.print("if {s} fails here, the function returns before `{s}` below, and '{s}' is never released", .{
             l.fails, l.release, l.local,
         }),
@@ -1016,6 +1017,12 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
 
 /// fit's message: the number, what it can need alone and, when the rest
 /// of the format adds to it, with the rest, against what the buffer holds.
+fn writeUnrun(w: *Writer, u: Finding.Unrun) Writer.Error!void {
+    if (u.root.len > 0) return w.print("this tests `{s}`, a file with no test: a test binary's root is the test runner, so nothing of the file is analysed, and the step passes with \"All 0 tests passed\" whatever the file has come to hold", .{u.root});
+    if (u.tests == 1) return w.writeAll("nothing the tests reach refers to this file, so its test never runs");
+    try w.print("nothing the tests reach refers to this file, so its {d} tests never run", .{u.tests});
+}
+
 fn writeStale(w: *Writer, s: Finding.Stale) Writer.Error!void {
     try w.print("'{s}' is copied here, and `{s}` after it allocates through the original", .{ s.local, s.use });
     if (!std.mem.eql(u8, s.use, s.through)) try w.print(", by `{s}`", .{s.through});
