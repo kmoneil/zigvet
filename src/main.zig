@@ -678,7 +678,7 @@ test "parseArgs: zigvet skill" {
     try std.testing.expectEqualStrings("d", (try parseArgs(arena, &.{ "skill", "--install=d" })).skill.install);
     const no_rule = (try parseArgs(arena, &.{ "skill", "escape", "src" })).usage_error;
     try std.testing.expect(std.mem.startsWith(u8, no_rule, "zigvet has no rule named 'src'; it has escape, freed, "));
-    try std.testing.expect(std.mem.endsWith(u8, no_rule, ", skipped"));
+    try std.testing.expect(std.mem.endsWith(u8, no_rule, ", untested"));
     try std.testing.expectEqualStrings(takes, (try parseArgs(arena, &.{ "skill", "--all", "escape" })).usage_error);
     try std.testing.expectEqualStrings(takes, (try parseArgs(arena, &.{ "skill", "escape", "--all" })).usage_error);
     try std.testing.expectEqualStrings(takes, (try parseArgs(arena, &.{ "skill", "--install", "d", "src" })).usage_error);
@@ -855,6 +855,7 @@ test {
     _ = @import("unseen.zig");
     _ = @import("shallow.zig");
     _ = @import("mixed.zig");
+    _ = @import("untested.zig");
     _ = @import("leak.zig");
     _ = @import("owner.zig");
     _ = @import("refill.zig");

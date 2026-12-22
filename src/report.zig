@@ -11,7 +11,7 @@ const Writer = std.Io.Writer;
 
 /// Every rule, by the one lowercase word that names it in reports and in
 /// allow comments.
-pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot, unseen, shallow, mixed };
+pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot, unseen, shallow, mixed, untested };
 
 /// Where a value made on the stack leaves the function that made it, or,
 /// for `outer_local` and `branch_local`, the turn of the loop or the
@@ -103,6 +103,7 @@ pub const Finding = struct {
         unseen: Unseen,
         shallow: Shallow,
         mixed: Mixed,
+        untested: Untested,
         allow: Allow,
     };
 
@@ -678,6 +679,11 @@ pub const Finding = struct {
         c: []const u8,
     };
 
+    pub const Untested = struct {
+        /// The optional the `if` unwraps, as written: `before`.
+        optional: []const u8,
+    };
+
     pub const Unseen = struct {
         /// What is reported, as written: the `@hasDecl`, or a call of the
         /// generic function it is in.
@@ -767,6 +773,7 @@ pub const Finding = struct {
             .unseen => .unseen,
             .shallow => .shallow,
             .mixed => .mixed,
+            .untested => .untested,
             .allow => null,
         };
     }
@@ -994,6 +1001,7 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .moot => |m| try writeMoot(w, m),
         .unseen => |u| try writeUnseen(w, u),
         .shallow => |s| try w.print("`{s}` frees the box `{s}` points to, not what `{s}` put in `{s}`: when {s} here, that leaks", .{ s.release, s.box, s.fill, s.place, s.fails }),
+        .untested => |u| try w.print("nothing is expected when `{s}` is null: the `if` has no `else` and its body only expects, so the test passes with none of it run", .{u.optional}),
         .mixed => |m| try w.print("Zig groups this as `{s}`: `&`, `^` and `|` share one precedence, left to right, where C, Rust and Python bind `&` tighter than `^` and `^` tighter than `|`, and read `{s}`", .{ m.zig, m.c }),
         .remainder => |r| try w.print("`{s}` is `@mod({s}, {s})` by hand, and its product overflows for `{s}` near its type's minimum, where `@mod` gives the answer: a panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast", .{ r.expression, r.dividend, r.divisor, r.dividend }),
         .allow => |a| switch (a) {

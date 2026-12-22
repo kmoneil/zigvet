@@ -129,6 +129,7 @@ and the fix reports nothing.
   the test runner does not check.
 - skipped: an `errdefer` that prints, run by a test's skip; a
   skip said as `return;`.
+- untested: in a test, an `expect` alone under `if (optional) |v|`.
 
 ### escape
 
@@ -1715,6 +1716,38 @@ test "the probe reports the limit" {
 }
 ```
 
+### untested
+
+In a test, an `expect` that is the whole body of `if (optional) |v|`
+with no `else`. When the optional is null nothing is expected, and the
+test passes: here `before` is null, so the comparison its name promises
+never runs, and deleting what it tests leaves it passing.
+
+```zig
+const std = @import("std");
+
+test "logging in gives the session a new cookie" {
+    const before = cookie(false);
+    const after = cookie(true).?;
+    if (before) |v| try std.testing.expect(!std.mem.eql(u8, v, after));
+}
+```
+
+Say what is expected of a null: fail on it, as here, or expect the
+optional not to be null first, or write `before.?` where a null is the
+test's own mistake. Reported for a `const` the test declares itself and
+has said nothing of; `if (case.want) |w|` in a table of cases is left.
+
+```zig
+const std = @import("std");
+
+test "logging in gives the session a new cookie" {
+    const before = cookie(false) orelse return error.TestExpectedValue;
+    const after = cookie(true).?;
+    try std.testing.expect(!std.mem.eql(u8, before, after));
+}
+```
+
 ## When a finding looks wrong
 
 Take it as a bug until shown otherwise, and show it with a test that
@@ -1751,8 +1784,7 @@ return &.{Scope.monitoring.url()};
 An allow comment that suppresses nothing is reported itself, as rule
 `allow`, and fails the run as a finding does: one with no reason, one
 that names no rule zigvet has, one at the end of the line rather than
-above it, and one left over after the code changed. Delete it when its
-finding goes.
+above it, and one left over after the code changed.
 
 Then report it, so the rule gets better: an issue on
 https://github.com/kmoneil/zigvet/issues with `zigvet --version`, the
@@ -1835,9 +1867,8 @@ what it could read.
   types the file declares, not what the compiler infers. A shape spread
   across files or behind a helper may not be seen, so no finding is not
   proof of no bug.
-- `zigvet --help` prints every flag and `zigvet --version` the version.
-  `zigvet skill` prints this guide without the rules' parts,
-  `zigvet skill --all` the whole of it, and
+- `zigvet --help` prints every flag, `zigvet skill` this guide
+  without the rules' parts, `zigvet skill --all` the whole of it, and
   `zigvet skill --install <dir>` writes `<dir>/zigvet/SKILL.md`, which
   has an agent run `zigvet skill`. To check a directory named `skill`,
   name it `./skill`.
