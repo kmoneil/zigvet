@@ -204,8 +204,7 @@ fn vetFiles(arena: Allocator, examples: []const File) ![]const Finding {
     }
     var resolver: unrun.Resolver = try .init(arena, summaries);
     var all: std.ArrayList(Finding) = .empty;
-    for (trees, try unrun.check(arena, summaries), 0..) |*tree, *found, f| {
-        const extra: []const Finding = if (found.*) |*first| first[0..1] else &.{};
+    for (trees, try unrun.check(arena, summaries), 0..) |*tree, extra, f| {
         const wrapped: hoard.Wrapped = .{ .wrappers = fuzz_wrappers, .resolver = &resolver, .file = f };
         try all.appendSlice(arena, try vet.findings(arena, tree, .{ .extra = extra, .wrapped = wrapped }));
     }

@@ -22,5 +22,71 @@ file src/unrun.zig
 file src/main.zig
 
 == a file named by itself is not one found under a directory
--    if (added.len == 1 and std.mem.eql(u8, added[0], try std.fs.path.resolveAlloc(arena, &.{arg}))) return;
-+    if (false and added.len == 1 and std.mem.eql(u8, added[0], try std.fs.path.resolveAlloc(arena, &.{arg}))) return;
+-    if (added.len == 1 and std.mem.eql(u8, added[0], try std.Io.Dir.path.resolveAlloc(arena, &.{arg}))) return;
++    if (false and added.len == 1 and std.mem.eql(u8, added[0], try std.Io.Dir.path.resolveAlloc(arena, &.{arg}))) return;
+
+# A test step whose root file holds no test (#432).
+file src/unrun.zig
+
+== a test step's root with a test of its own
+-                if (root.unparsed or root.tests > 0 or root.unasked) break;
++                if (root.unparsed or root.unasked) break;
+
+== one with a comptime block or an export, which a test binary analyses
+-                if (root.unparsed or root.tests > 0 or root.unasked) break;
++                if (root.unparsed or root.tests > 0) break;
+
+== one that does not parse, which may hold anything
+-                if (root.unparsed or root.tests > 0 or root.unasked) break;
++                if (root.tests > 0 or root.unasked) break;
+
+== an exported function is analysed with its file
+-                if (proto.extern_export_inline_token) |t| if (tree.tokenTag(t) == .keyword_export) {
+-                    summary.unasked = true;
++                if (proto.extern_export_inline_token) |t| if (tree.tokenTag(t) == .keyword_export) {
+
+== an exported variable is
+-                if (decl.extern_export_token) |t| if (tree.tokenTag(t) == .keyword_export) {
+-                    summary.unasked = true;
++                if (decl.extern_export_token) |t| if (tree.tokenTag(t) == .keyword_export) {
+
+== a comptime block is
+-        // A field, a `comptime` block, an extern function.
+-        summary.unasked = true;
++        // A field, a `comptime` block, an extern function.
+
+== only `addTest` makes a test step
+-        if (call.ast.params.len != 1 or !std.mem.eql(u8, lastName(tree, call.ast.fn_expr), "addTest")) continue;
++        if (call.ast.params.len != 1) continue;
+
+== a script's test steps are read up to a number of them
+-        if (read == test_roots) break;
++        if (false and read == test_roots) break;
+
+== a root more than a few names away is not followed
+-    if (depth == 4) return null;
++    if (depth == 40) return null;
+
+== `x.other_module` is not the module `x` was made with
+-    if (!std.mem.eql(u8, tree.tokenSlice(field), "root_module")) return null;
++    if (false and !std.mem.eql(u8, tree.tokenSlice(field), "root_module")) return null;
+
+== a module some other call makes
+-    if (!std.mem.eql(u8, callee, "createModule") and !std.mem.eql(u8, callee, "addModule")) return null;
++    if (false and !std.mem.eql(u8, callee, "createModule") and !std.mem.eql(u8, callee, "addModule")) return null;
+
+== a path in a dependency is not a file of the build's
+-            if (std.mem.eql(u8, b, text)) return true;
++            if (std.mem.eql(u8, b, text) or true) return true;
+
+== a local is found by its name
+-            if (local.token >= at or !std.mem.eql(u8, local.name, text)) continue;
++            if (local.token >= at or (false and !std.mem.eql(u8, local.name, text))) continue;
+
+== a local declared after the use is not it
+-            if (local.token >= at or !std.mem.eql(u8, local.name, text)) continue;
++            if (!std.mem.eql(u8, local.name, text)) continue;
+
+== a local of another function is not it
+-        if (next < locals.fns.len and locals.fns[next] < at) return null;
++        if (false and next < locals.fns.len and locals.fns[next] < at) return null;

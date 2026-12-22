@@ -6,7 +6,8 @@ parent: Rules
 # unrun
 
 A file whose tests never run, because nothing the test build analyses
-refers to it.
+refers to it. And the other way round: [a test step with nothing to
+run](#a-test-step-with-nothing-to-run).
 
 ```zig
 // storage.zig, whose own tests run: the module's root has `test { _ = storage; }`
@@ -77,6 +78,41 @@ named so, as in `zigvet build.zig src`, is still read as a build script,
 since no file imports one. A run over files alone therefore reports no
 `unrun` at all: for that, name the directory.
 
+## A test step with nothing to run
+
+In a build script, a step that tests a file with no test in it
+([#432](https://github.com/kmoneil/zigvet/issues/432)).
+
+```zig
+const tool = b.addExecutable(.{
+    .name = "tool",
+    .root_module = b.createModule(.{ .root_source_file = b.path("tool.zig"), .target = b.graph.host }),
+});
+b.installArtifact(tool);
+test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tool.root_module })).step);
+```
+
+It reads as "the tool is tested". A test binary's root is the test
+runner, not the file's `main`, so with no test in tool.zig nothing of the
+file is analysed: the step prints "All 0 tests passed", and a type error
+in `main` passes `zig build test` (Zig 0.17.1).
+
+What the step was for decides the fix. For the build to type-check the
+tool, have the step depend on the tool's own compile step,
+`test_step.dependOn(&tool.step)`. To test it, give the file a test, and
+have one name what it is to analyse: `test { _ = &main; }`.
+
+Reported, at the `addTest`: one whose `root_module` the script writes
+out, a module made by `b.createModule` or `b.addModule` with a
+`root_source_file` of `b.path("...")`, given there, through a local of
+the same function, or as `tool.root_module` of a local made with one;
+and whose file is one of those checked, with no `test` in it and nothing
+else a test binary analyses unasked (a `comptime` block, a field, an
+exported declaration). Not seen: a path the script works out, a module
+handed in as a parameter or taken from a dependency, a path inside a
+dependency (`dep.path(...)`), and a script's test steps past its first
+sixty-four.
+
 ## Found in real code
 
 Over Zig 0.17.0's standard library and compiler sources and the
@@ -97,5 +133,13 @@ root: `std/os/linux/bpf/btf.zig`, whose one test never runs, since
 bpf.zig declares `btf` and nothing the tests reach names it. Over the
 application repos and the fourteen public projects, that change reports
 nothing new.
+
+A test step with nothing to run is at five places over Zig 0.17.1's lib
+directory, the application repos and the fourteen public projects, all
+real: an application framework's dev server, the 770-line tool the check
+was written for, which no gate compiled; and four build scripts in
+Ghostty, three of them examples whose `src/main.zig` has a `main` and no
+test under the test step `zig init` writes, and one a package whose root
+file is a single `pub const` of a C import.
 
 [All rules](index.md)

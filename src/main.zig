@@ -125,9 +125,9 @@ const Survey = struct {
     }
 
     /// What file `f` is checked with, `found` being unrun's finding in it.
-    fn across(s: *Survey, f: usize, found: *const ?report.Finding) vet.Across {
+    fn across(s: *Survey, f: usize, found: []const report.Finding) vet.Across {
         return .{
-            .extra = if (found.*) |*first| first[0..1] else &.{},
+            .extra = found,
             .wrapped = if (s.wraps) .{ .wrappers = s.fuzz_wrappers, .resolver = &s.resolver, .file = f } else null,
             .elsewhere = .{ .functions = s.functions, .resolver = &s.resolver, .file = f },
             .takers = .{ .takers = s.takers, .resolver = &s.resolver, .file = f },
@@ -195,7 +195,7 @@ pub fn main(init: std.process.Init) !u8 {
     try reports.begin();
     var reported: usize = 0;
     var checked: usize = 0;
-    for (files.items, unrun_found, 0..) |path, *found, f| {
+    for (files.items, unrun_found, 0..) |path, found, f| {
         const source = cwd.readFileAllocOptions(io, path, gpa, .limited(max_source_bytes), .of(u8), 0) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             else => {

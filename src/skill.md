@@ -123,8 +123,8 @@ and the fix reports nothing.
 - cached: a build script lists a directory, probes a path, runs a
   program or reads the environment, and never tells Zig's configure
   cache.
-- unrun: a file whose tests never run, because nothing the test build
-  analyses names it.
+- unrun: tests that never run, as nothing analysed names their
+  file; a test step on a file with no test.
 - hoard: a fuzz target keeps memory past one input, from an allocator
   the test runner does not check.
 - skipped: an `errdefer` that prints, run by a test's skip; a
@@ -1624,6 +1624,12 @@ test "s3: a key that leaves the bucket is refused" {}
 Name the file in a test block of the file that imports it, as the hint
 says. `std.testing.refAllDecls(@This())` names every pub declaration,
 but not what those files import in turn.
+
+Reported too, in a build script: `b.addTest` of a module whose root file
+holds no test. The step says "All 0 tests passed" and analyses nothing
+of the file, its `main` least of all. Depend on the tool's compile step
+(`test_step.dependOn(&tool.step)`), or give the file a test that names
+what to analyse (`test { _ = &main; }`).
 
 ```zig
 // root.zig
