@@ -1,6 +1,6 @@
 //! Rule seventeen, cached: a build script that lists a directory, asks
-//! whether a path is there, or runs a program, to decide what to build,
-//! and never tells Zig's configure cache.
+//! whether a path is there, runs a program, or reads the environment, to
+//! decide what to build, and never tells Zig's configure cache.
 //!
 //!     var dir = try b.root.openDir(b.graph.io, "test", .{ .iterate = true });
 //!     defer dir.close(b.graph.io);
@@ -86,6 +86,22 @@
 //! `findProgram`, which calls it. Not in a file that reads a `build_root`
 //! field: Zig 0.16 has `run` and `runAllowFail` too, and no configure
 //! cache, and `b.build_root` is its field, gone from 0.17's `std.Build`.
+//!
+//! And a script that reads the environment while it configures (#433):
+//!
+//!     run.addArg(b.graph.environ_map.get("CHROMIUM") orelse "chromium");
+//!
+//! The configure cache does not go by the environment, and nothing a
+//! script can depend on tells it of a variable, so a build after
+//! `CHROMIUM` changes goes on with the first value. What reads is a call
+//! to `get`, `getPtr` or `contains` with one argument on
+//! `b.graph.environ_map`, or on a local declared from it. It is reported
+//! unless the function turns the cache off, in a file for a Zig with one.
+//!
+//! For this alone, a function with no `*std.Build` parameter is read as
+//! well where a statement of its own names the build it was handed inside
+//! something else, `const b = app.b;` (`buildLocal`), but one that takes
+//! a step's `MakeOptions`, which runs when the step is made.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -113,10 +129,13 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         const proto_node, const body = tree.nodeData(node).node_and_node;
         var buffer: [1]Node.Index = undefined;
         const proto = tree.fullFnProto(&buffer, proto_node).?;
-        const b = buildParam(tree, proto) orelse continue;
-        var seen: Seen = .{ .body = body };
+        const param = buildParam(tree, proto);
+        const b = param orelse buildLocal(tree, proto, body) orelse continue;
+        var seen: Seen = .{ .body = body, .handed = param == null };
         try scan(arena, tree, body, b, false, &seen, &helpers);
         if (seen.poisoned) continue;
+        try addReads(arena, tree, findings, &seen, b, &before_cache);
+        if (seen.handed) continue;
         for (seen.probes.items) |call| {
             if (!try toldOf(arena, tree, &seen, b, probedPath(tree, call))) try addProbe(arena, tree, findings, call, b);
         }
@@ -139,10 +158,38 @@ pub fn buildParam(tree: *const Ast, proto: Ast.full.FnProto) ?[]const u8 {
     return null;
 }
 
+/// The name a function with no `*std.Build` parameter gives the build it
+/// is handed inside something else (#433): `b` of `const b = app.b;` or
+/// `const b = dep.builder;`, a statement of its body. Not in a function
+/// that takes a step's `MakeOptions`, which runs when the step is made,
+/// not while the build configures. Only a read of the environment is
+/// asked of such a function (`Seen.handed`): `b.graph.environ_map` says
+/// what `b` is, where a field named `b` may be anything, and a `run` on
+/// it some other type's.
+fn buildLocal(tree: *const Ast, proto: Ast.full.FnProto, body: Node.Index) ?[]const u8 {
+    var params = proto.iterate(tree);
+    while (params.next()) |param| {
+        const t = param.type_expr orelse continue;
+        if (std.mem.endsWith(u8, tree.getNodeSource(t), "MakeOptions")) return null;
+    }
+    var buffer: [2]Node.Index = undefined;
+    for (tree.blockStatements(&buffer, body) orelse return null) |statement| {
+        const decl = tree.fullVarDecl(statement) orelse continue;
+        const init = decl.ast.init_node.unwrap() orelse continue;
+        if (tree.nodeTag(init) != .field_access) continue;
+        const field = tree.tokenSlice(tree.nodeData(init).node_and_token[1]);
+        if (std.mem.eql(u8, field, "b") or std.mem.eql(u8, field, "builder")) return tree.tokenSlice(decl.ast.mut_token + 1);
+    }
+    return null;
+}
+
 /// What a function's body does that the rule asks about.
 const Seen = struct {
     /// The function's body, where a local a call is made on is declared.
     body: Node.Index,
+    /// Whether the build is named by a local (`buildLocal`), not a
+    /// parameter: only its reads of the environment are noted.
+    handed: bool = false,
     /// The `openDir` calls that list a directory of the build root.
     lists: std.ArrayList(Node.Index) = .empty,
     /// The calls that ask whether a path of the build root is there, their
@@ -150,6 +197,13 @@ const Seen = struct {
     probes: std.ArrayList(Node.Index) = .empty,
     /// The calls on `b` that run a program while configuring.
     runs: std.ArrayList(Node.Index) = .empty,
+    /// The calls that read a variable of the environment (#433).
+    reads: std.ArrayList(Node.Index) = .empty,
+    /// The locals declared from the build's environment, `const env =
+    /// &b.graph.environ_map;`, the first few: a read through one is a read
+    /// of it.
+    environs: [4][]const u8 = undefined,
+    environs_len: u8 = 0,
     /// Every `dependOn...` call, for the paths each names.
     told: std.ArrayList(Node.Index) = .empty,
     /// A `dependOnDirectory...` call.
@@ -222,9 +276,10 @@ const Helpers = struct {
 fn scan(arena: Allocator, tree: *const Ast, node: Node.Index, b: []const u8, in_loop: bool, seen: *Seen, helpers: ?*Helpers) Allocator.Error!void {
     if (kept.isNested(tree.nodeTag(node))) return;
     try noteCall(arena, tree, node, b, in_loop, seen, helpers);
-    if (answered(tree, node)) |asked| {
+    try noteEnviron(arena, tree, node, b, seen);
+    if (!seen.handed) if (answered(tree, node)) |asked| {
         if (probesRoot(tree, asked, b, seen.body)) try seen.probes.append(arena, asked);
-    }
+    };
     const loop = in_loop or tree.fullWhile(node) != null or tree.fullFor(node) != null;
     var nodes: std.ArrayList(Node.Index) = .empty;
     try children.append(arena, tree, node, &nodes);
@@ -259,6 +314,51 @@ fn noteCall(arena: Allocator, tree: *const Ast, node: Node.Index, b: []const u8,
     }
 }
 
+/// Notes in `seen` what `node` does with the build's environment (#433):
+/// a read of one variable, `get`, `getPtr` or `contains` with its name,
+/// called on `b.graph.environ_map` or on a local declared from it; or
+/// the declaration of such a local, `const env = &b.graph.environ_map;`
+/// or a copy of it.
+fn noteEnviron(arena: Allocator, tree: *const Ast, node: Node.Index, b: []const u8, seen: *Seen) Allocator.Error!void {
+    if (tree.fullVarDecl(node)) |decl| {
+        const init = decl.ast.init_node.unwrap() orelse return;
+        const map = if (tree.nodeTag(init) == .address_of) tree.nodeData(init).node else init;
+        if (!isEnviron(tree, map, b) or seen.environs_len == seen.environs.len) return;
+        seen.environs[seen.environs_len] = tree.tokenSlice(decl.ast.mut_token + 1);
+        seen.environs_len += 1;
+        return;
+    }
+    var buffer: [1]Node.Index = undefined;
+    const call = tree.fullCall(&buffer, node) orelse return;
+    if (call.ast.params.len != 1 or tree.nodeTag(call.ast.fn_expr) != .field_access) return;
+    const receiver, const method_token = tree.nodeData(call.ast.fn_expr).node_and_token;
+    const method = tree.tokenSlice(method_token);
+    const reads = for ([_][]const u8{ "get", "getPtr", "contains" }) |name| {
+        if (std.mem.eql(u8, method, name)) break true;
+    } else false;
+    if (reads and readsEnviron(tree, receiver, b, seen)) try seen.reads.append(arena, node);
+}
+
+/// Whether `receiver` is the build's environment: `b.graph.environ_map`,
+/// or a local `seen` has declared from it.
+fn readsEnviron(tree: *const Ast, receiver: Node.Index, b: []const u8, seen: *const Seen) bool {
+    if (isEnviron(tree, receiver, b)) return true;
+    for (seen.environs[0..seen.environs_len]) |name| {
+        if (isName(tree, receiver, name)) return true;
+    }
+    return false;
+}
+
+/// Whether `node` is `b.graph.environ_map`, the environment `zig build`
+/// was started in, as the build parameter `b` holds it.
+fn isEnviron(tree: *const Ast, node: Node.Index, b: []const u8) bool {
+    if (tree.nodeTag(node) != .field_access) return false;
+    const graph, const map = tree.nodeData(node).node_and_token;
+    if (!std.mem.eql(u8, tree.tokenSlice(map), "environ_map") or tree.nodeTag(graph) != .field_access) return false;
+    const of, const field = tree.nodeData(graph).node_and_token;
+    return std.mem.eql(u8, tree.tokenSlice(field), "graph") and isName(tree, of, b);
+}
+
 /// The methods `noteCall` notes a call to.
 const Method = enum {
     openDir,
@@ -287,10 +387,40 @@ fn isName(tree: *const Ast, node: Node.Index, name: []const u8) bool {
 /// looked for.
 fn addRuns(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding), seen: *const Seen, b: []const u8, before_cache: *?bool) Allocator.Error!void {
     if (seen.runs.items.len == 0 or seen.told.items.len > 0) return;
+    if (beforeCache(tree, before_cache)) return;
+    for (seen.runs.items) |call| try addRun(arena, tree, findings, call, b);
+}
+
+/// Appends a finding for each variable of the environment `seen` reads,
+/// in a file for a Zig with a configure cache (#433). Nothing a script
+/// can depend on tells the cache of the environment, so only turning it
+/// off does, which `check` has asked of the function before this.
+/// `before_cache` is as for `addRuns`.
+fn addReads(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding), seen: *const Seen, b: []const u8, before_cache: *?bool) Allocator.Error!void {
+    if (seen.reads.items.len == 0 or beforeCache(tree, before_cache)) return;
+    for (seen.reads.items) |call| {
+        var buffer: [1]Node.Index = undefined;
+        const variable = tree.fullCall(&buffer, call).?.ast.params[0];
+        try findings.append(arena, .{
+            .offset = tree.tokenStart(tree.firstToken(call)),
+            .hint = try arena.print("read it where it is used, not while configuring: a program a step runs has the environment of the build that runs it; or take it as an option, `{s}.option(...)`, which the configure cache does go by; or `{s}.graph.poisonCache()` beside it, which configures anew on every build", .{ b, b }),
+            .detail = .{ .cached = .{
+                .path = switch (tree.nodeTag(variable)) {
+                    .string_literal, .identifier, .field_access => tree.getNodeSource(variable),
+                    else => "...",
+                },
+                .shape = .read,
+            } },
+        });
+    }
+}
+
+/// Whether the file is for a Zig before 0.17, which has no configure
+/// cache (`readsBuildRoot`), looked for once and kept in `before_cache`.
+fn beforeCache(tree: *const Ast, before_cache: *?bool) bool {
     const before = before_cache.* orelse readsBuildRoot(tree);
     before_cache.* = before;
-    if (before) return;
-    for (seen.runs.items) |call| try addRun(arena, tree, findings, call, b);
+    return before;
 }
 
 /// Whether the file reads a field named `build_root`: `b.build_root`, the
@@ -728,6 +858,7 @@ fn expectCached(source: [:0]const u8, expected: []const u8) !void {
             .walked => " walked",
             .probed => " probed",
             .ran => " ran",
+            .read => " read",
         } });
     }
     try expect.findings(@src(), expected, out.written());
@@ -913,6 +1044,7 @@ test "a program run while the build configures (#344)" {
         \\1:59 "git" ran
         \\2:67 "git" ran
         \\3:62 "git" ran
+        \\4:73 "PKG_CONFIG" read
         \\4:139 pkg_config ran
         \\5:73 command ran
         \\6:73 ... ran
@@ -920,6 +1052,68 @@ test "a program run while the build configures (#344)" {
         \\8:77 "git" ran
         \\
     );
+}
+
+test "a variable of the environment read while the build configures (#433)" {
+    try expectCached(
+        \\pub fn build(b: *std.Build) void { const name = b.graph.environ_map.get("STEP_NAME") orelse "none"; _ = b.step(name, "named by the environment"); }
+        \\fn browser(b: *std.Build, run: *std.Build.Step.Run) void { run.addArg(b.graph.environ_map.get("CHROMIUM") orelse "chromium"); }
+        \\fn ci(b: *std.Build) bool { return b.graph.environ_map.contains("CI"); }
+        \\fn pointer(b: *std.Build) bool { return b.graph.environ_map.getPtr("HOME") != null; }
+        // Through a local declared from it, by address or by copy, and a
+        // variable named by a constant.
+        \\fn alias(b: *std.Build) void { const env = &b.graph.environ_map; if (env.get("PATH")) |v| use(v); if (env.get(sdk_root)) |v| use(v); }
+        \\fn copy(b: *std.Build) void { const env = b.graph.environ_map; if (env.contains(if (windows) "LOCALAPPDATA" else "HOME")) use("home"); }
+        // A dependency on a path tells the cache nothing of the environment.
+        \\fn told(b: *std.Build) ?[]const u8 { b.dependOnFileContents(b.path("VERSION")); return b.graph.environ_map.get("VERSION"); }
+        // The build handed in a struct, as a local of the function.
+        \\fn special(app: App, cmd: []const []const u8) void { const b = app.b; const run = b.addSystemCommand(cmd); run.addArg(b.graph.environ_map.get("CHROMIUM") orelse "chromium"); }
+        \\fn dependency(dep: *std.Build.Dependency) bool { const b = dep.builder; return b.graph.environ_map.contains("CI"); }
+    ,
+        \\1:49 "STEP_NAME" read
+        \\2:71 "CHROMIUM" read
+        \\3:36 "CI" read
+        \\4:41 "HOME" read
+        \\5:70 "PATH" read
+        \\5:103 sdk_root read
+        \\6:68 ... read
+        \\7:88 "VERSION" read
+        \\8:119 "CHROMIUM" read
+        \\9:80 "CI" read
+        \\
+    );
+}
+
+test "not reported: the cache turned off, another map, a write, at make time, or for a Zig before 0.17 (#433)" {
+    try expectCached(
+        \\fn poisoned(b: *std.Build) ?[]const u8 { b.graph.poisonCache(); return b.graph.environ_map.get("CHROMIUM"); }
+        \\fn found(b: *std.Build) ?[]const u8 { _ = b.findProgram(.{ .names = &.{"node"} }); return b.graph.environ_map.get("CHROMIUM"); }
+        \\fn noCache(b: *std.Build) void { b.graph.poisonCache(); }
+        \\fn helperPoisons(b: *std.Build) ?[]const u8 { noCache(b); return b.graph.environ_map.get("CHROMIUM"); }
+        // Not the build's environment: another map, another build's, a
+        // step's own, and a local that is not declared from it.
+        \\fn other(b: *std.Build, map: *const Map, run: *std.Build.Step.Run) void { _ = b; _ = map.get("CI"); _ = run.environ_map.?.get("CI"); _ = b.graph.names.get("CI"); _ = b.modules.contains("CI"); }
+        \\fn another(b: *std.Build, dep: *std.Build.Dependency) bool { _ = b; return dep.builder.graph.environ_map.contains("CI"); }
+        \\fn unrelated(b: *std.Build) void { const env = b.graph.names; _ = env.get("CI"); }
+        // Not a read of one variable.
+        \\fn written(b: *std.Build) !void { try b.graph.environ_map.put("CI", "1"); _ = b.graph.environ_map.count(); _ = b.graph.environ_map.swapRemove("CI"); _ = b.graph.environ_map.get(); _ = b.graph.environ_map.get("A", "B"); }
+        // When a step is made, the environment is the one of that build.
+        \\fn make(s: *std.Build.Step, options: std.Build.Step.MakeOptions) !void { _ = options; const b = s.owner; _ = b.graph.environ_map.get("CI"); }
+        \\fn makeApp(app: *App, options: Step.MakeOptions) !void { _ = options; const b = app.b; _ = b.graph.environ_map.get("CI"); }
+        // A build named by a local is asked only for the environment: a
+        // field named `b` may be anything.
+        \\fn pair(p: Pair) []const u8 { const b = p.b; if (b.root.access(p.io, "x", .{})) |_| {} else |_| {} return b.run(&.{"git"}); }
+        // No build is named: a field of another name, and no statement of
+        // the function's own.
+        \\fn owner(s: *Step) void { const b = s.owner; _ = b.graph.environ_map.get("CI"); }
+        \\fn nested(app: App) void { if (app.on) { const b = app.b; _ = b.graph.environ_map.get("CI"); } }
+    , "");
+    // A file that reads `build_root` anywhere is for a Zig before 0.17,
+    // whose configure phase always runs.
+    try expectCached(
+        \\fn ci(b: *std.Build) bool { return b.graph.environ_map.contains("CI"); }
+        \\fn root(b: *std.Build) []const u8 { return b.build_root.path orelse "."; }
+    , "");
 }
 
 test "not reported: a run that is told, turns the cache off, is at make time, or for a Zig before 0.17 (#344)" {

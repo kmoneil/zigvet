@@ -313,6 +313,9 @@ pub const Finding = struct {
             probed,
             /// Run while configuring (#344).
             ran,
+            /// A variable of the environment read while configuring
+            /// (#433): `path` is its name, as written.
+            read,
         };
     };
 
@@ -939,6 +942,7 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
             .listed => try w.print("lists `{s}` to decide what to build, and nothing here tells Zig's configure cache, so a file added there is not seen until something else changes the build", .{c.path}),
             .probed => try w.print("asks whether `{s}` is there to decide what to build, and nothing here tells Zig's configure cache, so one made or removed later is not seen until something else changes the build", .{c.path}),
             .ran => try w.print("runs `{s}` while the build configures, and nothing here tells Zig's configure cache, so later builds reuse what it printed and do not run it until something else changes the build", .{c.path}),
+            .read => try w.print("reads `{s}` from the environment while the build configures, and Zig's configure cache does not go by the environment, so later builds go on with the value this one saw until something else changes the build", .{c.path}),
         },
         .unrun => |u| if (u.tests == 1)
             try w.writeAll("nothing the tests reach refers to this file, so its test never runs")

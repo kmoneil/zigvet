@@ -5,9 +5,9 @@ parent: Rules
 
 # cached
 
-A build script that lists a directory, asks whether a path is there, or
-runs a program, to decide what to build, and never tells Zig's configure
-cache.
+A build script that lists a directory, asks whether a path is there, runs
+a program, or reads the environment, to decide what to build, and never
+tells Zig's configure cache.
 
 ```zig
 var dir = try b.root.openDir(b.graph.io, "test", .{ .iterate = true });
@@ -68,6 +68,36 @@ answer changes. Or `b.graph.poisonCache()` beside it, which configures
 anew on every build. For a commit, a dependency on what git writes at
 each one, `b.dependOnFileMetadata(b.path(".git/logs/HEAD"))`, works as
 well, though not for what `git diff` reports.
+
+And from reading the environment while the build configures
+([#433](https://github.com/kmoneil/zigvet/issues/433)):
+
+```zig
+const run = b.addSystemCommand(&.{"node"});
+run.addFileArg(b.path("browser_test.mjs"));
+run.addArg(b.graph.environ_map.get("CHROMIUM") orelse "chromium");
+```
+
+The configure cache does not go by the environment, and nothing a script
+can depend on tells it of a variable. A build after `CHROMIUM` changes
+reuses the graph with the old browser in it:
+
+```
+$ STEP_NAME=first zig build -l    # a step named by the variable
+  first
+$ STEP_NAME=second zig build -l
+  first
+```
+
+The fix is to read the variable where it is used. A program a step runs
+has the environment of the build that runs it, so the test script can
+read `CHROMIUM` itself. Or take it as an option, `b.option(...)`, which
+the cache does go by (`zig build -Dchromium=...`). Or
+`b.graph.poisonCache()` beside it, which configures anew on every build.
+Handing the value on with `run.setEnvironmentVariable` does not do it:
+the value is still the one read while configuring, and in Zig 0.17.1 a
+step given a variable of its own runs with the whole environment of the
+build that configured, not the one that runs it.
 
 ## What cached reports
 
@@ -132,6 +162,21 @@ step's make function, which runs on every build, has no `*std.Build`
 parameter, and is not read; a function with one that is called only from
 a make function is reported all the same.
 
+And a call to `get`, `getPtr` or `contains` with one argument, on
+`b.graph.environ_map` or on a local declared from it (`const env =
+&b.graph.environ_map;`), when the function does not turn the cache off
+with `poisonCache` or `findProgram`, in the function or in a function of
+the file it calls. A dependency does not count: none tells the cache of
+the environment. For this, a function with no `*std.Build` parameter is
+read too where a statement of its own names the build it was handed
+inside something else, `const b = app.b;` or `const b = dep.builder;`,
+unless it takes a step's `MakeOptions`. The rest of the rule is not asked
+of such a function: `b.graph.environ_map` says what `b` is, where a field
+named `b` may be anything, and a `run` on it another type's. Not
+reported: a file that reads a `build_root` field, as above; the
+environment of another build (`dep.builder.graph.environ_map`) or of a
+step (`run.environ_map`); and the map handed whole to a call.
+
 ## Found in real code
 
 Over Zig 0.17.0's standard library and compiler sources and the
@@ -165,5 +210,16 @@ already, and are not reported: a language server with a dependency on
 that find git with `findProgram` first, which turns the cache off. Three
 projects that run programs while configuring are for Zig 0.16, and read
 `b.build_root`, and are left out.
+
+Of variables read while configuring
+([#433](https://github.com/kmoneil/zigvet/issues/433)), it reports none
+in Zig 0.17.1's standard library, three in two application repos, and
+nine in three of the public projects, each a value kept from the first
+build: a browser's path given to a test run in two places, the one the
+issue was written for, and a test database's URL made a build option; an
+Android NDK's and SDK's directories, `PKG_CONFIG`, and the `PATH` copied
+into the environment of two `xcodebuild` steps; `SDKROOT` and a test
+filter; and a switch for linking OpenSSL. One project that reads
+`JAVA_HOME` and `CI` so is for Zig 0.16 and is left out.
 
 [All rules](index.md)

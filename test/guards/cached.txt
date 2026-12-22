@@ -116,8 +116,8 @@ file src/cached.zig
 +    if (seen.runs.items.len == 0) return;
 
 == not in a file for a Zig before 0.17
--    if (before) return;
-+    if (false and before) return;
+-    if (beforeCache(tree, before_cache)) return;
++    if (false and beforeCache(tree, before_cache)) return;
 
 == a read of build_root, not another field
 -        if (std.mem.eql(u8, tree.tokenSlice(tree.nodeData(node).node_and_token[1]), "build_root")) return true;
@@ -155,3 +155,35 @@ file src/cached.zig
 == of a start alone, only the directories it holds whole
 -    const asked = if (path.whole) path.text else path.text[0 .. std.mem.findScalarLast(u8, path.text, '/') orelse return false];
 +    const asked = path.text;
+
+== a read of the environment is of the build's own map (#433)
+-    return std.mem.eql(u8, tree.tokenSlice(field), "graph") and isName(tree, of, b);
++    return std.mem.eql(u8, tree.tokenSlice(field), "graph") and (true or isName(tree, of, b));
+
+== a read of the environment is of the map named environ_map (#433)
+-    if (!std.mem.eql(u8, tree.tokenSlice(map), "environ_map") or tree.nodeTag(graph) != .field_access) return false;
++    if ((false and !std.mem.eql(u8, tree.tokenSlice(map), "environ_map")) or tree.nodeTag(graph) != .field_access) return false;
+
+== a read of the environment names one variable (#433)
+-    if (call.ast.params.len != 1 or tree.nodeTag(call.ast.fn_expr) != .field_access) return;
++    if (call.ast.params.len == 0 or tree.nodeTag(call.ast.fn_expr) != .field_access) return;
+
+== a read of the environment is a get, a getPtr or a contains (#433)
+-    if (reads and readsEnviron(tree, receiver, b, seen)) try seen.reads.append(arena, node);
++    if ((reads or true) and readsEnviron(tree, receiver, b, seen)) try seen.reads.append(arena, node);
+
+== a file for a Zig before 0.17 has no configure cache to read the environment past (#433)
+-    if (seen.reads.items.len == 0 or beforeCache(tree, before_cache)) return;
++    if (seen.reads.items.len == 0 or (false and beforeCache(tree, before_cache))) return;
+
+== a function that takes a step's MakeOptions runs when the step is made (#433)
+-        if (std.mem.endsWith(u8, tree.getNodeSource(t), "MakeOptions")) return null;
++        if (false and std.mem.endsWith(u8, tree.getNodeSource(t), "MakeOptions")) return null;
+
+== the build a function names is a field called b or builder (#433)
+-        if (std.mem.eql(u8, field, "b") or std.mem.eql(u8, field, "builder")) return tree.tokenSlice(decl.ast.mut_token + 1);
++        if (true or std.mem.eql(u8, field, "b")) return tree.tokenSlice(decl.ast.mut_token + 1);
+
+== a build named by a local is asked only for the environment (#433)
+-        if (seen.handed) continue;
++        if (false and seen.handed) continue;
