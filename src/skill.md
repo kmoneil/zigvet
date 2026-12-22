@@ -127,7 +127,8 @@ and the fix reports nothing.
   analyses names it.
 - hoard: a fuzz target keeps memory past one input, from an allocator
   the test runner does not check.
-- skipped: an `errdefer` that prints, run by a test's skip.
+- skipped: an `errdefer` that prints, run by a test's skip; a
+  skip said as `return;`.
 
 ### escape
 
@@ -1682,7 +1683,9 @@ prints what a failure saw prints it for a test that only skipped, and
 `zig build test` shows that with a `failed command:` line on a run that
 passes; through `std.log.err`, the runner counts an error logged, and the
 run fails. Followed through names the file declares (`const log =
-std.log.scoped(.db);`).
+std.log.scoped(.db);`). And a test that leaves by a bare `return` before
+it tests anything (`if (dialect != .postgres) return;`) is counted
+passed: say `return error.SkipZigTest;`.
 
 ```zig
 const std = @import("std");

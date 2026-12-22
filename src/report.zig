@@ -693,12 +693,18 @@ pub const Finding = struct {
 
     pub const Skipped = struct {
         /// The call the `errdefer` makes, as written: `std.debug.print`.
+        /// For `unsaid`, what the `if` the `return` is under tests, as
+        /// written: `dialect != .postgres`.
         call: []const u8,
         /// The `errdefer`'s line, from 1.
-        line: usize,
+        line: usize = 0,
         /// Whether it logs an error, which the test runner counts a
         /// failure.
-        fails: bool,
+        fails: bool = false,
+        /// A test that leaves by a bare `return` before it has tested
+        /// anything, where it meant to skip (#439): no `errdefer` is in
+        /// it.
+        unsaid: bool = false,
     };
 
     /// An allow comment that suppresses nothing, and why.
@@ -1050,6 +1056,7 @@ fn writeUnseen(w: *Writer, u: Finding.Unseen) Writer.Error!void {
 /// skipped's message: the `errdefer` a skip runs, what it calls, and what
 /// that does to a run where the test only skips.
 fn writeSkipped(w: *Writer, s: Finding.Skipped) Writer.Error!void {
+    if (s.unsaid) return w.print("this `return` leaves the test when `{s}`, before it has tested anything, and the test runner counts it passed, not skipped: nothing a run prints says the test did not run", .{s.call});
     try w.print("`return error.SkipZigTest` runs the `errdefer` on line {d}, which calls `{s}`: a skip is an error return, ", .{ s.line, s.call });
     try w.writeAll(if (s.fails)
         "and the test runner fails a run that logs an error, so a test that only skips fails it"

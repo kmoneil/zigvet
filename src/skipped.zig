@@ -1,5 +1,6 @@
 //! Rule forty-one, skipped: a `return error.SkipZigTest` with an
-//! `errdefer` in scope that prints or logs.
+//! `errdefer` in scope that prints or logs, or a test that skips without
+//! saying so.
 //!
 //!     test "a probe" {
 //!         const out = probe();
@@ -36,6 +37,21 @@
 //! skip, in a block that ended before it, or in a function around the one
 //! it returns from; and a skip from a call (`try requireNetwork()`), whose
 //! errors are not followed.
+//!
+//! The other way round is a skip nobody is told of (#439):
+//!
+//!     test "postgres: a login waits for the row's lock" {
+//!         if (dialect != .postgres) return;
+//!         ...
+//!     }
+//!
+//! The runner counts a test that returns as passed, so "all tests passed"
+//! covers one that ran nothing. What is reported is a `return` with no
+//! value under an `if` with no `else`, among a test's own statements,
+//! before the first that holds a `try` or a call of an `expect...`, in a
+//! test that has such a statement after it (`unsaid`). A test that tests
+//! nothing either way, a `test { _ = @import("x.zig"); }`, has nothing to
+//! skip.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -54,8 +70,11 @@ const Types = types.Types;
 /// `errdefer` that prints or logs. Everything is allocated with `arena`.
 pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
     var t: ?Types = null;
+    // The nodes still to read of a statement, kept from one to the next.
+    var scratch: std.ArrayList(Node.Index) = .empty;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
+        if (tree.nodeTag(node) == .test_decl) try unsaid(arena, tree, node, findings, &scratch);
         if (!isSkip(tree, node)) continue;
         if (t == null) t = try .init(arena, tree);
         const armed = try printing(arena, t.?, node) orelse continue;
@@ -73,6 +92,74 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
 }
 
 const hint = "test for the skip and return it before the `errdefer` is set: an `errdefer` cannot tell a skip from a failure";
+
+/// Appends a finding for each bare `return` the test `test_decl` leaves
+/// by before it has tested anything (#439): `if (dialect != .postgres)
+/// return;` among its first statements, before any `try` and any call
+/// of an `expect...`. The test runner counts such a test passed, where
+/// `return error.SkipZigTest` has it counted skipped. `scratch` is
+/// `tests`'s.
+fn unsaid(arena: Allocator, tree: *const Ast, test_decl: Node.Index, findings: *std.ArrayList(Finding), scratch: *std.ArrayList(Node.Index)) Allocator.Error!void {
+    var buffer: [2]Node.Index = undefined;
+    const statements = tree.blockStatements(&buffer, tree.nodeData(test_decl).opt_token_and_node[1]) orelse return;
+    // Kept only if the test goes on to test something: one that tests
+    // nothing either way has nothing to skip.
+    const found = findings.items.len;
+    for (statements) |statement| {
+        if (try bareReturn(arena, tree, statement, scratch)) |left| {
+            try findings.append(arena, .{
+                .offset = tree.tokenStart(tree.firstToken(left)),
+                .hint = "say it is skipped, `return error.SkipZigTest;`, which the runner counts apart from the tests that passed",
+                .detail = .{ .skipped = .{ .call = tree.getNodeSource(tree.fullIf(statement).?.ast.cond_expr), .unsaid = true } },
+            });
+            // A probe in its condition is not the test.
+            continue;
+        }
+        if (try tests(arena, tree, statement, scratch)) return;
+    }
+    findings.shrinkRetainingCapacity(found);
+}
+
+/// The `return` with no value that `statement` leaves by, when it is an
+/// `if` with no `else` and no capture whose branch is that `return`,
+/// alone or at the end of a block that tests nothing before it (`{
+/// std.debug.print("no database\n", .{}); return; }`).
+fn bareReturn(arena: Allocator, tree: *const Ast, statement: Node.Index, scratch: *std.ArrayList(Node.Index)) Allocator.Error!?Node.Index {
+    const full = tree.fullIf(statement) orelse return null;
+    if (full.ast.else_expr != .none or full.payload_token != null) return null;
+    var buffer: [2]Node.Index = undefined;
+    const body = tree.blockStatements(&buffer, full.ast.then_expr) orelse &[_]Node.Index{full.ast.then_expr};
+    if (body.len == 0) return null;
+    const last = body[body.len - 1];
+    if (tree.nodeTag(last) != .@"return" or tree.nodeData(last).opt_node != .none) return null;
+    for (body[0 .. body.len - 1]) |before| {
+        if (try tests(arena, tree, before, scratch)) return null;
+    }
+    return last;
+}
+
+/// Whether `node` holds a `try` or a call of a function named
+/// `expect...`: where a test starts to test. `scratch` holds the nodes
+/// still to read.
+fn tests(arena: Allocator, tree: *const Ast, node: Node.Index, nodes: *std.ArrayList(Node.Index)) Allocator.Error!bool {
+    nodes.clearRetainingCapacity();
+    try nodes.append(arena, node);
+    while (nodes.pop()) |n| {
+        if (tree.nodeTag(n) == .@"try") return true;
+        var buffer: [1]Node.Index = undefined;
+        if (tree.fullCall(&buffer, n)) |call| {
+            const callee = call.ast.fn_expr;
+            const name = switch (tree.nodeTag(callee)) {
+                .identifier => tree.tokenSlice(tree.nodeMainToken(callee)),
+                .field_access => tree.tokenSlice(tree.nodeData(callee).node_and_token[1]),
+                else => "",
+            };
+            if (std.mem.startsWith(u8, name, "expect")) return true;
+        }
+        try children.append(arena, tree, n, nodes);
+    }
+    return false;
+}
 
 /// Whether `node` is `return error.SkipZigTest`.
 fn isSkip(tree: *const Ast, node: Node.Index) bool {
@@ -212,6 +299,10 @@ fn expectSkipped(source: [:0]const u8, expected: []const u8) !void {
     for (findings.items) |finding| {
         const loc = report.location(source, finding.offset);
         const s = finding.detail.skipped;
+        if (s.unsaid) {
+            try out.writer.print("{d}:{d} unsaid when {s}\n", .{ loc.line + 1, loc.column + 1, s.call });
+            continue;
+        }
         try out.writer.print("{d}:{d} {s} (line {d}{s})\n", .{ loc.line + 1, loc.column + 1, s.call, s.line, if (s.fails) ", fails" else "" });
     }
     try expect.findings(@src(), expected, out.written());
@@ -268,6 +359,44 @@ test "a skip with an errdefer in scope that prints or logs (#382)" {
         \\31:5 std.log.err (line 29, fails)
         \\
     );
+}
+
+test "a test that leaves by a bare return before it has tested anything (#439)" {
+    try expectSkipped(
+        \\test "lock" { if (dialect != .postgres) return; try std.testing.expect(true); }
+        \\test "block" { const os = builtin.os.tag; defer done(); if (os == .windows) { return; } try run(); }
+        // What the block does before it leaves tests nothing.
+        \\test "said" { if (!enabled) { std.debug.print("no database\n", .{}); return; } try run(); }
+        \\test "two" { if (comptime !supports_threads) return; if (builtin.single_threaded) return; try run(); }
+        // A probe in the condition is not the test.
+        \\test "probe" { if (!try reachable()) return; try run(); }
+    ,
+        \\1:41 unsaid when dialect != .postgres
+        \\2:79 unsaid when os == .windows
+        \\3:70 unsaid when !enabled
+        \\4:46 unsaid when comptime !supports_threads
+        \\4:83 unsaid when builtin.single_threaded
+        \\5:38 unsaid when !try reachable()
+        \\
+    );
+}
+
+test "not a test left unsaid: a skip, after it has tested, an else, a capture, a value, not a test's own statement (#439)" {
+    try expectSkipped(
+        \\test "skip" { if (dialect != .postgres) return error.SkipZigTest; try run(); }
+        \\test "after a try" { try run(); if (done) return; try more(); }
+        \\test "after an expect" { expect(ready) catch unreachable; if (done) return; }
+        \\test "after a try in a declaration" { const db = try open(); if (db.empty) return; try run(db); }
+        \\test "else" { if (small) return else try run(); }
+        \\test "capture" { if (maybe) |_| return; try run(); }
+        \\test "tested before leaving" { if (bad) { try cleanup(); return; } try run(); }
+        \\test "nothing after" { if (bad) { return; } }
+        \\test "nothing tested after" { if (bad) return; work(); }
+        \\test "nested" { for (items) |item| { if (item == 0) return; } try run(); }
+        \\test "inner" { const S = struct { fn f(x: bool) void { if (x) return; } }; try S.g(); }
+        \\fn helper(x: bool) void { if (x) return; work(); }
+        \\fn failing(x: bool) !void { if (x) return; try work(); }
+    , "");
 }
 
 test "not a skip with a printing errdefer in scope" {

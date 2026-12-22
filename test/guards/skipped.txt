@@ -44,3 +44,23 @@ file src/skipped.zig
 == err and warn, not info or debug, which print nothing at the default level
 -        .{ .log, "warn", .warn },
 +        .{ .log, "warn", .warn }, .{ .log, "info", .warn }, .{ .log, "debug", .warn },
+
+== a bare return, not one of a value or an error (#439)
+-    if (tree.nodeTag(last) != .@"return" or tree.nodeData(last).opt_node != .none) return null;
++    if (tree.nodeTag(last) != .@"return") return null;
+
+== an if with no else and no capture (#439)
+-    if (full.ast.else_expr != .none or full.payload_token != null) return null;
++    if (false and (full.ast.else_expr != .none or full.payload_token != null)) return null;
+
+== a block that tests something before it leaves is not a skip (#439)
+-        if (try tests(arena, tree, before, scratch)) return null;
++        if (false and try tests(arena, tree, before, scratch)) return null;
+
+== a return after the test has tested something ends it, and is no skip (#439)
+-        if (try tests(arena, tree, statement, scratch)) return;
++        if (false and try tests(arena, tree, statement, scratch)) return;
+
+== a test that goes on to test nothing has nothing to skip (#439)
+-    findings.shrinkRetainingCapacity(found);
++    _ = found;
