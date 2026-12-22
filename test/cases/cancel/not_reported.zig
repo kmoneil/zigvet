@@ -1,11 +1,11 @@
-// Not reported: code no task runs, and in a task, what is outside a loop,
-// in a defer, or handled.
+// Not reported: an Io call that is no wait in code no task runs, and in a
+// task, what is outside a loop, in a defer, or handled.
 const std = @import("std");
 const Io = std.Io;
 
-fn notATask(io: Io) void {
+fn notATask(io: Io, dir: Io.Dir) void {
     while (true) {
-        io.sleep(.fromMilliseconds(1), .awake) catch {};
+        dir.deleteTree(io, "x") catch {};
     }
 }
 fn task(io: Io, dir: Io.Dir) Io.Cancelable!void {

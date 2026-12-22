@@ -17,6 +17,17 @@
 //! two reports over the same code: a real bug, and a test task nothing
 //! cancels.
 //!
+//! A wait is the exception (#427): dropped in a loop, it is reported in any
+//! function that is given its Io, a parameter named `io`, task or not.
+//! Such a function waits in its caller's task, which another file may
+//! start, and its loop goes round again with the cancel spent whoever runs
+//! it: a retry that backs off with a sleep, a teardown that polls a
+//! counter, a gate that waits on a condition for a turn. A function with
+//! an Io of its own (a thread's `self.io`, a test's `std.testing.io`) is
+//! left as before: in any function, the same reading made 42 more reports
+//! over the corpus, test helpers' polls and threads' loops that nothing is
+//! seen to cancel.
+//!
 //! An Io call is known by name: one passed `io` or a field named `io`
 //! (`self.io`), or called on one (`io.sleep(...)`). The Io may ride inside
 //! an argument (#426): a struct literal's field (`.{ .io = io }`), or what
@@ -149,6 +160,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         }
     }
     try rule.mapped(&handed);
+    try rule.waitsDropped();
     if (tasks.count() == 0) return;
 
     // The file's functions by name, and the ones a task runs: a task's own,
@@ -247,6 +259,32 @@ const Rule = struct {
     types: ?Types = null,
     /// Whether the file writes `Cancel` anywhere: `returnsCanceled`.
     writes_cancel: ?bool = null,
+    /// Each catch `waitsDropped` reported, which a task's walk may come to
+    /// again and is to report once.
+    waited: std.AutoHashMapUnmanaged(Node.Index, void) = .empty,
+
+    /// Reports every wait whose error is dropped in a loop, with
+    /// `catch {}` or `catch continue`, in a function that is given its Io,
+    /// a parameter named `io` (#427). Such a function waits in its
+    /// caller's task, which another file may start, and the loop goes
+    /// round again with the cancel spent whoever runs it. A function that
+    /// takes no Io has one of its own (a thread's, a test's
+    /// `std.testing.io`), which the syntax shows nothing to cancel. Not in
+    /// a `defer`, where the function is leaving, and not in a test.
+    fn waitsDropped(r: *Rule) Allocator.Error!void {
+        const tree = r.tree;
+        for (0..tree.nodes.len) |i| {
+            const node: Node.Index = @fromBackingInt(@intCast(i));
+            if (tree.nodeTag(node) != .@"catch" or !drops(tree, node)) continue;
+            const callee = try r.ioCall(tree.nodeData(node).node_and_node[0]) orelse continue;
+            if (!isWait(calleeName(tree, callee) orelse "")) continue;
+            const function = loopedIn(try r.fileTypes(), node) orelse continue;
+            if (!takesIo(tree, function)) continue;
+            if (try r.cannotCancel(callee)) continue;
+            try r.dropped(node, hint);
+            try r.waited.put(r.arena, node, {});
+        }
+    }
 
     /// Reports every Io call whose handler returns another error in place
     /// of whatever the call returned: a wait in any function, and any other
@@ -590,17 +628,7 @@ const Rule = struct {
         const tree = r.tree;
         const lhs, const rhs = tree.nodeData(node).node_and_node;
         const catch_token = tree.nodeMainToken(node);
-        // `catch |err|` would not compile with an empty handler; `|_|` does.
-        if (tree.tokenTag(catch_token + 1) == .pipe and !std.mem.eql(u8, tree.tokenSlice(catch_token + 2), "_")) return;
-        const drops = switch (tree.nodeTag(rhs)) {
-            .block_two, .block_two_semicolon => blk: {
-                const first, const second = tree.nodeData(rhs).opt_node_and_opt_node;
-                break :blk first == .none and second == .none;
-            },
-            .@"continue" => true,
-            else => false,
-        };
-        if (!drops) return;
+        if (!drops(tree, node) or r.waited.contains(node)) return;
         const callee = try r.ioCall(lhs) orelse return;
         const last = tree.lastToken(rhs);
         const end = tree.tokenStart(last) + tree.tokenSlice(last).len;
@@ -614,6 +642,51 @@ const Rule = struct {
         });
     }
 };
+
+/// Whether the catch `node` drops what it caught: `catch {}`,
+/// `catch |_| {}` or `catch continue`.
+fn drops(tree: *const Ast, node: Node.Index) bool {
+    const rhs = tree.nodeData(node).node_and_node[1];
+    const catch_token = tree.nodeMainToken(node);
+    // `catch |err|` would not compile with an empty handler; `|_|` does.
+    if (tree.tokenTag(catch_token + 1) == .pipe and !std.mem.eql(u8, tree.tokenSlice(catch_token + 2), "_")) return false;
+    return switch (tree.nodeTag(rhs)) {
+        .block_two, .block_two_semicolon => blk: {
+            const first, const second = tree.nodeData(rhs).opt_node_and_opt_node;
+            break :blk first == .none and second == .none;
+        },
+        .@"continue" => true,
+        else => false,
+    };
+}
+
+/// The function `node` is in, when it is in a loop of that function and
+/// in no `defer` or `errdefer` on the way to it. Null otherwise, and in a
+/// test, which is no function.
+fn loopedIn(t: Types, node: Node.Index) ?Node.Index {
+    const tree = t.tree;
+    var looping = false;
+    var up = t.parents[@backingInt(node)].unwrap();
+    while (up) |parent| : (up = t.parents[@backingInt(parent)].unwrap()) {
+        switch (tree.nodeTag(parent)) {
+            .@"defer", .@"errdefer" => return null,
+            .fn_decl => return if (looping) parent else null,
+            else => |tag| looping = looping or isLoop(tag),
+        }
+    }
+    return null;
+}
+
+/// Whether `fn_decl` is given its Io: a parameter named `io`.
+fn takesIo(tree: *const Ast, fn_decl: Node.Index) bool {
+    var buffer: [1]Node.Index = undefined;
+    const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
+    var params = proto.iterate(tree);
+    while (params.next()) |param| {
+        if (std.mem.eql(u8, tree.tokenSlice(param.name_token orelse continue), "io")) return true;
+    }
+    return false;
+}
 
 /// The callee of `node` if it is an Io call: passed `io` or a field named
 /// `io`, alone or inside an argument (`carriesIo`), or called on one.
@@ -1401,10 +1474,53 @@ test "a callee with no name: no wait, but an Io call all the same (#288)" {
     );
 }
 
-test "not reported: outside tasks and their loops, cancel and await, defer, handlers that do something" {
-    // Nothing here is handed to `async` or `concurrent`, so nothing is a task.
+test "a wait dropped in a loop of a function given its Io, task or not (#427)" {
     try expectDropped(
+        \\const std = @import("std");
+        \\const Io = std.Io;
+        \\pub fn sleep(io: Io, ms: u32) Io.Cancelable!void { try io.sleep(.fromMilliseconds(ms), .awake); }
+        \\pub fn waitStd(io: Io, busy: *Busy) void { while (busy.load(.acquire) > 0) io.sleep(.fromMilliseconds(10), .awake) catch {}; }
+        \\pub fn waitWrapped(io: Io, busy: *Busy) void { while (busy.load(.acquire) > 0) sleep(io, 10) catch {}; }
+        \\pub fn turn(io: Io) error{Overloaded}!void { var left: u32 = 3; while (gate.running >= gate.at_once) { if (left == 0) return error.Overloaded; left -= 1; gate.ended.waitTimeout(io, &gate.mutex, .{}) catch {}; } }
+        \\fn retry(io: Io, conn: *Conn) !void { for (0..3) |n| { if (conn.send()) return; io.sleep(.fromMilliseconds(n), .awake) catch continue; } }
+        \\fn worded(gpa: Allocator, io: Io) void { _ = gpa; while (true) io.sleep(.fromMilliseconds(1), .awake) catch |_| {}; }
+        // A task's own loop is reported once.
         \\fn worker(io: Io) void { while (true) io.sleep(.fromMilliseconds(1), .awake) catch {}; }
+        \\fn start(io: Io) !void { _ = try io.concurrent(worker, .{io}); }
+    ,
+        \\4:116 io.sleep catch {}
+        \\5:94 sleep catch {}
+        \\6:200 gate.ended.waitTimeout catch {}
+        \\7:120 io.sleep catch continue
+        \\8:103 io.sleep catch |_| {}
+        \\9:78 io.sleep catch {}
+        \\
+    );
+}
+
+test "not reported: a wait dropped in a loop by a function with an Io of its own, in a defer, in a test, once, or no wait (#427)" {
+    try expectDropped(
+        \\const std = @import("std");
+        // A thread's own Io, a test's, and a test.
+        \\fn run(self: *Worker) void { while (!self.done) self.io.sleep(.fromMilliseconds(1), .awake) catch {}; }
+        \\fn poll(count: u32) void { while (tally.load() < count) std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {}; }
+        \\test "polls" { const io = std.testing.io; while (true) io.sleep(.fromMilliseconds(1), .awake) catch {}; }
+        // Given its Io: once, in a defer, a call that is no wait, and a handler that leaves.
+        \\fn once(io: Io) void { io.sleep(.fromMilliseconds(1), .awake) catch {}; }
+        \\fn leaving(io: Io) void { while (true) { defer io.sleep(.fromMilliseconds(1), .awake) catch {}; } }
+        \\fn reads(io: Io, dir: Dir) void { while (true) dir.deleteTree(io, "x") catch {}; }
+        \\fn handles(io: Io) void { while (true) io.sleep(.fromMilliseconds(1), .awake) catch return; }
+        // A wait of the file's own whose set, written out, has no Canceled (#295).
+        \\fn lock(io: Io) error{Busy}!void { _ = io; }
+        \\fn spin(io: Io) void { while (true) lock(io) catch {}; }
+    , "");
+}
+
+test "not reported: outside tasks and their loops, cancel and await, defer, handlers that do something" {
+    // Nothing here is handed to `async` or `concurrent`, so nothing is a
+    // task, and the call is no wait (#427).
+    try expectDropped(
+        \\fn worker(io: Io, dir: Dir) void { while (true) dir.deleteTree(io, "x") catch {}; }
     , "");
     try expectDropped(
         \\fn start(io: Io) !void { _ = try io.concurrent(task, .{io}); }

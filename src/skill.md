@@ -829,6 +829,8 @@ whoever cancels it waits for good. And in any function, a wait (`sleep`,
 `wait`, `waitTimeout`, `lock`) under `catch return error.X`, which hands
 the cancel on under another name, and any `Io` call so handled in a
 function whose error set is written out without `error.Canceled`. A
+wait dropped with `catch {}` in a loop is reported in any function that
+takes an `io` parameter, task or not. A
 `std.http.Client` method that uses the client's own `io` (`fetch`,
 `request`, `connect...`) counts as an `Io` call when the file writes the
 receiver's type. And a
