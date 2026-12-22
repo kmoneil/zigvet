@@ -61,6 +61,22 @@ handler that returns the error it caught, or a `return` of a call that
 can fail as it is (`return self.gpa.dupe(u8, name);`), the file's own
 function declared `!T` or one of std's that allocate (#223).
 
+The same goes for a field of a local, freed by the errdefer, when the
+local is what is stored
+([#429](https://github.com/kmoneil/zigvet/issues/429)):
+
+```zig
+const it: Item = .{ .name = try b.gpa.dupe(u8, name) };
+errdefer b.gpa.free(it.name);
+try b.items.append(b.gpa, it);
+return arena.dupe(u8, name);
+```
+
+The struct in the list holds the name the errdefer frees. A store of the
+field itself (`it.name`) counts too, and so does a local that is a
+pointer (`errdefer level.items.deinit(gpa);` with `level` in a list). Not
+a field of a parameter, which was the caller's before the call.
+
 The same goes for what an optional holds, freed through `.?`:
 
 ```zig
@@ -102,5 +118,9 @@ application repos, kept reports four, all real, in one application repo's
 fake storage server. Over fourteen well-known public Zig projects, 22: 20
 real, one of them an optional left set over what its errdefer frees, and
 two that leave a freed value in something their caller throws away.
+
+A field of a stored local (#429) adds three, all real: two in an
+application framework's test authenticator, the issue's, and one in Flow,
+a menu level's list, in a function already reported for the level itself.
 
 [All rules](index.md)

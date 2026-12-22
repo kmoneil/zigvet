@@ -32,6 +32,18 @@
 //! own function declared `!T` or one of std's that allocate
 //! (`return self.gpa.dupe(u8, name);`).
 //!
+//! The same goes for a field of a local, when the local is what is stored
+//! (#429):
+//!
+//!     const it: Item = .{ .name = try b.gpa.dupe(u8, name) };
+//!     errdefer b.gpa.free(it.name);
+//!     try b.items.append(b.gpa, it);
+//!     return arena.dupe(u8, name);
+//!
+//! The struct in the list holds the name the errdefer frees. A store of
+//! the field itself counts too. Not a field of a parameter, which was the
+//! caller's before the call.
+//!
 //! The same goes for what an optional holds, freed through it:
 //!
 //!     self.search = .{ .state = try .init(self.alloc), .thread = undefined };
@@ -86,7 +98,9 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         const node: Node.Index = @fromBackingInt(@intCast(i));
         const deferred = tree.nodeData(node).node;
         if (freedName(tree, deferred)) |name| {
-            if (try rule.errdeferred(node, name)) continue;
+            if (try rule.errdeferred(node, .{ .root = name, .place = name })) continue;
+        } else if (try rule.freedField(deferred)) |freed| {
+            if (try rule.errdeferred(node, freed)) continue;
         }
         var buffer: [2]Node.Index = undefined;
         const statements = tree.blockStatements(&buffer, deferred) orelse (&deferred)[0..1];
@@ -125,6 +139,14 @@ const Store = struct {
     holder: Node.Index,
 };
 
+/// What an errdefer frees, as written (`copy`, `it.name`), and the
+/// variable that is or holds it (`copy`, `it`): a store of either keeps
+/// what is freed.
+const Freed = struct {
+    root: []const u8,
+    place: []const u8,
+};
+
 const Rule = struct {
     arena: Allocator,
     tree: *const Ast,
@@ -132,10 +154,32 @@ const Rule = struct {
     /// Every node's parent, made at the first errdefer that frees a name.
     parents: []const Node.OptionalIndex = &.{},
 
-    /// Reports `errdefer_node`, which frees `name`, if `name` is stored
+    /// The field of a local that an errdefer's `deferred` frees, when it
+    /// frees no name (#429): `it.name` of `errdefer gpa.free(it.name);`
+    /// with `it` a local of the function. The struct that goes into a list
+    /// takes the field's memory with it, as the field itself would. Not a
+    /// field of a parameter, which was the caller's before the call.
+    fn freedField(r: *Rule, deferred: Node.Index) Allocator.Error!?Freed {
+        const tree = r.tree;
+        var buffer: [2]Node.Index = undefined;
+        const statements = tree.blockStatements(&buffer, deferred) orelse (&deferred)[0..1];
+        for (statements) |statement| {
+            _, const operand = refill.releaseCall(tree, statement) orelse continue;
+            if (tree.nodeTag(operand) != .field_access) continue;
+            const root = fieldRoot(tree, operand) orelse continue;
+            if (r.parents.len == 0) r.parents = try types.parentsOf(r.arena, tree);
+            const t: types.Types = .{ .tree = tree, .parents = r.parents };
+            if (t.localInit(root) == null) continue;
+            return .{ .root = tree.tokenSlice(tree.nodeMainToken(root)), .place = tree.getNodeSource(operand) };
+        }
+        return null;
+    }
+
+    /// Reports `errdefer_node`, which frees `freed`, if it is stored
     /// where the caller keeps it and something fails after the store with
     /// the errdefer armed. Whether it reported.
-    fn errdeferred(r: *Rule, errdefer_node: Node.Index, name: []const u8) Allocator.Error!bool {
+    fn errdeferred(r: *Rule, errdefer_node: Node.Index, freed: Freed) Allocator.Error!bool {
+        const name = freed.root;
         const tree = r.tree;
         if (r.parents.len == 0) r.parents = try types.parentsOf(r.arena, tree);
         const block = r.parents[@backingInt(errdefer_node)].unwrap() orelse return false;
@@ -145,17 +189,17 @@ const Rule = struct {
             // A store before the errdefer may be of another binding of the
             // name, a capture of a loop that ended before it was declared.
             if (tree.nodeMainToken(node) < tree.nodeMainToken(errdefer_node)) continue;
-            const store = r.storeOf(node, name) orelse continue;
+            const store = r.storeOf(node, freed) orelse continue;
             if (!callersKeep(tree, r.parents, store.holder)) continue;
             if (try r.initializes(errdefer_node, store.holder)) continue;
             const holder = tree.getNodeSource(store.holder);
-            const point = try r.failsAfter(store.node, block, tree.nodeMainToken(errdefer_node), name) orelse continue;
+            const point = try r.failsAfter(store.node, block, tree.nodeMainToken(errdefer_node), freed) orelse continue;
             if (try r.undone(errdefer_node, store.node, name, holder, point)) continue;
             try r.findings.append(r.arena, .{
                 .offset = tree.tokenStart(tree.nodeMainToken(errdefer_node)),
                 .hint = hint,
                 .detail = .{ .kept = .{
-                    .name = name,
+                    .name = freed.place,
                     .holder = holder,
                     .fails = try r.what(point),
                 } },
@@ -246,10 +290,11 @@ const Rule = struct {
         return false;
     }
 
-    /// `node` as a store of `name`: `name`, or a field initializer holding
-    /// it, handed to one of `keeping` called on something, or assigned to
-    /// a field or what a pointer points at.
-    fn storeOf(r: *Rule, node: Node.Index, name: []const u8) ?Store {
+    /// `node` as a store of what is freed: it, the variable that holds
+    /// it, or a field initializer holding either, handed to one of
+    /// `keeping` called on something, or assigned to a field or what a
+    /// pointer points at.
+    fn storeOf(r: *Rule, node: Node.Index, name: Freed) ?Store {
         const tree = r.tree;
         var buffer: [1]Node.Index = undefined;
         if (tree.fullCall(&buffer, node)) |call| {
@@ -304,8 +349,8 @@ const Rule = struct {
     /// The first thing after `store`, on its path, that makes the function
     /// fail with the errdefer at `armed` armed, before `block`, the
     /// errdefer's, ends. Null if the path leaves first, or a statement on
-    /// it assigns `name` anew, leaving the errdefer to free that.
-    fn failsAfter(r: *Rule, store: Node.Index, block: Node.Index, armed: Ast.TokenIndex, name: ?[]const u8) Allocator.Error!?Node.Index {
+    /// it assigns what is freed anew, leaving the errdefer to free that.
+    fn failsAfter(r: *Rule, store: Node.Index, block: Node.Index, armed: Ast.TokenIndex, name: ?Freed) Allocator.Error!?Node.Index {
         const tree = r.tree;
         var child = store;
         var up = r.parents[@backingInt(store)].unwrap();
@@ -322,7 +367,7 @@ const Rule = struct {
             const at = std.mem.findScalar(Node.Index, statements, child) orelse return null;
             for (statements[at + 1 ..]) |statement| {
                 if (name) |freed| {
-                    if (tree.nodeTag(statement) == .assign and isName(tree, tree.nodeData(statement).node_and_node[0], freed)) return null;
+                    if (tree.nodeTag(statement) == .assign and names(tree, tree.nodeData(statement).node_and_node[0], freed)) return null;
                 }
                 if (try r.failing(statement, armed)) |point| return point;
                 switch (tree.nodeTag(statement)) {
@@ -504,13 +549,29 @@ pub fn freedName(tree: *const Ast, deferred: Node.Index) ?[]const u8 {
     return null;
 }
 
-/// Whether `value` is `name`, or an initializer with `name` as a field.
-fn holds(tree: *const Ast, value: Node.Index, name: []const u8) bool {
-    if (isName(tree, value, name)) return true;
+/// Whether `value` is what is freed or the variable that holds it, or an
+/// initializer with either as a field.
+fn holds(tree: *const Ast, value: Node.Index, freed: Freed) bool {
+    if (names(tree, value, freed)) return true;
     var buffer: [2]Node.Index = undefined;
     const init = tree.fullStructInit(&buffer, value) orelse return false;
-    for (init.ast.fields) |field| if (isName(tree, field, name)) return true;
+    for (init.ast.fields) |field| if (names(tree, field, freed)) return true;
     return false;
+}
+
+/// Whether `node` is the variable that is or holds what is freed (`copy`,
+/// `it`), or the freed field as written (`it.name`).
+fn names(tree: *const Ast, node: Node.Index, freed: Freed) bool {
+    if (isName(tree, node, freed.root)) return true;
+    return tree.nodeTag(node) == .field_access and std.mem.eql(u8, tree.getNodeSource(node), freed.place);
+}
+
+/// The variable a chain of fields starts at, `it` of `it.name` and of
+/// `it.key.bytes`: null when anything but a field is on the way.
+fn fieldRoot(tree: *const Ast, place: Node.Index) ?Node.Index {
+    var n = place;
+    while (tree.nodeTag(n) == .field_access) n = tree.nodeData(n).node_and_token[0];
+    return if (tree.nodeTag(n) == .identifier) n else null;
 }
 
 fn isName(tree: *const Ast, node: Node.Index, name: []const u8) bool {
@@ -680,6 +741,38 @@ test "an errdefer frees what the function stored where its caller keeps it (#63)
         \\8:92 owned self.last <- it returns err
         \\
     );
+}
+
+test "an errdefer frees a field of a local after the local went where the caller keeps it (#429)" {
+    try expectKept(
+        \\fn add(b: *Box, arena: Allocator, name: []const u8) ![]const u8 { const it: Item = .{ .name = try b.gpa.dupe(u8, name) }; errdefer b.gpa.free(it.name); try b.items.append(b.gpa, it); return arena.dupe(u8, name); }
+        // The field itself stored, the local inside an initializer, a field of a field, and a field released by its own deinit.
+        \\fn itself(b: *Box, name: []const u8) !void { const it: Item = .{ .name = try b.gpa.dupe(u8, name) }; errdefer b.gpa.free(it.name); try b.names.append(b.gpa, it.name); try b.sizes.append(b.gpa, name.len); }
+        \\fn wrapped(b: *Box, name: []const u8) !void { const it: Item = .{ .name = try b.gpa.dupe(u8, name) }; errdefer b.gpa.free(it.name); try b.rows.append(b.gpa, .{ .item = it }); try b.sizes.append(b.gpa, name.len); }
+        \\fn deep(b: *Box, name: []const u8) !void { const it: Row = .{ .key = .{ .bytes = try b.gpa.dupe(u8, name) } }; errdefer b.gpa.free(it.key.bytes); try b.rows.append(b.gpa, it); try b.sizes.append(b.gpa, name.len); }
+        \\fn listed(b: *Box) !void { var it: Entry = .{ .list = .empty }; errdefer it.list.deinit(b.gpa); try b.entries.append(b.gpa, it); try b.sizes.append(b.gpa, 1); }
+        \\fn pointed(b: *Box) !void { const level = try b.gpa.create(Level); level.* = .{}; errdefer level.items.deinit(b.gpa); try b.levels.append(b.gpa, level); try b.sizes.append(b.gpa, 1); }
+    ,
+        \\1:123 it.name b.items <- arena.dupe fails
+        \\2:102 it.name b.names <- b.sizes.append fails
+        \\3:103 it.name b.rows <- b.sizes.append fails
+        \\4:112 it.key.bytes b.rows <- b.sizes.append fails
+        \\5:65 it.list b.entries <- b.sizes.append fails
+        \\6:83 level.items b.levels <- b.sizes.append fails
+        \\
+    );
+}
+
+test "not reported: a field of a parameter, another field stored, the field set anew, the store undone, or nothing after (#429)" {
+    try expectKept(
+        \\fn param(b: *Box, it: *Item) !void { errdefer b.gpa.free(it.name); try b.ptrs.append(b.gpa, it); try b.sizes.append(b.gpa, 1); }
+        \\fn other(b: *Box, name: []const u8) !void { const it: Item = .{ .name = try b.gpa.dupe(u8, name) }; errdefer b.gpa.free(it.name); try b.sizes.append(b.gpa, it.len); try b.sizes.append(b.gpa, 1); }
+        \\fn anew(b: *Box, name: []const u8) !void { var it: Item = .{ .name = try b.gpa.dupe(u8, name) }; errdefer b.gpa.free(it.name); try b.items.append(b.gpa, it); it.name = try b.gpa.dupe(u8, name); try b.sizes.append(b.gpa, 1); }
+        \\fn emptied(b: *Box, name: []const u8) !void { var it: Item = .{ .name = try b.gpa.dupe(u8, name) }; errdefer b.gpa.free(it.name); try b.items.append(b.gpa, it); it = .{ .name = &.{} }; try b.sizes.append(b.gpa, 1); }
+        \\fn undone(b: *Box, name: []const u8) !void { const it: Item = .{ .name = try b.gpa.dupe(u8, name) }; errdefer b.gpa.free(it.name); try b.items.append(b.gpa, it); errdefer _ = b.items.pop(); try b.sizes.append(b.gpa, 1); }
+        \\fn last(b: *Box, name: []const u8) !void { const it: Item = .{ .name = try b.gpa.dupe(u8, name) }; errdefer b.gpa.free(it.name); try b.items.append(b.gpa, it); }
+        \\fn local(b: *Box, name: []const u8) !void { const it: Item = .{ .name = try b.gpa.dupe(u8, name) }; errdefer b.gpa.free(it.name); var mine: std.ArrayList(Item) = .empty; defer mine.deinit(b.gpa); try mine.append(b.gpa, it); try b.sizes.append(b.gpa, 1); }
+    , "");
 }
 
 test "a store, then a return of a call that can fail (#223)" {
