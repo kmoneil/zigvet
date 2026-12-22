@@ -1,0 +1,40 @@
+# untested's guards: each what keeps a report out, and the edit that takes
+# it away. Run with scripts/guardcheck.sh; with any one of them gone, a
+# test must fail.
+file src/untested.zig
+
+== an if with no else, and a capture
+-    if (full.ast.else_expr != .none or full.payload_token == null) return null;
++    if (false and (full.ast.else_expr != .none or full.payload_token == null)) return null;
+
+== the body only expects
+-        if (!expects(tree, expected)) return null;
++        if (false and !expects(tree, expected)) return null;
+
+== an expect under a try, not one whose error is dropped
+-    if (tree.nodeTag(node) != .@"try") return false;
++    if (tree.nodeTag(node) != .@"try") return true;
+
+== a call to an expect..., not any call
+-    return std.mem.startsWith(u8, name, "expect");
++    return std.mem.startsWith(u8, name, "expect") or true;
+
+== a const of the test, not a var that holds the turn before
+-        return if (tree.tokenTag(decl.ast.mut_token) == .keyword_const) at else null;
++        return at;
+
+== a name the test declares in a statement of its own
+-            const declared = declaredAt(tree, statements[0..at], name) orelse continue;
++            const declared = declaredAt(tree, statements[0..at], name) orelse if (at == 0) continue else at - 1;
+
+== something said of it first: passed to an expect, or tested against null
+-            if (said(tree, statements[declared + 1 .. at], name)) continue;
++            if (false and said(tree, statements[declared + 1 .. at], name)) continue;
+
+== tested against null either way round
+-    return token >= 2 and isComparison(tree.tokenTag(token - 1)) and isNull(tree, token - 2);
++    return false;
+
+== the first sixteen ifs of a test are read back, no more
+-            if (read == read_back) break;
++            if (false and read == read_back) break;
