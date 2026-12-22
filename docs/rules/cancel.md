@@ -243,6 +243,34 @@ a `switch` on the error caught. The value is one written out: `true`,
 `false`, `null`, a number, a character, a string or an enum tag
 (`catch return .stale`).
 
+An `Io` call that is no wait, answered with a value, is reported in a
+function whose error set is written out without `error.Canceled`
+([#428](https://github.com/kmoneil/zigvet/issues/428)), as one returned
+as another error is:
+
+```zig
+pub const KeyError = error{InvalidKey};
+
+pub fn exists(io: Io, dir: Io.Dir, key: []const u8) KeyError!bool {
+    if (key.len == 0) return error.InvalidKey;
+    dir.access(io, key, .{}) catch return false;
+    return true;
+}
+```
+
+`access` is a cancelation point, and a task canceled there is told "no
+such key", with its cancel spent. Add `Canceled` to the set and let it
+through, or call `io.recancel()` before the `return`. A function with no
+error set, or an inferred one, is left alone: a `bool` that says "no" on
+any failure is how most code asks whether a file is there, in build
+scripts and tools that nothing cancels, and nothing written tells those
+from a task's.
+
+The `else` of an `if` on the call is read as a `catch` is, for a value
+and for another error: `if (dir.access(io, key, .{})) { ... } else |_|
+return false`, and `else |err| switch (err) { error.FileNotFound => {},
+else => return error.FileSystem }`.
+
 A `null` is left alone when every call of the function ends a task on it
 ([#287](https://github.com/kmoneil/zigvet/issues/287)), as with a queue's
 `next` whose null means the task was canceled:
@@ -357,6 +385,15 @@ the issue's three among them: a spool file created, written and read
 back, each failure renamed to the module's own error, a cancel with
 them. Five are in Roc's command line and file watcher, and three in
 Flow's configuration and terminal profile writers.
+
+A call that is no wait, answered with a value under a set written out,
+and an `else` read as a `catch` (#428), add ten. Five are in the Zig
+0.17.1 lib directory: a debug-info loader's two `null`s, and by `else`,
+the search for a cache directory and two for libc's headers. Two are in
+application repos: the issue's `exists`, and a checker's "not run". Two
+are in Ghostty and one in Flow. Read in any function, a call answered
+with a value by a `catch` alone gives 186 over the same code, 110 of them
+from a function with no error set.
 
 Of waits answered with a value (#284), it reports nothing over the Zig
 0.17.1 lib directory and the eleven application repos, and two over the

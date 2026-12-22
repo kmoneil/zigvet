@@ -4,8 +4,8 @@
 file src/cancel.zig
 
 == a wait, or another Io call only in a set written out without Canceled (#271)
--        const promise: ?[]const u8 = if (wait) null else promisedSet(try r.fileTypes(), node) orelse return;
-+        const promise: ?[]const u8 = if (wait) null else promisedSet(try r.fileTypes(), node) orelse "";
+-        const promise: ?[]const u8 = if (wait) null else promisedSet(try r.fileTypes(), taken.node) orelse return;
++        const promise: ?[]const u8 = if (wait) null else promisedSet(try r.fileTypes(), taken.node) orelse "";
 
 == concurrent, which fails only for want of a thread (#271)
 -            if (!wait and std.mem.eql(u8, name, "concurrent")) continue;
@@ -58,8 +58,8 @@ file src/cancel.zig
 +            return withoutCanceled(t, lhs, depth + 1) and (true or withoutCanceled(t, rhs, depth + 1));
 
 == a bare error value only where the catch is returned (#271)
--            const instead = returnedFor(tree, handler, capture, returned.contains(node)) orelse continue;
-+            const instead = returnedFor(tree, handler, capture, returned.contains(node) or true) orelse continue;
+-            const instead = returnedFor(tree, handler, taken.capture, returned.contains(node)) orelse continue;
++            const instead = returnedFor(tree, handler, taken.capture, returned.contains(node) or true) orelse continue;
 
 == a handler that names error.Canceled or calls recancel
 -            if (namesCanceled(tree, handler)) continue;
@@ -77,13 +77,17 @@ file src/cancel.zig
 -        if (prong.ast.values.len == 0) return returnedFor(tree, prong.ast.target_expr, capture, returned);
 +        if (true) return returnedFor(tree, prong.ast.target_expr, capture, returned);
 
-== a value only for a wait (#284)
--            } else if (wait and isAnswer(tree, instead)) {
-+            } else if (isAnswer(tree, instead)) {
+== a value for a wait, or for another Io call only in a set written out without Canceled (#284, #428)
+-        const promise: ?[]const u8 = if (wait) null else writtenSet(t, function) orelse return;
++        const promise: ?[]const u8 = if (wait) null else writtenSet(t, function) orelse "";
 
 == a value written out, not one computed (#284)
--            } else if (wait and isAnswer(tree, instead)) {
-+            } else if (wait) {
+-            } else if (isAnswer(tree, instead)) {
++            } else if (true) {
+
+== an else's switch is on the name its error is given (#428)
+-            .capture = if (std.mem.eql(u8, name, "_")) null else name,
++            .capture = if (std.mem.eql(u8, name, "_") or true) null else name,
 
 == of names, only true, false and null, not the error caught (#284)
 -        .identifier => for ([_][]const u8{ "true", "false", "null" }) |word| {
