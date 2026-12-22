@@ -15,6 +15,7 @@ const skill = @import("skill.zig");
 // Named for the rule, apart from the skill part a test reads.
 const twice_rule = @import("twice.zig");
 const unrun = @import("unrun.zig");
+const unset = @import("unset.zig");
 const vet = @import("vet.zig");
 const walk = @import("walk.zig");
 
@@ -73,6 +74,9 @@ const Survey = struct {
     /// structs declare, that an initializer written in another may widen
     /// a sum to.
     fields: [][]const narrow.Field,
+    /// For unset: the functions each file declares that fill what a
+    /// parameter points at, in a loop an error can leave part way.
+    fillers: [][]const unset.Filler,
     /// Whether any file declares a wrapper: most runs have none, and
     /// hoard then has no call to look for.
     wraps: bool,
@@ -88,8 +92,10 @@ const Survey = struct {
         const takers = try arena.alloc([]const orphan.Taker, paths.len);
         const parameters = try arena.alloc([]const narrow.Param, paths.len);
         const fields = try arena.alloc([]const narrow.Field, paths.len);
+        const fillers = try arena.alloc([]const unset.Filler, paths.len);
+        @memset(fillers, &.{});
         var any = false;
-        for (paths, summaries, fuzz_wrappers, functions, takers, parameters, fields) |path, *summary, *wrappers, *declared, *taking, *params, *held| {
+        for (paths, summaries, fuzz_wrappers, functions, takers, parameters, fields, fillers) |path, *summary, *wrappers, *declared, *taking, *params, *held, *filling| {
             summary.* = .{ .path = path, .unparsed = true };
             defer summary.named = !walked.contains(path);
             wrappers.* = &.{};
@@ -110,6 +116,7 @@ const Survey = struct {
             taking.* = try orphan.takers(gpa, arena, &tree);
             params.* = try narrow.parameters(arena, &tree);
             held.* = try narrow.fields(arena, &tree);
+            filling.* = try unset.fillers(arena, &tree);
             any = any or wrappers.len > 0;
         }
         return .{
@@ -119,6 +126,7 @@ const Survey = struct {
             .takers = takers,
             .parameters = parameters,
             .fields = fields,
+            .fillers = fillers,
             .wraps = any,
             .resolver = try .init(arena, summaries),
         };
@@ -132,6 +140,7 @@ const Survey = struct {
             .elsewhere = .{ .functions = s.functions, .resolver = &s.resolver, .file = f },
             .takers = .{ .takers = s.takers, .resolver = &s.resolver, .file = f },
             .parameters = .{ .params = s.parameters, .fields = s.fields, .resolver = &s.resolver, .file = f },
+            .fillers = .{ .fillers = s.fillers, .resolver = &s.resolver, .file = f },
         };
     }
 };

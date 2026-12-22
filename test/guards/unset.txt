@@ -66,3 +66,67 @@ file src/unset.zig
 == a default of undefined
 -            if (set or isUndefined(tree, value)) continue;
 +            if (set or (false and isUndefined(tree, value))) continue;
+
+# An array made undefined, read where the call that was to fill it
+# failed (#435).
+file src/unset.zig
+
+== a function that fills with no way out of its loop but the end
+-        if (!leavesPartWay(tree, loop.ast.then_expr)) continue;
++        if (false and !leavesPartWay(tree, loop.ast.then_expr)) continue;
+
+== a pointer taken to read through fills nothing
+-            if (!by_pointer or !assignedThrough(tree, loop.ast.then_expr, tree.tokenSlice(capture))) continue;
++            if (!by_pointer) continue;
+
+== what the slots point at is set, not the slots
+-            if (!by_pointer or !assignedThrough(tree, loop.ast.then_expr, tree.tokenSlice(capture))) continue;
++            if (!assignedThrough(tree, loop.ast.then_expr, tree.tokenSlice(capture))) continue;
+
+== not the parameter it fills
+-            if (filler.param == param and std.mem.eql(u8, filler.name, name)) return true;
++            if ((filler.param == param or true) and std.mem.eql(u8, filler.name, name)) return true;
+
+== not the function that fills
+-            if (filler.param == param and std.mem.eql(u8, filler.name, name)) return true;
++            if (filler.param == param and (std.mem.eql(u8, filler.name, name) or true)) return true;
+
+== a function of a file that is not checked cannot be read
+-        .unchecked => false,
++        .unchecked => true,
+
+== an array declared outside the function
+-            .keyword_fn => return false,
++            .keyword_fn => continue,
+
+== an array named between its declaration and the call may be filled
+-        if (tree.tokenTag(token - 1) != .keyword_var) return false;
++        if (tree.tokenTag(token - 1) != .keyword_var) continue;
+
+== a slice with no memory is not an array
+-    if (tree.tokenTag(token + 2) != .l_bracket or tree.tokenTag(token + 3) == .r_bracket) return false;
++    if (tree.tokenTag(token + 2) != .l_bracket) return false;
+
+== an array given a value where it is declared
+-    return tree.tokenTag(at) == .equal and std.mem.eql(u8, tree.tokenSlice(at + 1), "undefined") and tree.tokenTag(at + 2) == .semicolon;
++    return tree.tokenTag(at) == .equal;
+
+== a declaration is looked for a number of tokens above the call
+-    while (token > 1 and left > 0) : (left -= 1) {
++    while (token > 1 and left >= 0) : (left -|= 1) {
+
+== an array handed over as it is, by value
+-    if (!whole and tree.fullSlice(of) == null) return null;
++    if (false and !whole and tree.fullSlice(of) == null) return null;
+
+== its address taken where the failure is handled may fill it again
+-            .period, .ampersand => continue,
++            .period => continue,
+
+== a @memset into it where the failure is handled
+-                if (std.mem.eql(u8, builtin, "@memset") or std.mem.eql(u8, builtin, "@memcpy")) continue;
++                if (false and (std.mem.eql(u8, builtin, "@memset") or std.mem.eql(u8, builtin, "@memcpy"))) continue;
+
+== an assignment to it where the failure is handled
+-        if (!assigned(tree, token, last)) return token;
++        if (!(false and assigned(tree, token, last))) return token;
