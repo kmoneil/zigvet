@@ -37,9 +37,40 @@ such a local, or the writer's own `fw.flush()` or `fw.end()`, in a `defer`
 or not) or hands it on: `&fw`, `&fw.interface` or such a local passed to a
 call, stored, or returned.
 
+A writer the function does flush, on one way out and not on another, is
+reported at the `return` that leaves without it
+([#424](https://github.com/kmoneil/zigvet/issues/424)):
+
+```zig
+try w.print("ok    checked\n", .{});
+if (bad()) {
+    try w.print("FAIL  this line is never written\n", .{});
+    return 1;
+}
+try w.flush();
+return 0;
+```
+
+The FAIL line, and the line before it, are still in the buffer when the
+function returns 1. Flush before that `return` too, or once for every way
+out in a `defer` right after the writer is made
+(`defer w.flush() catch {};`).
+
+That is a `return` of anything but an error, reached with something
+written and nothing after it that flushes the writer or hands it on, in a
+function that flushes it by hand somewhere and in no `defer`. What is on
+the way to a `return` is what comes before it in its block and in the
+blocks around it, whichever of their branches it is in, so a flush in any
+of them counts and a path that may have flushed is left alone. A `return`
+in a `catch` or an `else |err|` counts when it returns a value
+(`parse() catch { try w.print("FAIL\n", .{}); return 1; }`), and not when
+it hands on the error it caught (`catch |err| return fail(err)`), or when
+what failed was the writer itself (`w.print(...) catch return;`).
+
 Not reported: an unbuffered writer (`&.{}`), which writes straight
 through; `Allocating` and `fixed` writers, whose buffer is the result; a
-reader; and a writer handed to a call, which only the callee can judge.
+reader; a writer handed to a call, which only the callee can judge; and a
+`return` of an error, after which what was written is seldom wanted.
 
 ## Found in real code
 
@@ -52,5 +83,12 @@ in a terminal emulator: three real (two commands whose error message is
 lost before they exit 1, and one whose plain output loses what is left in
 its 4 KB buffer at the end) and one a test that writes a file it only
 deletes.
+
+A `return` that leaves a writer unflushed which another way out flushes
+(#424) adds one, the issue's: an application framework's `doctor` command
+that printed nothing for one mistake. Read without the two exceptions for
+an error's way out, it gave 46 more over the same code: 25 in one
+repo's examples, each a `catch |err| return fail(err, &diag)`, and ten in
+a C compiler's `w.print(...) catch return;`.
 
 [All rules](index.md)

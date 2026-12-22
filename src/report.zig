@@ -292,6 +292,10 @@ pub const Finding = struct {
         writer: []const u8,
         /// The buffer it collects in, as written: `&buf`.
         buffer: []const u8,
+        /// The flush another way out has, as written, when the finding is
+        /// a `return` that leaves without one: `w.flush()`. Empty for a
+        /// writer never flushed (#424).
+        flushed: []const u8 = "",
     };
 
     pub const Cached = struct {
@@ -921,7 +925,9 @@ pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .copy => |c| try w.print("copies `{s}`, whose methods find `{s}` from its address: the copy's first flush or refill reads what sits next to it as `{s}`", .{
             c.interface, c.parent, c.parent,
         }),
-        .flush => |f| try w.print("'{s}' keeps what is written through it in `{s}` until it is flushed, and nothing here flushes it or hands it on, so the last of it is never written", .{
+        .flush => |f| if (f.flushed.len > 0) try w.print("this `return` leaves with what was written through '{s}' still in `{s}`: `{s}` is on another way out, and the last of it is never written", .{
+            f.writer, f.buffer, f.flushed,
+        }) else try w.print("'{s}' keeps what is written through it in `{s}` until it is flushed, and nothing here flushes it or hands it on, so the last of it is never written", .{
             f.writer, f.buffer,
         }),
         .cached => |c| switch (c.shape) {
