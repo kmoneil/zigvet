@@ -300,7 +300,24 @@ a parameter is. A local written without a type that copies a name or a
 field of one has the type the file writes for that, so `var o = base;`
 with `base: Option` is a struct of its own, held by value, and
 `const p = base;` with `base: *Option` a pointer
-([#337](https://github.com/kmoneil/zigvet/issues/337)).
+([#337](https://github.com/kmoneil/zigvet/issues/337)). One made by a
+call to a function of the file's own has the type that function is
+declared to return, so `var c = try run.connect();` with `run: *Server`
+and `fn connect(_: *Server) !Client` is a `Client` held by value, as
+`var c: Client` is
+([#430](https://github.com/kmoneil/zigvet/issues/430)): under a `try` or
+a `catch` for a function that can fail, and plainly for one that cannot.
+Not through a parameter that is `anytype`, whose methods no file shows.
+A call to a method of the file's own that keeps an argument in its
+receiver is a store into the local it is called on
+([#431](https://github.com/kmoneil/zigvet/issues/431)):
+`try res.headers.put("X-Count", s);`, with a `put` that appends its
+`value` to `h.list`, puts `s` in `res` as `res.body = s;` does, and
+`return res;` takes it out of the function. A method keeps a parameter
+that it stores to a field or an element reached from its receiver, or
+gives to an `append`, a `put` or the like of a std list or map reached
+from it, by its name or as a slice of it. Not one it copies first
+(`try h.arena.dupe(u8, value)`), nor what its own calls keep.
 One of the file's own functions returns part of an argument when it
 returns, directly, a slice of an array that a pointer parameter points at
 or the address of one of its fields, or a slice or a many-item pointer
