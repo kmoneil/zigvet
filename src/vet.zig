@@ -85,15 +85,20 @@ pub const Across = struct {
     fillers: ?unset.Elsewhere = null,
 };
 
-/// Writes `source`'s parse errors or, if it parses, its findings to `out`,
-/// naming the file `path`, with what `across` holds for it. Returns how
-/// many it wrote.
+/// `vetTree` of text that is our own, in a test or the guide. A file is
+/// read with `depth.parse`, which does not parse one nested too deep.
 pub fn vetSource(gpa: Allocator, path: []const u8, source: [:0]const u8, across: Across, out: *report.Out) Error!usize {
     var tree = try Ast.parse(gpa, source, .{});
     defer tree.deinit(gpa);
+    return vetTree(gpa, path, &tree, across, out);
+}
 
+/// Writes `tree`'s parse errors or, if it parsed, its findings to `out`,
+/// naming the file `path`, with what `across` holds for it. Returns how
+/// many it wrote.
+pub fn vetTree(gpa: Allocator, path: []const u8, tree: *const Ast, across: Across, out: *report.Out) Error!usize {
     if (tree.errors.len > 0) {
-        for (tree.errors) |parse_error| try out.parseError(path, tree, parse_error);
+        for (tree.errors) |parse_error| try out.parseError(path, tree.*, parse_error);
         return tree.errors.len;
     }
 
@@ -102,9 +107,9 @@ pub fn vetSource(gpa: Allocator, path: []const u8, source: [:0]const u8, across:
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
 
-    const kept = try findings(arena_state.allocator(), &tree, across);
+    const kept = try findings(arena_state.allocator(), tree, across);
     // In source order, so each is counted on from the one before.
-    var where: report.Locator = .{ .source = source };
+    var where: report.Locator = .{ .source = tree.source };
     for (kept) |finding| try out.finding(path, where.at(finding.offset), finding);
     return kept.len;
 }

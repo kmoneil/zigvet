@@ -44,7 +44,10 @@ zigvet: checked 41 files, 3 findings (escape 1, refill 2)
 **Exit status:** 0 if nothing was reported, 1 if a finding or parse error
 was, 2 on a usage error or a path that could not be read or holds no
 `.zig` file to check. So a lint step aimed at a directory whose Zig has
-moved fails rather than passing with nothing checked.
+moved fails rather than passing with nothing checked. A file nested
+thousands of levels deep, which only a generated or a hostile one is,
+would overflow the stack of the parser: it is named on stderr and not
+checked, and the run goes on to the rest and exits 2.
 
 ## The github and json formats
 
