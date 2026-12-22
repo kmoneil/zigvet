@@ -1,7 +1,8 @@
 // A percent-escape read with `parseInt`, which takes `%+5` as byte 5 and
 // `%-0` as a NUL (#333). RFC 3986 has an escape as "%" HEXDIG HEXDIG, and
 // a URL reader beside it that refuses them reads the name, password or
-// path otherwise.
+// path otherwise. `formDecode` tests the '%' with a prong of a switch on
+// the byte (#419).
 const std = @import("std");
 
 /// The issue's own: a URL part with its escapes decoded.
@@ -43,7 +44,36 @@ pub fn lastEscape(input: []const u8) ?u8 {
     return null;
 }
 
+/// A form's value decoded, which maps '+' to a space too: the '%' is a
+/// prong of a switch on the byte.
+pub fn formDecode(s: []const u8, out: []u8) ![]u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        out[n] = switch (s[i]) {
+            '+' => ' ',
+            '%' => blk: {
+                if (i + 2 >= s.len) return error.BadForm;
+                const b = std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch return error.BadForm;
+                i += 2;
+                break :blk b;
+            },
+            else => s[i],
+        };
+        n += 1;
+    }
+    return out[0..n];
+}
+
 // Not reported.
+
+/// A prong for another character.
+pub fn afterAmp(s: []const u8, i: usize) ?u8 {
+    return switch (s[i]) {
+        '&' => std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch null,
+        else => null,
+    };
+}
 
 /// Each digit decoded alone.
 pub fn strict(s: []const u8, i: usize) ?u8 {
@@ -82,6 +112,8 @@ comptime {
     _ = &percentDecode;
     _ = &formatRaw;
     _ = &lastEscape;
+    _ = &formDecode;
+    _ = &afterAmp;
     _ = &strict;
     _ = &checked;
     _ = &unsigned;
@@ -90,6 +122,7 @@ comptime {
 
 // error
 //
-// :17:33: error: `std.fmt.parseInt` reads `s[i + 1 .. i + 3]`, a percent-escape, and takes `+5` and `-0` as well as two hex digits, where it is two hex digits alone (RFC 3986): `%+5` reads as byte 5 and `%-0` as a NUL, where a URL reader that refuses them reads the name, password or path otherwise
-// :30:19: error: `std.fmt.parseInt` reads `text[index..][0..2]`, a percent-escape, and takes `+5` and `-0` as well as two hex digits, where it is two hex digits alone (RFC 3986): `%+5` reads as byte 5 and `%-0` as a NUL, where a URL reader that refuses them reads the name, password or path otherwise
-// :42:33: error: `std.fmt.parseInt` reads `maybe[1..]`, a percent-escape, and takes `+5` and `-0` as well as two hex digits, where it is two hex digits alone (RFC 3986): `%+5` reads as byte 5 and `%-0` as a NUL, where a URL reader that refuses them reads the name, password or path otherwise
+// :18:33: error: `std.fmt.parseInt` reads `s[i + 1 .. i + 3]`, a percent-escape, and takes `+5` and `-0` as well as two hex digits, where it is two hex digits alone (RFC 3986): `%+5` reads as byte 5 and `%-0` as a NUL, where a URL reader that refuses them reads the name, password or path otherwise
+// :31:19: error: `std.fmt.parseInt` reads `text[index..][0..2]`, a percent-escape, and takes `+5` and `-0` as well as two hex digits, where it is two hex digits alone (RFC 3986): `%+5` reads as byte 5 and `%-0` as a NUL, where a URL reader that refuses them reads the name, password or path otherwise
+// :43:33: error: `std.fmt.parseInt` reads `maybe[1..]`, a percent-escape, and takes `+5` and `-0` as well as two hex digits, where it is two hex digits alone (RFC 3986): `%+5` reads as byte 5 and `%-0` as a NUL, where a URL reader that refuses them reads the name, password or path otherwise
+// :57:27: error: `std.fmt.parseInt` reads `s[i + 1 .. i + 3]`, a percent-escape, and takes `+5` and `-0` as well as two hex digits, where it is two hex digits alone (RFC 3986): `%+5` reads as byte 5 and `%-0` as a NUL, where a URL reader that refuses them reads the name, password or path otherwise

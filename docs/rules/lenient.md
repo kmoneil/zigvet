@@ -120,7 +120,12 @@ stored in a name that says so (`chunk_size`, `chunk_length`,
 An escape is known by the bytes tested on the way to the call, in an
 `if` around it with `==` (`if (s[i] == '%')`, or a local such a test made)
 or one with `!=` whose `else` holds it, or an `if` before it with `!=`
-(`if (name[0] != '#') return null;`) ([#333](https://github.com/kmoneil/zigvet/issues/333)):
+(`if (name[0] != '#') return null;`) ([#333](https://github.com/kmoneil/zigvet/issues/333)).
+A `switch` on the byte is the same test, in the prong for the character
+(`switch (s[i]) { '+' => ' ', '%' => ..., else => s[i] }`, as a form's
+decoder writes it; a prong for several characters counts for each, and
+`else` and a range for none;
+[#419](https://github.com/kmoneil/zigvet/issues/419)):
 
 - base 16, a slice of a text whose byte just before the slice starts is
   tested against `'%'`: a percent-escape (`s[i + 1 .. i + 3]`,
