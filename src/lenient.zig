@@ -36,6 +36,9 @@
 //! `'%'` (`s[i + 1 .. i + 3]` after `s[i] == '%'`), an XML character
 //! reference (XML 1.0 [66]) in base 10 after `'#'` (`name[1..]` after
 //! `name[0] == '#'`), or in base 16 after `'#'` and `'x'` (`name[2..]`).
+//! A prong of a `switch` on the byte is the same test
+//! (`switch (s[i]) { '%' => ... }`, #419), as a decoder that also maps
+//! `'+'` to a space writes it.
 //! A check of each digit counts there too (`std.ascii.isHex(s[i + 1])`).
 //!
 //! A field of a date or a time (RFC 3339 5.6) is known the same way, by
@@ -488,7 +491,9 @@ fn spans(tree: *const Ast, input: Node.Index, sliced: []const u8, from: Place, t
 /// or in a local that condition is (`const hex = name[1] == 'x';`); with
 /// `!=` in the condition of an `if` whose `else` holds it, or of an `if`
 /// statement before it in a block around it
-/// (`if (name[0] != '#') return null;`).
+/// (`if (name[0] != '#') return null;`); or by a `switch` on the byte, in
+/// whose prong for the character the call is
+/// (`switch (s[i]) { '%' => ... }`).
 fn onTheWay(arena: Allocator, t: Types, call: Node.Index, function: Node.Index, sliced: []const u8, place: Place, chars: []const []const u8) Allocator.Error!bool {
     var child = call;
     var up = t.parents[@backingInt(call)].unwrap();
@@ -504,8 +509,9 @@ fn onTheWay(arena: Allocator, t: Types, call: Node.Index, function: Node.Index, 
 
 /// Whether `parent`, around `child` on the way to a call, tests the byte
 /// of `sliced` at `place` against one of `chars`: an `if` with `child` its
-/// `then` and `==` in its condition, or its `else` and `!=`; or a block
-/// with an `if` statement before `child` and `!=` in its condition.
+/// `then` and `==` in its condition, or its `else` and `!=`; a prong of a
+/// `switch` on that byte, for one of `chars` (`prongFor`); or a block with
+/// an `if` statement before `child` and `!=` in its condition.
 fn testedAround(arena: Allocator, t: Types, parent: Node.Index, child: Node.Index, sliced: []const u8, place: Place, chars: []const []const u8) Allocator.Error!bool {
     const tree = t.tree;
     if (tree.fullIf(parent)) |full| {
@@ -513,12 +519,34 @@ fn testedAround(arena: Allocator, t: Types, parent: Node.Index, child: Node.Inde
         const otherwise = full.ast.else_expr.unwrap() orelse return false;
         return child == otherwise and try testedIn(arena, t, full.ast.cond_expr, .bang_equal, sliced, place, chars);
     }
+    if (tree.fullSwitchCase(parent)) |case| return prongFor(t, parent, case, sliced, place, chars);
     var buffer: [2]Node.Index = undefined;
     const statements = tree.blockStatements(&buffer, parent) orelse return false;
     for (statements) |statement| {
         if (statement == child) return false;
         const full = tree.fullIf(statement) orelse continue;
         if (try testedIn(arena, t, full.ast.cond_expr, .bang_equal, sliced, place, chars)) return true;
+    }
+    return false;
+}
+
+/// Whether `case`, the prong `prong` of a `switch`, is for one of `chars`,
+/// and the `switch` is on the byte of `sliced` at `place`: `'%' =>` of
+/// `switch (s[i])`, which tests what `s[i] == '%'` does (#419). A prong
+/// for several characters counts for each (`'%', '=' =>`), as an `or` of
+/// tests does in an `if`; `else` and a range name none.
+fn prongFor(t: Types, prong: Node.Index, case: Ast.full.SwitchCase, sliced: []const u8, place: Place, chars: []const []const u8) bool {
+    const tree = t.tree;
+    const full = tree.fullSwitch(t.parents[@backingInt(prong)].unwrap() orelse return false) orelse return false;
+    const byte = ints.unparen(tree, full.ast.condition);
+    if (tree.nodeTag(byte) != .array_access) return false;
+    const of, const index = tree.nodeData(byte).node_and_node;
+    if (!eqlNoSpace(tree.getNodeSource(of), sliced)) return false;
+    if (!placeOf(tree, index).eql(place)) return false;
+    for (case.ast.values) |value| {
+        // A range's main token is its `...`, which is no character.
+        const written = tree.tokenSlice(tree.nodeMainToken(value));
+        for (chars) |char| if (std.mem.eql(u8, written, char)) return true;
     }
     return false;
 }
@@ -1246,4 +1274,35 @@ test "not a lenient time split on ':': no name says time, checked, another separ
         \\10:142 std.fmt.parseInt(a.next().?)
         \\
     );
+}
+
+test "an escape whose marker is a prong of a switch on its byte (#419)" {
+    try expectLenient(
+        \\fn byteAt(s: []const u8, i: usize) !u8 { return switch (s[i]) { '%' => try std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16), else => s[i] }; }
+        \\fn form(s: []const u8, out: []u8) !void { var n: usize = 0; var i: usize = 0; while (i < s.len) : (i += 1) { out[n] = switch (s[i]) { '+' => ' ', '%' => blk: { if (i + 2 >= s.len) return error.BadForm; const b = std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch return error.BadForm; i += 2; break :blk b; }, else => s[i] }; n += 1; } }
+        \\fn shared(s: []const u8, i: usize) ?u8 { switch (s[i]) { '=', '%' => return std.fmt.parseInt(u8, s[i + 1 ..][0..2], 16) catch null, else => return null } }
+        \\fn charRef(name: []const u8) ?u21 { switch (name[0]) { '#' => { if (name[1] == 'x') return std.fmt.parseInt(u21, name[2..], 16) catch null; return std.fmt.parseInt(u21, name[1..], 10) catch null; }, else => return null } }
+        \\fn grouped(s: []const u8, i: usize) u8 { return switch ((s[i])) { '%' => std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch 0, else => 1 }; }
+    ,
+        \\1:76 std.fmt.parseInt(s[i + 1 .. i + 3])
+        \\2:213 std.fmt.parseInt(s[i + 1 .. i + 3])
+        \\3:77 std.fmt.parseInt(s[i + 1 ..][0..2])
+        \\4:92 std.fmt.parseInt(name[2..])
+        \\4:148 std.fmt.parseInt(name[1..])
+        \\5:74 std.fmt.parseInt(s[i + 1 .. i + 3])
+        \\
+    );
+}
+
+test "not an escape by a prong: another prong, byte, text or character, a range, digits checked" {
+    try expectLenient(
+        \\fn elseProng(s: []const u8, i: usize) u8 { return switch (s[i]) { '%' => 0, else => std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch 0 }; }
+        \\fn otherProng(s: []const u8, i: usize) u8 { return switch (s[i]) { '%' => 0, '&' => std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch 0, else => 1 }; }
+        \\fn otherByte(s: []const u8, i: usize) u8 { return switch (s[i + 1]) { '%' => std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch 0, else => 1 }; }
+        \\fn otherText(s: []const u8, t: []const u8, i: usize) u8 { return switch (t[i]) { '%' => std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch 0, else => 1 }; }
+        \\fn range(s: []const u8, i: usize) u8 { return switch (s[i]) { '!'...'/' => std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch 0, else => 1 }; }
+        \\fn notByte(s: []const u8, c: u8, i: usize) u8 { return switch (c) { '%' => std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch 0, else => 1 }; }
+        \\fn checkedFirst(s: []const u8, i: usize) u8 { return switch (s[i]) { '%' => if (std.ascii.isHex(s[i + 1]) and std.ascii.isHex(s[i + 2])) std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch 0 else 0, else => 1 }; }
+        \\fn unsigned(s: []const u8, i: usize) u8 { return switch (s[i]) { '%' => std.fmt.parseUnsigned(u8, s[i + 1 .. i + 3], 16) catch 0, else => 1 }; }
+    , "");
 }

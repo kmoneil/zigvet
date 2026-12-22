@@ -1,4 +1,4 @@
-# lenient's guards (#312, #332, #333, #362, #389): each what keeps a report out, and the edit that
+# lenient's guards (#312, #332, #333, #362, #389, #419): each what keeps a report out, and the edit that
 # takes it away. Run with scripts/guardcheck.sh; with any one of them
 # gone, a test must fail.
 file src/lenient.zig
@@ -224,3 +224,15 @@ file src/lenient.zig
 == the text a time is split from checked
 -    if (field == .split_time) return splitChecked(t, splitOnColon(t, text).?, function);
 +    if (field == .split_time) return false;
+
+== a prong of a switch on the same text
+-    if (!eqlNoSpace(tree.getNodeSource(of), sliced)) return false;
++    if (false and !eqlNoSpace(tree.getNodeSource(of), sliced)) return false;
+
+== a prong of a switch on the byte just before the slice
+-    if (!placeOf(tree, index).eql(place)) return false;
++    if (false and !placeOf(tree, index).eql(place)) return false;
+
+== the prong for the escape's own marker
+-        for (chars) |char| if (std.mem.eql(u8, written, char)) return true;
++        for (chars) |char| if (std.mem.eql(u8, written, char) or true) return true;
