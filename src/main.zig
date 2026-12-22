@@ -7,6 +7,7 @@ const Io = std.Io;
 
 const build_options = @import("build_options");
 const test_options = @import("test_options");
+const depth = @import("depth.zig");
 const hoard = @import("hoard.zig");
 const narrow = @import("narrow.zig");
 const orphan = @import("orphan.zig");
@@ -108,7 +109,11 @@ const Survey = struct {
                 else => continue,
             };
             defer gpa.free(source);
-            var tree = try std.zig.Ast.parse(gpa, source, .{});
+            var tree = switch (try depth.parse(gpa, source)) {
+                .tree => |tree| tree,
+                // The run says so when it comes to the file.
+                .too_deep => continue,
+            };
             defer tree.deinit(gpa);
             summary.* = try unrun.summarize(gpa, arena, path, &tree);
             wrappers.* = try hoard.wrappers(arena, &tree);
@@ -214,8 +219,10 @@ pub fn main(init: std.process.Init) !u8 {
             },
         };
         defer gpa.free(source);
-        reported += try vet.vetSource(gpa, path, source, survey.across(f, found), &reports);
-        checked += 1;
+        if (try vetFile(gpa, path, source, survey.across(f, found), &reports)) |count| {
+            reported += count;
+            checked += 1;
+        } else unreadable = true;
     }
     try reports.end();
     try out.flush();
@@ -225,6 +232,23 @@ pub fn main(init: std.process.Init) !u8 {
 
     if (unreadable) return 2;
     return @intFromBool(reported > 0);
+}
+
+/// Checks one file and returns how many reports it wrote. Null for a file
+/// nested too deep to parse, which it names on stderr as one not checked:
+/// the parser and the rules' walks are recursive, and such a file would
+/// end the run on a stack overflow, the files after it unread (#448).
+fn vetFile(gpa: std.mem.Allocator, path: []const u8, source: [:0]const u8, across: vet.Across, reports: *report.Out) !?usize {
+    var tree = switch (try depth.parse(gpa, source)) {
+        .tree => |tree| tree,
+        .too_deep => |offset| {
+            const loc = report.location(source, offset);
+            std.debug.print("zigvet: {s}:{d}:{d}: nested too deep here to check, past {d} (an open bracket counts for {d}, an operator or a keyword for 1): not checked\n", .{ path, loc.line + 1, loc.column + 1, depth.limit, depth.bracket });
+            return null;
+        },
+    };
+    defer tree.deinit(gpa);
+    return try vet.vetTree(gpa, path, &tree, across, reports);
 }
 
 /// A command that is not a run: the usage, the version, the skill, or why
@@ -831,6 +855,7 @@ test {
     _ = @import("children.zig");
     _ = @import("clobber.zig");
     _ = @import("copy.zig");
+    _ = @import("depth.zig");
     _ = @import("escape.zig");
     _ = @import("expect.zig");
     _ = @import("fit.zig");

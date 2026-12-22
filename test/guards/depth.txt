@@ -1,0 +1,47 @@
+# A file nested too deep to parse is not parsed (#448). These are not a
+# rule's: the tests they are held to are depth.zig's own.
+file src/depth.zig
+
+== a file past the limit is not handed to the parser
+-        if (!measure.take(token.tag)) return .{ .too_deep = token.loc.start };
++        if (false and !measure.take(token.tag)) return .{ .too_deep = token.loc.start };
+
+== the limit is under half of what a Debug build's stack holds
+-pub const limit = 2_500;
++pub const limit = 5_000;
+
+== a bracket open costs the parser four times what an operator does
+-pub const bracket = 4;
++pub const bracket = 2;
+
+== a comma between two captures ends nothing
+-                .comma => !m.capturing,
++                .comma => true,
+
+== a `*` in a capture leaves it one, and its comma ends nothing
+-            } else if (m.capturing and tag != .identifier and tag != .asterisk and tag != .comma) {
++            } else if (m.capturing and tag != .identifier and tag != .comma) {
+
+== after a `}`, only a new start ends what was open
+-                else => m.previous == .r_brace and startsAnew(tag),
++                else => m.previous == .r_brace,
+
+== `} else` and `} catch` go on with what was open
+-        .keyword_else, .keyword_catch, .keyword_orelse, .keyword_and, .keyword_or => false,
++        .keyword_catch, .keyword_orelse, .keyword_and, .keyword_or => false,
+
+== a closer of another kind closes nothing
+-            if (m.depth == 0 or closerOf(m.saved[m.depth - 1].tag) != tag) return;
++            if (m.depth == 0) return;
+
+== a call or an index is a level over what it follows
+-            if (tag != .r_brace) m.run += 1;
++            if (false and tag != .r_brace) m.run += 1;
+
+== a `;` ends what was open, so a long file is not a deep one
+-                .semicolon => true,
++                .semicolon => false,
+
+== a name is a leaf, so a long table is not a deep one
+-        .identifier, .builtin, .string_literal, .char_literal, .number_literal => false,
++        .builtin, .string_literal, .char_literal, .number_literal => false,
