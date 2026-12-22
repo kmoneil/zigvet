@@ -70,7 +70,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
             var call_buffer: [1]Node.Index = undefined;
             const call = tree.fullCall(&call_buffer, opener(tree, init) orelse continue).?;
             if (locksOnOpen(tree, call)) continue;
-            if (parents.len == 0) parents = (try types.Types.init(arena, tree)).parents;
+            if (parents.len == 0) parents = try types.parentsOf(arena, tree);
             const name = tree.tokenSlice(decl.ast.mut_token + 1);
             var nodes: std.ArrayList(Node.Index) = .empty;
             for (statements[at + 1 ..]) |next| try within(arena, tree, next, &nodes);

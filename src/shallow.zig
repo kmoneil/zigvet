@@ -62,7 +62,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         for (statements, 0..) |statement, at| {
             const box = boxRelease(tree, statement) orelse continue;
             const fill = filled(tree, statements[at + 1 ..], box) orelse continue;
-            if (parents == null) parents = (try Types.init(arena, tree)).parents;
+            if (parents == null) parents = try types.parentsOf(arena, tree);
             if (unlock.inTest(tree, parents.?, statement)) continue;
             const after = statements[at + 1 + fill.at + 1 ..];
             const point, const failing = try failsAfter(arena, tree, parents.?, after, box) orelse continue;

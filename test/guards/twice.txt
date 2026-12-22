@@ -107,8 +107,8 @@ file src/twice.zig
 file src/types.zig
 
 == a local that names a type
--        if (tree.fullContainerDecl(&buffer, value) != null) return .{ memberFn(tree, value, name) orelse return null, 0 };
-+        if (false and tree.fullContainerDecl(&buffer, value) != null) return .{ memberFn(tree, value, name) orelse return null, 0 };
+-        if (tree.fullContainerDecl(&buffer, value) != null) return .{ t.member(value, .function, name) orelse return null, 0 };
++        if (false and tree.fullContainerDecl(&buffer, value) != null) return .{ t.member(value, .function, name) orelse return null, 0 };
 
 == the type a function of the file is declared to return
 -        return t.containerOf(pointee(tree, type_expr) orelse type_expr, 0);

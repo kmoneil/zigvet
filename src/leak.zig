@@ -219,7 +219,7 @@ const Rule = struct {
     paired: ?[]const u8 = null,
 
     fn parentsOf(r: *Rule) Allocator.Error![]const Node.OptionalIndex {
-        if (r.parents.len == 0) r.parents = (try types.Types.init(r.arena, r.tree)).parents;
+        if (r.parents.len == 0) r.parents = try types.parentsOf(r.arena, r.tree);
         return r.parents;
     }
 

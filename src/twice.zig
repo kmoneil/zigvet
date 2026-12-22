@@ -123,7 +123,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         var call_buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&call_buffer, deferred) orelse continue;
         if (!releases(tree, call.ast.fn_expr)) continue;
-        if (parents.len == 0) parents = (try types.Types.init(arena, tree)).parents;
+        if (parents.len == 0) parents = try types.parentsOf(arena, tree);
         const t: types.Types = .{ .tree = tree, .parents = parents };
         // A failure ends a test, but a plain defer runs when it passes too.
         if (!plain and inTest(tree, parents, defer_node)) continue;
