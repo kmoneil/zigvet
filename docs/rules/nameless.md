@@ -78,6 +78,13 @@ Not reported:
 - a use inside a prong of a `switch` on the same value that holds only
   named values: one that lists tags (`.ok, .cancel => @tagName(code)`), or
   the `else` of a switch that has a `_` prong;
+- a use that only a named value reaches
+  ([#472](https://github.com/kmoneil/zigvet/issues/472)): after a
+  statement that leaves with any other
+  (`switch (code) { _ => return error.Unknown, else => {} }`,
+  `if (std.enums.tagName(Code, code) == null) return "unknown";`), or
+  under a test that lets none by (`if (code == .ok)`), with nothing
+  assigned to the value in between;
 - an enum declared without `_`, which names every value it can hold, or one
   declared in another file;
 - a value whose type the file does not write (an untyped local, a switch

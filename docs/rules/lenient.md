@@ -168,8 +168,10 @@ is reported too, naming `0_5`.
 Not reported:
 
 - text the function checks is digits before the call, the same tokens:
-  a `for` over it whose body calls `isDigit` or `isHex`, or compares with
-  `'0'` or `'9'`, or a call with it as an argument whose name says digits
+  a loop over it, or over its indexes up to its length
+  (`for (0..v.len) |i|`, `while (i < v.len) : (i += 1)`), whose body calls
+  `isDigit` or `isHex`, or compares with `'0'` or `'9'`, or a call with it
+  as an argument whose name says digits
   or hex (`allDigits(v)`, `allHex(v)`) or that is also passed a set of
   digits, every decimal digit and hex digits alone
   (`std.mem.findNone(u8, v, "0123456789")`, `"0123456789abcdefABCDEF"`);

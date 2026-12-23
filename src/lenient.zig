@@ -62,8 +62,8 @@
 //! the call or after it, counts there.
 //!
 //! Not reported: text the function checks is digits before the call, the
-//! same tokens: a `for` over it whose body calls `isDigit` or `isHex`, or
-//! compares with `'0'` or `'9'`, or a call with it as an argument whose
+//! same tokens: a loop over it, or over its indexes up to its length, whose
+//! body calls `isDigit` or `isHex`, or compares with `'0'` or `'9'`, or a call with it as an argument whose
 //! name says digits or hex (`allDigits(v)`) or that is also passed a set of
 //! digits (`std.mem.findNone(u8, v, "0123456789")`); and a call in a test.
 
@@ -914,18 +914,17 @@ fn checked(tree: *const Ast, text: []const u8, function: Node.Index, before: Ast
     return false;
 }
 
-/// Whether `node` checks that `text` (its source) is digits: a `for` over
-/// it whose body calls `isDigit` or `isHex`, or compares with `'0'` or
+/// Whether `node` checks that `text` (its source) is digits: a loop over
+/// it, or over its indexes, whose body calls `isDigit` or `isHex`, or compares with `'0'` or
 /// `'9'`, or a call with it as an argument whose name says digits or hex
 /// or that is also passed a set of digits (`"0123456789"`,
 /// `"0123456789abcdefABCDEF"`).
 fn checksDigits(tree: *const Ast, node: Node.Index, text: []const u8) bool {
     if (tree.fullFor(node)) |loop| {
-        for (loop.ast.inputs) |input| {
-            if (std.mem.eql(u8, tree.getNodeSource(input), text) and testsDigits(tree, loop.ast.then_expr)) return true;
-        }
+        for (loop.ast.inputs) |input| if (walks(tree, input, loop.ast.then_expr, text)) return true;
         return false;
     }
+    if (tree.fullWhile(node)) |loop| return walks(tree, loop.ast.cond_expr, loop.ast.then_expr, text);
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, node) orelse return false;
     var passed = false;
@@ -936,6 +935,39 @@ fn checksDigits(tree: *const Ast, node: Node.Index, text: []const u8) bool {
         if (tree.nodeTag(param) == .string_literal and digitSet(source)) digits = true;
     }
     return passed and digits;
+}
+
+/// Whether a loop over `input`, or while it holds, tests each byte of
+/// `text` for a digit in `body`: `input` is `text` itself, or goes up to
+/// its length, and `body` reads `text` by index (#472).
+fn walks(tree: *const Ast, input: Node.Index, body: Node.Index, text: []const u8) bool {
+    if (!testsDigits(tree, body)) return false;
+    if (std.mem.eql(u8, tree.getNodeSource(input), text)) return true;
+    return endsAt(tree, input, text) and indexes(tree, body, text);
+}
+
+/// Whether `node`, the range or the condition of a loop, goes up to the
+/// length of `text`: `0..v.len`, `i < v.len`.
+fn endsAt(tree: *const Ast, node: Node.Index, text: []const u8) bool {
+    const end = switch (tree.nodeTag(node)) {
+        .for_range => tree.nodeData(node).node_and_opt_node[1].unwrap() orelse return false,
+        .less_than, .bang_equal => tree.nodeData(node).node_and_node[1],
+        else => return false,
+    };
+    if (tree.nodeTag(end) != .field_access) return false;
+    const of, const field = tree.nodeData(end).node_and_token;
+    return std.mem.eql(u8, tree.tokenSlice(field), "len") and std.mem.eql(u8, tree.getNodeSource(of), text);
+}
+
+/// Whether `node` reads a byte of `text`: `v[i]`.
+fn indexes(tree: *const Ast, node: Node.Index, text: []const u8) bool {
+    const source = tree.getNodeSource(node);
+    var at: usize = 0;
+    while (std.mem.findPos(u8, source, at, text)) |found_at| : (at = found_at + 1) {
+        const other = found_at > 0 and (std.ascii.isAlphanumeric(source[found_at - 1]) or source[found_at - 1] == '_' or source[found_at - 1] == '.');
+        if (!other and std.mem.startsWith(u8, source[found_at + text.len ..], "[")) return true;
+    }
+    return false;
 }
 
 /// Whether `node` calls `isDigit` or `isHex`, or compares with `'0'` or
@@ -1023,6 +1055,8 @@ test "not a lenient Content-Length: digits checked first, another header, the el
     try expectLenient(
         \\fn loop(v: []const u8) !u64 { for (v) |c| if (!std.ascii.isDigit(c)) return error.Invalid; return std.fmt.parseInt(u64, v, 10); }
         \\fn range(v: []const u8) !u64 { for (v) |c| if (c < '0' or c > '9') return error.Invalid; return contentLength(v); }
+        \\fn indexed(v: []const u8) !u64 { for (0..v.len) |i| if (!std.ascii.isDigit(v[i])) return error.Invalid; return std.fmt.parseInt(u64, v, 10); }
+        \\fn counted(v: []const u8) !u64 { var i: usize = 0; while (i < v.len) : (i += 1) if (!std.ascii.isDigit(v[i])) return error.Invalid; return std.fmt.parseInt(u64, v, 10); }
         \\fn contentLength(v: []const u8) !u64 { if (std.mem.findNone(u8, v, "0123456789") != null) return error.Invalid; return std.fmt.parseInt(u64, v, 10); }
         \\fn parseContentLength(v: []const u8) !u64 { if (!allDigits(v)) return error.Invalid; return std.fmt.parseInt(u64, v, 10); }
         \\fn other(r: Response) !u32 { return std.fmt.parseInt(u32, r.header("Max-Forwards") orelse "0", 10); }
@@ -1033,10 +1067,10 @@ test "not a lenient Content-Length: digits checked first, another header, the el
         \\fn otherHelper(v: []const u8, w: []const u8) !u64 { if (!allDigits(w)) return error.Invalid; const content_length = try std.fmt.parseInt(u64, v, 10); return content_length; }
         \\test "a test's" { _ = try std.fmt.parseInt(u64, r.header("content-length").?, 10); }
     ,
-        \\7:59 std.fmt.parseInt(v)
-        \\8:150 std.fmt.parseInt(v)
-        \\9:139 std.fmt.parseInt(v)
-        \\10:121 std.fmt.parseInt(v)
+        \\9:59 std.fmt.parseInt(v)
+        \\10:150 std.fmt.parseInt(v)
+        \\11:139 std.fmt.parseInt(v)
+        \\12:121 std.fmt.parseInt(v)
         \\
     );
 }
@@ -1297,4 +1331,19 @@ test "not an escape by a prong: another prong, byte, text or character, a range,
         \\fn checkedFirst(s: []const u8, i: usize) u8 { return switch (s[i]) { '%' => if (std.ascii.isHex(s[i + 1]) and std.ascii.isHex(s[i + 2])) std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch 0 else 0, else => 1 }; }
         \\fn unsigned(s: []const u8, i: usize) u8 { return switch (s[i]) { '%' => std.fmt.parseUnsigned(u8, s[i + 1 .. i + 3], 16) catch 0, else => 1 }; }
     , "");
+}
+
+test "a loop by index that is not over the whole text, or reads another (#472)" {
+    try expectLenient(
+        \\fn some(v: []const u8) !u64 { for (0..3) |i| if (!std.ascii.isDigit(v[i])) return error.Invalid; const content_length = try std.fmt.parseInt(u64, v, 10); return content_length; }
+        \\fn otherLen(v: []const u8, w: []const u8) !u64 { for (0..w.len) |i| if (!std.ascii.isDigit(v[i])) return error.Invalid; const content_length = try std.fmt.parseInt(u64, v, 10); return content_length; }
+        \\fn otherByte(v: []const u8, rev: []const u8) !u64 { for (0..v.len) |i| if (!std.ascii.isDigit(rev[i])) return error.Invalid; const content_length = try std.fmt.parseInt(u64, v, 10); return content_length; }
+        \\fn upTo(v: []const u8, n: usize) !u64 { var i: usize = 0; while (i < n) : (i += 1) if (!std.ascii.isDigit(v[i])) return error.Invalid; const content_length = try std.fmt.parseInt(u64, v, 10); return content_length; }
+    ,
+        \\1:125 std.fmt.parseInt(v)
+        \\2:148 std.fmt.parseInt(v)
+        \\3:153 std.fmt.parseInt(v)
+        \\4:163 std.fmt.parseInt(v)
+        \\
+    );
 }

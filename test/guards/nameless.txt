@@ -16,8 +16,8 @@ file src/nameless.zig
 +    if (index >= init.ast.elements.len) return null;
 
 == a switch on the same value
--            if (!sameTokens(tree, condition, value)) continue;
-+            if (false and !sameTokens(tree, condition, value)) continue;
+-            if (!syntax.sameTokens(tree, condition, value)) continue;
++            if (false and !syntax.sameTokens(tree, condition, value)) continue;
 
 == a prong of tags, not `_`
 -        .enum_literal, .field_access => {},
@@ -34,3 +34,51 @@ file src/nameless.zig
 == a comptime parameter
 -                        return tree.tokenTag(keyword) == .keyword_comptime;
 +                        return tree.tokenTag(keyword) == .keyword_comptime and false;
+
+== a test around it, or before it, that lets only named values by (#472)
+-        if (r.ruledOut(value, at) or r.namedAbove(value, at) or r.atComptime(value, at)) return;
++        if (r.ruledOut(value, at) or (false and r.namedAbove(value, at)) or r.atComptime(value, at)) return;
+
+== the value the same since it was tested (#472)
+-            if (!wrap.changedBetween(tree, r.types.parents, parent, named, at, value, null)) return true;
++            if (true or !wrap.changedBetween(tree, r.types.parents, parent, named, at, value, null)) return true;
+
+== a branch of the if, not its condition (#472)
+-            return if (child != cond and saysNamed(tree, cond, value, child == full.ast.then_expr)) cond else null;
++            return if (saysNamed(tree, cond, value, child == full.ast.then_expr or child == cond)) cond else null;
+
+== the branch the test is true in (#472)
+-            return if (child != cond and saysNamed(tree, cond, value, child == full.ast.then_expr)) cond else null;
++            return if (child != cond and (saysNamed(tree, cond, value, true) or saysNamed(tree, cond, value, false))) cond else null;
+
+== a statement before it, not after (#472)
+-            if (statement == child) return null;
++            if (statement == child) continue;
+
+== an if that leaves (#472)
+-            return saysNamed(tree, full.ast.cond_expr, value, false) and paths.ends(r.types, full.ast.then_expr);
++            return saysNamed(tree, full.ast.cond_expr, value, false);
+
+== a switch on the same value before it (#472)
+-            if (!syntax.sameTokens(tree, full.ast.condition, value)) return false;
++            if (false and !syntax.sameTokens(tree, full.ast.condition, value)) return false;
+
+== a switch whose `_` prong leaves (#472)
+-                for (case.ast.values) |v| if (syntax.isName(tree, v, "_")) return paths.ends(r.types, case.ast.target_expr);
++                for (case.ast.values) |v| if (syntax.isName(tree, v, "_")) return true;
+
+== a tagName with an orelse that leaves (#472)
+-        return asksName(tree, asked, value) and paths.ends(r.types, otherwise);
++        return asksName(tree, asked, value) and @backingInt(otherwise) != 0;
+
+== both sides of an or (#472)
+-            return if ((tag == .bool_and) == when) left or right else left and right;
++            return if ((tag == .bool_and) == when) left or right else left or right;
+
+== compared with one of the enum's own, not with another value (#472)
+-                if (equal and isTag(tree, sides[1]) and syntax.sameTokens(tree, sides[0], value)) return true;
++                if (equal and syntax.sameTokens(tree, sides[0], value)) return true;
+
+== the same value compared (#472)
+-                if (equal and isTag(tree, sides[1]) and syntax.sameTokens(tree, sides[0], value)) return true;
++                if (equal and isTag(tree, sides[1])) return true;

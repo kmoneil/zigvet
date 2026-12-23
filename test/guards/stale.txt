@@ -30,5 +30,25 @@ file src/stale.zig
 +        if (false and !madeBy(tree, statement, copy.value)) return null;
 
 == a local given a new value whole is no longer what was copied
--            if (l.renews(tree, next)) return null;
-+            if (false and l.renews(tree, next)) return null;
+-            if (left.renews(tree, next)) return null;
++            if (false and left.renews(tree, next)) return null;
+
+== an allocator's name set again (#472)
+-            left.release(tree, next);
++            if (false) left.release(tree, next);
+
+== the name an assignment sets, no use of it (#472)
+-            if (tree.nodeTag(n) != .identifier or isTarget(t, n)) continue;
++            if (tree.nodeTag(n) != .identifier) continue;
+
+== a fixed buffer's copy put back (#472)
+-                if (l.kind == .fixed_buffer and l.putBack(t, copy, later[k + 1 ..])) continue;
++                if (false and l.kind == .fixed_buffer and l.putBack(t, copy, later[k + 1 ..])) continue;
+
+== a fixed buffer put back, not an arena (#472)
+-                if (l.kind == .fixed_buffer and l.putBack(t, copy, later[k + 1 ..])) continue;
++                if (l.putBack(t, copy, later[k + 1 ..])) continue;
+
+== the copy itself put back (#472)
+-            if (syntax.isName(tree, place, l.name) and std.mem.eql(u8, tree.getNodeSource(value), mark)) return true;
++            if (syntax.isName(tree, place, l.name) and (true or std.mem.eql(u8, tree.getNodeSource(value), mark))) return true;
