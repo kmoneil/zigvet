@@ -272,10 +272,20 @@ branch or turn; and a capture whose type is declared in another file or
 made by a type function (`name: Small(249)`), whose fields the file
 cannot show.
 
+What a local holds is what it was last given: a store to the whole local
+that every way to its use passes, in the same block or one around it, takes
+the place of what came before, and a store written after the use counts
+only in a loop with it
+([#477](https://github.com/kmoneil/zigvet/issues/477)). So
+`s = try gpa.dupe(u8, s); return s;` is not reported for the buffer `s` was
+first built in, and `if (n > 9) s = try gpa.dupe(u8, s); return s;` is.
+
 Comptime-known memory is static and never reported: literals, `comptime`
-expressions, container-level declarations, `comptime` parameters, and calls
-to an `inline fn` (or one returning a comptime-only type) with comptime-known
-arguments. The check reads the syntax alone, so
+expressions, container-level constants, the address of a container-level
+`var` (not its value, `&.{counter}`), `comptime` parameters, what an `if`
+or a `switch` captures from something comptime-known (`@typeInfo(T)`), and
+calls to an `inline fn` (or one returning a comptime-only type) with
+comptime-known arguments. The check reads the syntax alone, so
 it knows a callee only by name: the file's own functions,
 `std.fmt.comptimePrint`, `std.math.maxInt` and `minInt`, and as returning
 part of an argument, `std.fmt`'s `bufPrint` and `bufPrintSentinel` and

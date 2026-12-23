@@ -295,13 +295,37 @@ pub const Types = struct {
     /// The declared type of the container-level variable `name` in a
     /// container around `node`.
     fn containerVariable(t: Types, node: Node.Index, name: []const u8) ?Node.Index {
-        const tree = t.tree;
+        const decl = t.declaredVariable(node, name) orelse return null;
+        return t.tree.fullVarDecl(decl).?.ast.type_node.unwrap();
+    }
+
+    /// The container-level `const` or `var` `name` declared in a container
+    /// around `node`.
+    pub fn declaredVariable(t: Types, node: Node.Index, name: []const u8) ?Node.Index {
         var around = t.enclosingContainer(node);
         while (around) |container| : (around = t.enclosingContainer(container)) {
-            const decl = t.member(container, .variable, name) orelse continue;
-            return tree.fullVarDecl(decl).?.ast.type_node.unwrap();
+            if (t.member(container, .variable, name)) |decl| return decl;
         }
         return null;
+    }
+
+    /// The type `type_expr` stands for, when it is a name the file gives a
+    /// pointer, an array or an optional type, itself or through other
+    /// names: `*Node` for `Ref` with `const Ref = *Node;`. Else
+    /// `type_expr` as it is.
+    pub fn aliased(t: Types, type_expr: Node.Index) Node.Index {
+        const tree = t.tree;
+        var at = type_expr;
+        for (0..8) |_| switch (tree.nodeTag(at)) {
+            .grouped_expression => at = tree.nodeData(at).node_and_token[0],
+            .identifier => {
+                const decl = t.declaredVariable(at, tree.tokenSlice(tree.nodeMainToken(at))) orelse return type_expr;
+                at = tree.fullVarDecl(decl).?.ast.init_node.unwrap() orelse return type_expr;
+            },
+            .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range, .array_type, .array_type_sentinel, .optional_type => return at,
+            else => return type_expr,
+        };
+        return type_expr;
     }
 
     /// The type a local's initializer writes, for a declaration that writes
