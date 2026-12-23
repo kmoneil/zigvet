@@ -46,7 +46,7 @@ file src/capped.zig
 +        if (false and tag == .shl and lhs != child) return null;
 
 == room left in the type
--            if (apply(steps[0..count], m.largest) > most) {
+-            if (reached > most) {
 +            if (true) {
 
 # A local set to the call with no type written (#350).
@@ -68,6 +68,10 @@ file src/capped.zig
 +            if (false and atComptime(t, use)) continue;
 
 # A local whose float type is inferred from a float builtin (#345).
+== the hint names the operand's type only when it holds the arithmetic (#507)
+-    if (needed <= ints.unsignedBits(tree, declared) orelse 0) return tree.getNodeSource(declared);
++    if (needed > 0 or needed <= ints.unsignedBits(tree, declared) orelse 0) return tree.getNodeSource(declared);
+
 file src/ints.zig
 
 == a float builtin, which makes a float

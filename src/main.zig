@@ -714,6 +714,7 @@ test {
     _ = @import("clobber.zig");
     _ = @import("copy.zig");
     _ = @import("depth.zig");
+    _ = @import("quoted.zig");
     _ = @import("escape.zig");
     _ = @import("expect.zig");
     _ = @import("fit.zig");

@@ -511,7 +511,7 @@ test "the message and the hint" {
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {
-        try report.writeMessage(&out.writer, finding);
+        try report.appendMessage(&out, finding);
         try out.writer.print("\n{s}\n", .{finding.hint});
     }
     try expect.findings(@src(),

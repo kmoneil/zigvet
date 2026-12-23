@@ -1,0 +1,59 @@
+# A report is on one line whatever code it quotes (#507). These are not a
+# rule's: the tests they are held to are quoted.zig's own.
+file src/quoted.zig
+
+== the comma that ends the last line
+-        if (l.len > start and l.text[l.len - 1] == ',' and std.mem.findScalar(u8, ")]}", next) != null) l.len -= 1;
++        if (false and l.text[l.len - 1] == ',' and std.mem.findScalar(u8, ")]}", next) != null) l.len -= 1;
+
+== no space just inside a bracket, or before what ends an operand
+-        if (before == '(' or before == '[' or std.mem.findScalar(u8, ")],;`", next) != null) return;
++        if (std.mem.findScalar(u8, "(", before) != null and next == '`') return;
+
+== blanks at the end of a line
+-        while (l.len > start and std.mem.findScalar(u8, " \t\r", l.text[l.len - 1]) != null) l.len -= 1;
++        while (l.len > start and l.text[l.len - 1] == '\r') l.len -= 1;
+
+== a comment, which would take the rest of the line
+-        if (!l.startsWith("//")) return null;
++        if (l.startsWith("/")) return null;
+
+== a comment that no line break ends is not one
+-        return std.mem.findScalarPos(u8, l.text, l.from, '\n');
++        return std.mem.findScalarPos(u8, l.text, l.from, '\n') orelse l.text.len;
+
+== a string of lines, all of them
+-        while (std.mem.startsWith(u8, l.text[next..], "\\\\")) {
++        while (l.from == start and std.mem.startsWith(u8, l.text[next..], "\\\\")) {
+
+== the one string of lines there is no room for
+-        const as: []const u8 = if (l.from - start < 3) "\"\"" else "...";
++        const as: []const u8 = if (l.from - start < 2) "\"\"" else "...";
+
+== what is in a string or a character
+-            '"', '\'' => l.keep(literal(l.text[l.from..])),
++            '"', '\'' => l.keep(if (l.from > l.text.len) literal(l.text[l.from..]) else 1),
+
+== a quote mark with no other on its line
+-    const line = text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
++    const line = text;
+
+== an escaped quote mark ends nothing
+-        if (line[i] == '\\') i += 1;
++        if (line[i] == '\\') i += 0;
+
+== code written on one line is not cut
+-        if (broken) l.cut(start);
++        if (broken or l.len > start) l.cut(start);
+
+== code no longer than is quoted whole is not cut
+-        if (code.len <= longest) return;
++        if (code.len < longest) return;
+
+== no character is cut in two, before the mark
+-        while (head > 0 and isContinuation(code[head])) head -= 1;
++        while (false and isContinuation(code[head])) head -= 1;
+
+== nor after it
+-        while (tail < code.len and isContinuation(code[tail])) tail += 1;
++        while (false and isContinuation(code[tail])) tail += 1;

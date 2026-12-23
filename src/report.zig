@@ -1,5 +1,6 @@
 //! What zigvet reports, and how it writes it. The text form is
-//! `path:line:col: <rule>: <message>`, then the fix hint on its own line.
+//! `path:line:col: <rule>: <message>`, then the fix hint on its own line,
+//! each on one however many the code it quotes is on (quoted.zig).
 //! An allow comment that suppresses nothing has `allow` in the rule's place,
 //! and a parse error `error`. For CI the same reports can be written as
 //! GitHub Actions workflow commands or as JSON.
@@ -8,6 +9,8 @@ const std = @import("std");
 const Ast = std.zig.Ast;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
+
+const quoted = @import("quoted.zig");
 
 /// Every rule, by the one lowercase word that names it in reports and in
 /// allow comments.
@@ -842,13 +845,6 @@ const rule_names = names: {
     break :names names;
 };
 
-/// `loc` is where `finding.offset` is, from `location`.
-pub fn write(w: *Writer, path: []const u8, loc: Ast.Location, finding: Finding) Writer.Error!void {
-    try w.print("{s}:{d}:{d}: {t}: ", .{ path, loc.line + 1, loc.column + 1, finding.detail });
-    try writeMessage(w, finding);
-    try w.print("\n    hint: {s}\n", .{finding.hint});
-}
-
 /// What a lenient call takes beyond digits, for its field, unsigned and
 /// signed (`parseUnsigned` takes a `_` between digits, `parseInt` a sign
 /// too), what one of them reads as, and what the message calls them.
@@ -906,8 +902,20 @@ fn writeLenient(w: *Writer, l: Finding.Lenient) Writer.Error!void {
     }
 }
 
-/// The message alone: no location, rule name or hint.
-pub fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
+/// Adds the message alone to `text`, on one line: no location, rule name
+/// or hint.
+pub fn appendMessage(text: *Writer.Allocating, finding: Finding) Writer.Error!void {
+    const start = text.written().len;
+    try writeMessage(&text.writer, finding);
+    onOneLine(text, start);
+}
+
+/// Puts what `text` holds from `start` on one line.
+fn onOneLine(text: *Writer.Allocating, start: usize) void {
+    text.shrinkRetainingCapacity(start + quoted.oneLine(text.written()[start..]).len);
+}
+
+fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
     switch (finding.detail) {
         .escape => |e| switch (e.sink) {
             .outer_local => try w.print("{s} made here leaves its turn of the loop through local '{s}'", .{
@@ -1295,7 +1303,7 @@ pub const Tally = struct {
 pub const Out = struct {
     w: *Writer,
     format: Format,
-    /// A message rendered whole, for the formats that escape it.
+    /// A message, and the hint after it, rendered whole.
     message: Writer.Allocating,
     count: usize = 0,
     tally: Tally = .{},
@@ -1319,13 +1327,13 @@ pub const Out = struct {
     /// `loc` is where `finding.offset` is, from `location`.
     pub fn finding(out: *Out, path: []const u8, loc: Ast.Location, f: Finding) Writer.Error!void {
         out.tally.findings.getPtr(std.meta.activeTag(f.detail)).* += 1;
-        if (out.format == .text) {
-            out.count += 1;
-            return write(out.w, path, loc, f);
-        }
         out.message.clearRetainingCapacity();
-        try writeMessage(&out.message.writer, f);
-        try out.entry(path, loc.line + 1, loc.column + 1, @tagName(f.detail), out.message.written(), f.hint);
+        try appendMessage(&out.message, f);
+        const end_of_message = out.message.written().len;
+        try out.message.writer.writeAll(f.hint);
+        onOneLine(&out.message, end_of_message);
+        const text = out.message.written();
+        try out.entry(path, loc.line + 1, loc.column + 1, @tagName(f.detail), text[0..end_of_message], text[end_of_message..]);
     }
 
     /// Every parse error of `tree`, each found from the one before.
@@ -1337,21 +1345,20 @@ pub const Out = struct {
     /// `loc` is where the error's token is.
     fn parseError(out: *Out, path: []const u8, loc: Ast.Location, tree: Ast, parse_error: Ast.Error) Writer.Error!void {
         out.tally.parse_errors += 1;
-        if (out.format == .text) {
-            out.count += 1;
-            return writeParseError(out.w, path, loc, tree, parse_error);
-        }
         out.message.clearRetainingCapacity();
         try tree.renderError(parse_error, &out.message.writer);
         try out.entry(path, loc.line + 1, loc.column + tree.errorOffset(parse_error) + 1, "error", out.message.written(), null);
     }
 
-    /// One report in the GitHub or JSON form; `line` and `column` from 1.
+    /// One report; `line` and `column` from 1.
     fn entry(out: *Out, path: []const u8, line: usize, column: usize, kind: []const u8, message: []const u8, hint: ?[]const u8) Writer.Error!void {
         defer out.count += 1;
         const w = out.w;
         switch (out.format) {
-            .text => unreachable,
+            .text => {
+                try w.print("{s}:{d}:{d}: {s}: {s}\n", .{ path, line, column, kind, message });
+                if (hint) |h| try w.print("    hint: {s}\n", .{h});
+            },
             .github => {
                 try w.writeAll("::error file=");
                 try writeGithub(w, path, .path);
@@ -1401,26 +1408,6 @@ pub fn writeParseError(w: *Writer, path: []const u8, loc: Ast.Location, tree: As
     try w.writeByte('\n');
 }
 
-test "write: escape finding" {
-    const source = "fn f() []const u8 {\n    return &.{g()};\n}\n";
-    var tree = try Ast.parse(std.testing.allocator, source, .{});
-    defer tree.deinit(std.testing.allocator);
-    const amp: Ast.TokenIndex = @intCast(std.mem.findScalar(std.zig.Token.Tag, tree.tokens.items(.tag), .ampersand).?);
-
-    var out: Writer.Allocating = .init(std.testing.allocator);
-    defer out.deinit();
-    try write(&out.writer, "src/a.zig", tree.tokenLocation(0, amp), .{
-        .offset = tree.tokenStart(amp),
-        .hint = "make the element comptime or move the array to a container-level const",
-        .detail = .{ .escape = .{ .what = "anonymous array", .function = "f", .sink = .@"return" } },
-    });
-    try std.testing.expectEqualStrings(
-        \\src/a.zig:2:12: escape: anonymous array made here leaves f through return
-        \\    hint: make the element comptime or move the array to a container-level const
-        \\
-    , out.written());
-}
-
 /// The reports for `source` in `format`, as one run of one file writes them.
 fn expectFormat(format: Format, path: []const u8, source: [:0]const u8, expected: []const u8) !void {
     const gpa = std.testing.allocator;
@@ -1445,7 +1432,7 @@ fn expectFormat(format: Format, path: []const u8, source: [:0]const u8, expected
     try std.testing.expectEqualStrings(expected, buffer.written());
 }
 
-test "Out: text is what write and writeParseError give" {
+test "Out: text, a line for the report and one for its hint" {
     try expectFormat(.text, "src/a.zig", "fn f() []const u8 {\n    return &.{g()};\n}\n",
         \\src/a.zig:2:12: escape: anonymous array made here leaves f through return
         \\    hint: make it 100% `comptime`
@@ -1492,6 +1479,31 @@ test "Out: one JSON array, an object per report" {
     try out.begin();
     try out.end();
     try std.testing.expectEqualStrings("[]\n", buffer.written());
+}
+
+test "Out: code over several lines, on one in the message and in the hint (#507)" {
+    const code = "@min(\n    a,\n    200,\n)";
+    const finding: Finding = .{
+        .offset = 0,
+        .hint = "write `@as(u16, " ++ code ++ ")`",
+        .detail = .{ .capped = .{ .expression = code ++ " *\n    4", .call = code, .operand = "a", .bits = 8, .largest = 200, .from = 64, .shifted = false } },
+    };
+    const message = "`@min(a, 200) * 4` is computed in u8, the narrowest type that holds the 200 `@min(a, 200)` can return, and overflows when the call returns 64 or more: a panic in Debug and ReleaseSafe, a wrong value in ReleaseFast";
+    const hint = "write `@as(u16, @min(a, 200))`";
+    for ([_]Format{ .text, .github, .json }, [_][]const u8{
+        "a.zig:1:1: capped: " ++ message ++ "\n    hint: " ++ hint ++ "\n",
+        "::error file=a.zig,line=1,col=1,title=zigvet capped::" ++ message ++ ". hint: " ++ hint ++ "\n",
+        "[\n{\"path\":\"a.zig\",\"line\":1,\"column\":1,\"rule\":\"capped\",\"message\":\"" ++ message ++ "\",\"hint\":\"" ++ hint ++ "\"}\n]\n",
+    }) |format, expected| {
+        var buffer: Writer.Allocating = .init(std.testing.allocator);
+        defer buffer.deinit();
+        var out: Out = .init(std.testing.allocator, &buffer.writer, format);
+        defer out.deinit();
+        try out.begin();
+        try out.finding("a.zig", location("x", 0), finding);
+        try out.end();
+        try std.testing.expectEqualStrings(expected, buffer.written());
+    }
 }
 
 test "location: counted as Ast.tokenLocation counts" {
