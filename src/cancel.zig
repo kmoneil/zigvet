@@ -144,6 +144,7 @@ const children = @import("children.zig");
 const expect = @import("expect.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const Types = types.Types;
 
@@ -162,11 +163,11 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         const node: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, node) orelse continue;
-        const method = calleeName(tree, call.ast.fn_expr) orelse continue;
+        const method = syntax.lastName(tree, call.ast.fn_expr) orelse continue;
         const starts = tree.nodeTag(call.ast.fn_expr) == .field_access and
             (std.mem.eql(u8, method, "async") or std.mem.eql(u8, method, "concurrent"));
         for (call.ast.params) |param| {
-            const name = calleeName(tree, param) orelse continue;
+            const name = syntax.lastName(tree, param) orelse continue;
             try handed.put(arena, name, {});
             if (starts) try tasks.put(arena, name, {});
         }
@@ -225,15 +226,6 @@ fn isLoop(tag: Node.Tag) bool {
     };
 }
 
-/// `name` or the last name of `a.b.name`.
-fn calleeName(tree: *const Ast, node: Node.Index) ?[]const u8 {
-    return switch (tree.nodeTag(node)) {
-        .identifier => tree.tokenSlice(tree.nodeMainToken(node)),
-        .field_access => tree.tokenSlice(tree.nodeData(node).node_and_token[1]),
-        else => null,
-    };
-}
-
 const hint = "if its error set holds error.Canceled, return that (`catch |err| switch (err) { error.Canceled => |e| return e, else => {} }`), or call `io.recancel()` after handling it";
 
 /// The waits of std.Io, by name: each is declared to return error.Canceled
@@ -274,7 +266,7 @@ const Rule = struct {
             const node: Node.Index = @fromBackingInt(@intCast(i));
             if (tree.nodeTag(node) != .@"catch" or !drops(tree, node)) continue;
             const callee = try r.ioCall(tree.nodeData(node).node_and_node[0]) orelse continue;
-            if (!isWait(calleeName(tree, callee) orelse "")) continue;
+            if (!isWait(syntax.lastName(tree, callee) orelse "")) continue;
             const function = loopedIn(r.types, node) orelse continue;
             if (!takesIo(tree, function)) continue;
             if (try r.cannotCancel(callee)) continue;
@@ -300,7 +292,7 @@ const Rule = struct {
             const handler = taken.handler;
             const callee = try r.ioCall(taken.call) orelse continue;
             // A callee with no name (`steps[0](io)`, `pick()(io)`) is no wait.
-            const name = calleeName(tree, callee) orelse "";
+            const name = syntax.lastName(tree, callee) orelse "";
             const wait = isWait(name);
             // `concurrent` fails only for want of a thread.
             if (!wait and std.mem.eql(u8, name, "concurrent")) continue;
@@ -377,7 +369,7 @@ const Rule = struct {
         const tree = r.tree;
         if (r.writes_cancel == null) r.writes_cancel = std.mem.find(u8, tree.source, "Cancel") != null;
         if (!r.writes_cancel.?) return false;
-        const name = calleeName(tree, callee) orelse return false;
+        const name = syntax.lastName(tree, callee) orelse return false;
         if (std.mem.eql(u8, name, "cancel") or std.mem.eql(u8, name, "await")) return false;
         const t = r.types;
         const fn_decl, _ = t.callee(callee) orelse return false;
@@ -420,7 +412,7 @@ const Rule = struct {
     fn answered(r: *Rule, taken: Taken, handed: *const std.StringHashMapUnmanaged(void), callee: Node.Index, wait: bool, answer: []const u8) Allocator.Error!void {
         const tree = r.tree;
         const t = r.types;
-        const function = enclosingFn(t, taken.node) orelse return;
+        const function = t.enclosingFn(taken.node) orelse return;
         const promise: ?[]const u8 = if (wait) null else writtenSet(t, function) orelse return;
         var buffer: [1]Node.Index = undefined;
         const proto = tree.fullFnProto(&buffer, tree.nodeData(function).node_and_node[0]).?;
@@ -467,7 +459,7 @@ const Rule = struct {
         var called = false;
         for (0..tree.nodes.len) |i| {
             const node: Node.Index = @fromBackingInt(@intCast(i));
-            if (!std.mem.eql(u8, calleeName(tree, node) orelse continue, name)) continue;
+            if (!std.mem.eql(u8, syntax.lastName(tree, node) orelse continue, name)) continue;
             if (!try r.endsTask(node, handed)) return false;
             called = true;
         }
@@ -486,7 +478,7 @@ const Rule = struct {
         const call = t.parents[@backingInt(ref)].unwrap() orelse return false;
         var call_buffer: [1]Node.Index = undefined;
         if ((tree.fullCall(&call_buffer, call) orelse return false).ast.fn_expr != ref) return false;
-        const task = enclosingFn(t, call) orelse return false;
+        const task = t.enclosingFn(call) orelse return false;
         var proto_buffer: [1]Node.Index = undefined;
         const proto = tree.fullFnProto(&proto_buffer, tree.nodeData(task).node_and_node[0]).?;
         if (!handed.contains(tree.tokenSlice(proto.name_token orelse return false))) return false;
@@ -524,7 +516,7 @@ const Rule = struct {
         if (children.isNested(tree.nodeTag(node))) return false;
         if (deferred and tree.nodeTag(node) == .@"defer") return r.holdsWait(node, false);
         if (!deferred) if (ioCallee(tree, node)) |callee| {
-            if (isWait(calleeName(tree, callee) orelse "")) return true;
+            if (isWait(syntax.lastName(tree, callee) orelse "")) return true;
         };
         var nodes: std.ArrayList(Node.Index) = .empty;
         try children.append(r.arena, tree, node, &nodes);
@@ -555,7 +547,7 @@ const Rule = struct {
         const in_loop = looping or isLoop(tree.nodeTag(node));
         var buffer: [1]Node.Index = undefined;
         if (in_loop) if (tree.fullCall(&buffer, node)) |call| {
-            if (calleeName(tree, call.ast.fn_expr)) |name| try out.append(r.arena, name);
+            if (syntax.lastName(tree, call.ast.fn_expr)) |name| try out.append(r.arena, name);
         };
         var nodes: std.ArrayList(Node.Index) = .empty;
         try children.append(r.arena, tree, node, &nodes);
@@ -623,7 +615,7 @@ const Rule = struct {
         const tree = r.tree;
         var buffer: [1]Node.Index = undefined;
         if (tree.fullCall(&buffer, node)) |call| {
-            if (calleeName(tree, call.ast.fn_expr)) |name| try out.append(r.arena, name);
+            if (syntax.lastName(tree, call.ast.fn_expr)) |name| try out.append(r.arena, name);
         }
         var nodes: std.ArrayList(Node.Index) = .empty;
         try children.append(r.arena, tree, node, &nodes);
@@ -779,7 +771,7 @@ fn returnedFor(tree: *const Ast, handler: Node.Index, capture: ?[]const u8, retu
         return if (statements.len > 0) returnedFor(tree, statements[statements.len - 1], capture, false) else null;
     }
     const full = tree.fullSwitch(handler) orelse return null;
-    if (!isName(tree, full.ast.condition, capture orelse return null)) return null;
+    if (!syntax.isName(tree, full.ast.condition, capture orelse return null)) return null;
     for (full.ast.cases) |case| {
         const prong = tree.fullSwitchCase(case).?;
         if (prong.ast.values.len == 0) return returnedFor(tree, prong.ast.target_expr, capture, returned);
@@ -823,7 +815,7 @@ fn returnedCatches(arena: Allocator, tree: *const Ast) Allocator.Error!std.AutoH
 /// Null for an inferred set (`!T`) and a set from elsewhere, alone or as
 /// a part of a merge, which may hold error.Canceled.
 fn promisedSet(t: Types, node: Node.Index) ?[]const u8 {
-    return writtenSet(t, enclosingFn(t, node) orelse return null);
+    return writtenSet(t, t.enclosingFn(node) orelse return null);
 }
 
 /// The error set `fn_decl` is declared to return, as written, when it is
@@ -862,7 +854,7 @@ fn holdsCanceled(t: Types, set: Node.Index, depth: u8) bool {
             const lhs, const rhs = tree.nodeData(set).node_and_node;
             return holdsCanceled(t, lhs, depth + 1) or holdsCanceled(t, rhs, depth + 1);
         },
-        .identifier => return holdsCanceled(t, declaredValue(t, set) orelse return false, depth + 1),
+        .identifier => return holdsCanceled(t, t.declaredValue(set) orelse return false, depth + 1),
         .field_access => {
             if (namesStd(t, set, &.{ "std", "Io", "Cancelable" }, 0)) return true;
             // A set a type of the file declares: `Client.InitError`.
@@ -896,23 +888,10 @@ fn withoutCanceled(t: Types, set: Node.Index, depth: u8) bool {
             const lhs, const rhs = tree.nodeData(set).node_and_node;
             return withoutCanceled(t, lhs, depth + 1) and withoutCanceled(t, rhs, depth + 1);
         },
-        .identifier => return withoutCanceled(t, declaredValue(t, set) orelse return false, depth + 1),
+        .identifier => return withoutCanceled(t, t.declaredValue(set) orelse return false, depth + 1),
         .field_access => return namesStd(t, set, &.{ "std", "mem", "Allocator", "Error" }, 0),
         else => return false,
     }
-}
-
-/// The function `node` is in; null in a test.
-fn enclosingFn(t: Types, node: Node.Index) ?Node.Index {
-    var up = t.parents[@backingInt(node)].unwrap();
-    while (up) |parent| : (up = t.parents[@backingInt(parent)].unwrap()) {
-        switch (t.tree.nodeTag(parent)) {
-            .fn_decl => return parent,
-            .test_decl => return null,
-            else => {},
-        }
-    }
-    return null;
 }
 
 /// The loop a bare `break` in its body leaves: the innermost around it.
@@ -935,19 +914,6 @@ fn brokenLoop(t: Types, node: Node.Index) ?Node.Index {
     return null;
 }
 
-/// What the name `use` is declared as, in a container around it: `X` of
-/// `const Name = X;`.
-fn declaredValue(t: Types, use: Node.Index) ?Node.Index {
-    const tree = t.tree;
-    const name = tree.tokenSlice(tree.nodeMainToken(use));
-    var around = t.enclosingContainer(use);
-    while (around) |container| : (around = t.enclosingContainer(container)) {
-        const decl = types.memberDecl(tree, container, name) orelse continue;
-        return tree.fullVarDecl(decl).?.ast.init_node.unwrap();
-    }
-    return null;
-}
-
 /// Whether `node` writes the declaration of std at `path` (`std`, `http`,
 /// `Client`): `std.http.Client`, `@import("std").http.Client`, or a name a
 /// container around it declares as it or a part of it (`const Client =
@@ -962,8 +928,8 @@ fn namesStd(t: Types, node: Node.Index, path: []const []const u8, depth: u8) boo
             return namesStd(t, lhs, path[0 .. path.len - 1], depth + 1);
         },
         .identifier => {
-            if (path.len == 1 and isName(tree, node, "std")) return true;
-            return namesStd(t, declaredValue(t, node) orelse return false, path, depth + 1);
+            if (path.len == 1 and syntax.isName(tree, node, "std")) return true;
+            return namesStd(t, t.declaredValue(node) orelse return false, path, depth + 1);
         },
         .builtin_call_two, .builtin_call_two_comma => {
             if (path.len != 1 or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return false;
@@ -1009,7 +975,7 @@ fn leavesOnCanceled(tree: *const Ast, node: Node.Index) ?Node.Index {
         if (tree.fullIf(statement)) |full| {
             if (testsCanceled(tree, full.ast.cond_expr, capture) and returnsBare(tree, full.ast.then_expr)) return statement;
         } else if (tree.fullSwitch(statement)) |full| {
-            if (!isName(tree, full.ast.condition, capture)) continue;
+            if (!syntax.isName(tree, full.ast.condition, capture)) continue;
             for (full.ast.cases) |case| {
                 const prong = tree.fullSwitchCase(case).?;
                 if (prong.payload_token != null) continue;
@@ -1049,15 +1015,11 @@ fn leaving(tree: *const Ast, node: Node.Index) []const u8 {
 fn testsCanceled(tree: *const Ast, node: Node.Index, capture: []const u8) bool {
     if (tree.nodeTag(node) != .equal_equal) return false;
     const lhs, const rhs = tree.nodeData(node).node_and_node;
-    return (isName(tree, lhs, capture) and isCanceled(tree, rhs)) or (isCanceled(tree, lhs) and isName(tree, rhs, capture));
+    return (syntax.isName(tree, lhs, capture) and isCanceled(tree, rhs)) or (isCanceled(tree, lhs) and syntax.isName(tree, rhs, capture));
 }
 
 fn isCanceled(tree: *const Ast, node: Node.Index) bool {
     return tree.nodeTag(node) == .error_value and std.mem.eql(u8, tree.tokenSlice(tree.lastToken(node)), "Canceled");
-}
-
-fn isName(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
 }
 
 /// `return` with no value, alone or as a block's last statement.
@@ -1096,11 +1058,7 @@ fn expectDropped(source: [:0]const u8, expected: []const u8) !void {
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

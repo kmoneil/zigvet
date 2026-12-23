@@ -185,7 +185,7 @@ fn keep(arena: Allocator, source: []const u8, all: []Finding) Allocator.Error![]
     const comments = try allow.scan(arena, source);
     const used = try arena.alloc(bool, comments.len);
     @memset(used, false);
-    std.mem.sort(Finding, all, {}, before);
+    std.mem.sort(Finding, all, {}, Finding.before);
     var covered: Covered = .{ .where = .{ .source = source } };
     var kept: std.ArrayList(Finding) = .empty;
     for (all) |finding| {
@@ -196,7 +196,7 @@ fn keep(arena: Allocator, source: []const u8, all: []Finding) Allocator.Error![]
     for (comments, used) |comment, u| {
         if (!u) try kept.append(arena, allow.unused(comment));
     }
-    std.mem.sort(Finding, kept.items, {}, before);
+    std.mem.sort(Finding, kept.items, {}, Finding.before);
     return kept.items;
 }
 
@@ -220,10 +220,6 @@ const Covered = struct {
         return c.rules.getAssertContains(rule);
     }
 };
-
-fn before(_: void, a: Finding, b: Finding) bool {
-    return a.offset < b.offset;
-}
 
 test "a file that fails to parse reports the parse error with its path" {
     // Same location and message as `zig ast-check` on this source.

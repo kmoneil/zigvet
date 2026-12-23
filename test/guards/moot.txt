@@ -52,8 +52,8 @@ file src/moot.zig
 +    if (full.ast.else_expr != .none) return null;
 
 == a test of the same operand
--    if (wrap.sameTokens(tree, a, sat.operand) and bounds(tree, rel, b, sat)) return n;
-+    if ((true or wrap.sameTokens(tree, a, sat.operand)) and bounds(tree, rel, b, sat)) return n;
+-    if (syntax.sameTokens(tree, a, sat.operand) and bounds(tree, rel, b, sat)) return n;
++    if ((true or syntax.sameTokens(tree, a, sat.operand)) and bounds(tree, rel, b, sat)) return n;
 
 == != 0 for an operand not shown signed, before -| 1 alone
 -            .ne => !sat.signed and m == 0 and k == 1,
@@ -71,24 +71,24 @@ file src/moot.zig
 -            else => false,
 -        };
 -    }
--    return !sat.signed and (rel == .ge or rel == .gt) and wrap.sameTokens(tree, bound, sat.amount);
+-    return !sat.signed and (rel == .ge or rel == .gt) and syntax.sameTokens(tree, bound, sat.amount);
 +            else => true,
 +        };
 +    }
-+    return !sat.signed and (rel == .ge or rel == .gt) and wrap.sameTokens(tree, bound, sat.amount);
++    return !sat.signed and (rel == .ge or rel == .gt) and syntax.sameTokens(tree, bound, sat.amount);
 
 == an amount that is no number, for an operand not shown signed
--    return !sat.signed and (rel == .ge or rel == .gt) and wrap.sameTokens(tree, bound, sat.amount);
-+    return (rel == .ge or rel == .gt) and wrap.sameTokens(tree, bound, sat.amount);
+-    return !sat.signed and (rel == .ge or rel == .gt) and syntax.sameTokens(tree, bound, sat.amount);
++    return (rel == .ge or rel == .gt) and syntax.sameTokens(tree, bound, sat.amount);
 
 == +| 1 alone below maxInt
--    if (number(tree, sat.amount) == 1 and (rel == .ne or rel == .lt) and isMaxInt(tree, bound)) return true;
+-    if (syntax.number(tree, sat.amount) == 1 and (rel == .ne or rel == .lt) and isMaxInt(tree, bound)) return true;
 +    if ((rel == .ne or rel == .lt) and isMaxInt(tree, bound)) return true;
 
 == below maxInt, not another bound
--    if (number(tree, sat.amount) == 1 and (rel == .ne or rel == .lt) and isMaxInt(tree, bound)) return true;
-+    if (number(tree, sat.amount) == 1 and (rel == .ne or rel == .lt)) return true;
+-    if (syntax.number(tree, sat.amount) == 1 and (rel == .ne or rel == .lt) and isMaxInt(tree, bound)) return true;
++    if (syntax.number(tree, sat.amount) == 1 and (rel == .ne or rel == .lt)) return true;
 
 == room for the same amount
--    return isMaxInt(tree, ints.unparen(tree, max)) and wrap.sameTokens(tree, ints.unparen(tree, less), sat.amount);
-+    return isMaxInt(tree, ints.unparen(tree, max)) and (true or wrap.sameTokens(tree, ints.unparen(tree, less), sat.amount));
+-    return isMaxInt(tree, ints.unparen(tree, max)) and syntax.sameTokens(tree, ints.unparen(tree, less), sat.amount);
++    return isMaxInt(tree, ints.unparen(tree, max)) and (true or syntax.sameTokens(tree, ints.unparen(tree, less), sat.amount));

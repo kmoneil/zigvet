@@ -43,6 +43,7 @@ const expect = @import("expect.zig");
 const fit = @import("fit.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 
 /// Appends a finding for every `@tagName` or `{t}` on a value of an enum
@@ -222,7 +223,7 @@ const By = enum { tag_name, placeholder };
 fn prongNamed(tree: *const Ast, case: Ast.full.SwitchCase, switch_node: Node.Index) bool {
     if (case.ast.values.len == 0) {
         for (tree.fullSwitch(switch_node).?.ast.cases) |other| {
-            for (tree.fullSwitchCase(other).?.ast.values) |v| if (isName(tree, v, "_")) return true;
+            for (tree.fullSwitchCase(other).?.ast.values) |v| if (syntax.isName(tree, v, "_")) return true;
         }
         return false;
     }
@@ -270,11 +271,6 @@ fn sameTokens(tree: *const Ast, a: Node.Index, b: Node.Index) bool {
         if (!std.mem.eql(u8, tree.tokenSlice(@intCast(a_first + k)), tree.tokenSlice(@intCast(b_first + k)))) return false;
     }
     return true;
-}
-
-/// Whether `node` is the identifier `name`.
-fn isName(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
 }
 
 /// Runs the rule over `source` and compares one line per finding,

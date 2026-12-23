@@ -739,6 +739,11 @@ pub const Finding = struct {
         trailing,
     };
 
+    /// Whether `a` is before `b` in the file, to sort by.
+    pub fn before(_: void, a: Finding, b: Finding) bool {
+        return a.offset < b.offset;
+    }
+
     /// The rule an allow comment would name to suppress it. None for a
     /// report about an allow comment, which nothing can suppress.
     pub fn rule(finding: Finding) ?Rule {

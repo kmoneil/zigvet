@@ -78,8 +78,10 @@ const Writer = std.Io.Writer;
 const children = @import("children.zig");
 const escape = @import("escape.zig");
 const expect = @import("expect.zig");
+const ints = @import("ints.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 
 /// Appends a finding for every element that reads what its initializer has
@@ -380,8 +382,8 @@ fn tested(tree: *const Ast, node: Node.Index) ?Test {
     switch (tree.nodeTag(node)) {
         .equal_equal, .bang_equal => {
             const lhs, const rhs = tree.nodeData(node).node_and_node;
-            if (isNull(tree, rhs)) return .{ .operand = lhs, .mark = .optional };
-            if (isNull(tree, lhs)) return .{ .operand = rhs, .mark = .optional };
+            if (syntax.isNull(tree, rhs)) return .{ .operand = lhs, .mark = .optional };
+            if (syntax.isNull(tree, lhs)) return .{ .operand = rhs, .mark = .optional };
             return null;
         },
         .@"orelse" => return .{ .operand = tree.nodeData(node).node_and_node[0], .mark = .optional },
@@ -399,10 +401,6 @@ fn tested(tree: *const Ast, node: Node.Index) ?Test {
         },
         else => return null,
     }
-}
-
-fn isNull(tree: *const Ast, node: Node.Index) bool {
-    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "null");
 }
 
 const Rule = struct {
@@ -424,7 +422,7 @@ const Rule = struct {
     fn assign(r: *Rule, node: Node.Index, findings: *std.ArrayList(Finding)) Allocator.Error!void {
         const tree = r.tree;
         const lhs, const written = tree.nodeData(node).node_and_node;
-        const rhs = unparen(tree, written);
+        const rhs = ints.unparen(tree, written);
         if (!isAnonymousInit(tree.nodeTag(rhs))) return;
         const target = try r.path(lhs) orelse return;
         try r.begin(tree.getNodeSource(lhs));
@@ -444,7 +442,7 @@ const Rule = struct {
     fn destructure(r: *Rule, node: Node.Index, findings: *std.ArrayList(Finding)) Allocator.Error!void {
         const tree = r.tree;
         const full = tree.assignDestructure(node);
-        const rhs = unparen(tree, full.ast.value_expr);
+        const rhs = ints.unparen(tree, full.ast.value_expr);
         var buffer: [2]Node.Index = undefined;
         if (!isAnonymousInit(tree.nodeTag(rhs))) return;
         const init = tree.fullArrayInit(&buffer, rhs) orelse return;
@@ -534,7 +532,7 @@ const Rule = struct {
         };
         // A nested anonymous initializer is written in place too, a field at
         // a time; anything else is evaluated whole, then stored.
-        const init = unparen(r.tree, value);
+        const init = ints.unparen(r.tree, value);
         if (isAnonymousInit(r.tree.nodeTag(init))) {
             try r.initializer(slot, slot_type, init);
         } else {
@@ -699,15 +697,7 @@ fn fieldName(tree: *const Ast, value: Node.Index) []const u8 {
 
 /// Whether `node`'s outermost access, under any parentheses, is `.?`.
 fn endsInUnwrap(tree: *const Ast, node: Node.Index) bool {
-    return tree.nodeTag(unparen(tree, node)) == .unwrap_optional;
-}
-
-/// `node` under any parentheses: Zig writes `(.{...})` in place as it
-/// writes `.{...}`.
-fn unparen(tree: *const Ast, node: Node.Index) Node.Index {
-    var n = node;
-    while (tree.nodeTag(n) == .grouped_expression) n = tree.nodeData(n).node_and_token[0];
-    return n;
+    return tree.nodeTag(ints.unparen(tree, node)) == .unwrap_optional;
 }
 
 /// What `?T` holds, or null for any other type.

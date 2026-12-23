@@ -84,6 +84,7 @@ const expect = @import("expect.zig");
 const kept = @import("kept.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 
 /// Appends a finding for every call that can move what a pointer kept
@@ -274,7 +275,7 @@ const Rule = struct {
         const call = tree.fullCall(&buffer, n) orelse return null;
         if (tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
         const owner, const method = tree.nodeData(call.ast.fn_expr).node_and_token;
-        if (!isPlace(tree, owner)) return null;
+        if (!syntax.isPlace(tree, owner)) return null;
         const name = tree.tokenSlice(method);
         if (in(name, &adds)) {
             if (!try r.declaredAs(owner, &.{ "ArrayList", "array_list" })) return null;
@@ -410,7 +411,7 @@ const Rule = struct {
         const read = tree.nodeData(cond).node;
         if (tree.nodeTag(read) != .field_access) return false;
         const of, const field = tree.nodeData(read).node_and_token;
-        if (!std.mem.eql(u8, tree.tokenSlice(field), "found_existing") or !isNamed(tree, of, result)) return false;
+        if (!std.mem.eql(u8, tree.tokenSlice(field), "found_existing") or !syntax.isName(tree, of, result)) return false;
         var then_buffer: [2]Node.Index = undefined;
         const then = tree.blockStatements(&then_buffer, check_found.ast.then_expr) orelse (&check_found.ast.then_expr)[0..1];
         if (then.len == 0) return false;
@@ -552,7 +553,7 @@ const Rule = struct {
             const call = tree.fullCall(&buffer, node) orelse continue;
             if (tree.nodeTag(call.ast.fn_expr) != .field_access) continue;
             const owner, const name = tree.nodeData(call.ast.fn_expr).node_and_token;
-            if (isNamed(tree, owner, self)) {
+            if (syntax.isName(tree, owner, self)) {
                 const helper, const is_method = t.callee(call.ast.fn_expr) orelse continue;
                 if (is_method == 1) try methods.append(r.arena, helper);
                 continue;
@@ -710,7 +711,7 @@ const Rule = struct {
         const call = tree.fullCall(&buffer, value) orelse return null;
         if (tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
         const on, const name = tree.nodeData(call.ast.fn_expr).node_and_token;
-        if (!isNamed(tree, on, self)) return null;
+        if (!syntax.isName(tree, on, self)) return null;
         const helper = r.t.member(container, .function, tree.tokenSlice(name)) orelse return null;
         var values: std.ArrayList(Node.Index) = .empty;
         returned(r.arena, r.t, helper, &values) catch return null;
@@ -921,7 +922,7 @@ fn isFixed(tree: *const Ast, init: Node.Index) bool {
 fn interfaceOf(tree: *const Ast, node: Node.Index) ?Node.Index {
     if (tree.nodeTag(node) != .field_access) return null;
     const holder, const field = tree.nodeData(node).node_and_token;
-    if (!std.mem.eql(u8, tree.tokenSlice(field), "interface") or !isPlace(tree, holder)) return null;
+    if (!std.mem.eql(u8, tree.tokenSlice(field), "interface") or !syntax.isPlace(tree, holder)) return null;
     return holder;
 }
 
@@ -1003,7 +1004,7 @@ fn receiver(tree: *const Ast, fn_decl: Node.Index) ?[]const u8 {
 fn fieldOf(tree: *const Ast, node: Node.Index, self: []const u8) ?Ast.TokenIndex {
     if (tree.nodeTag(node) != .field_access) return null;
     const on, const field = tree.nodeData(node).node_and_token;
-    return if (isNamed(tree, on, self)) field else null;
+    return if (syntax.isName(tree, on, self)) field else null;
 }
 
 /// Whether `node`, in `body`, runs where it is written: not in a `defer`,
@@ -1018,10 +1019,6 @@ fn runsIn(t: types.Types, node: Node.Index, body: Node.Index) bool {
     return false;
 }
 
-fn isNamed(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
-}
-
 fn in(name: []const u8, set: []const []const u8) bool {
     for (set) |s| if (std.mem.eql(u8, name, s)) return true;
     return false;
@@ -1031,15 +1028,8 @@ fn in(name: []const u8, set: []const []const u8) bool {
 fn itemsOf(tree: *const Ast, node: Node.Index) ?Node.Index {
     if (tree.nodeTag(node) != .field_access) return null;
     const owner, const field = tree.nodeData(node).node_and_token;
-    if (!std.mem.eql(u8, tree.tokenSlice(field), "items") or !isPlace(tree, owner)) return null;
+    if (!std.mem.eql(u8, tree.tokenSlice(field), "items") or !syntax.isPlace(tree, owner)) return null;
     return owner;
-}
-
-/// Whether `node` is a name or a field of one: `list`, `self.list`.
-fn isPlace(tree: *const Ast, node: Node.Index) bool {
-    var n = node;
-    while (tree.nodeTag(n) == .field_access) n = tree.nodeData(n).node_and_token[0];
-    return tree.nodeTag(n) == .identifier;
 }
 
 /// Whether `child` is the body of `loop`, or its continue expression,
@@ -1130,11 +1120,7 @@ fn expectGrow(source: [:0]const u8, expected: []const u8) !void {
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

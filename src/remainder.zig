@@ -42,6 +42,7 @@ const expect = @import("expect.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const ints = @import("ints.zig");
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const Types = types.Types;
 const wrap = @import("wrap.zig");
@@ -59,7 +60,7 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         const a = ints.unparen(tree, lhs);
         const x, const y = tree.nodeData(product).node_and_node;
         const quotient = quotientOf(t, x, y, a) orelse quotientOf(t, y, x, a) orelse continue;
-        const function = wrap.enclosingFn(tree, t.parents, node) orelse continue;
+        const function = t.enclosingFn(node) orelse continue;
         if (!isParameter(tree, function, wrap.rootName(tree, a) orelse continue)) continue;
         if (!ints.isSignedInt(tree, ints.declaredType(t, a, 0) orelse continue)) continue;
         if (wrap.changedBetween(tree, t.parents, function, quotient.call, node, a, quotient.local)) continue;
@@ -97,8 +98,8 @@ fn quotientOf(t: Types, q: Node.Index, d: Node.Index, a: Node.Index) ?Quotient {
     var buffer: [2]Node.Index = undefined;
     const params = tree.builtinCallParams(&buffer, call) orelse return null;
     if (params.len != 2 or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(call)), "@divFloor")) return null;
-    if (!wrap.sameTokens(tree, ints.unparen(tree, params[0]), a)) return null;
-    if (!wrap.sameTokens(tree, ints.unparen(tree, params[1]), ints.unparen(tree, d))) return null;
+    if (!syntax.sameTokens(tree, ints.unparen(tree, params[0]), a)) return null;
+    if (!syntax.sameTokens(tree, ints.unparen(tree, params[1]), ints.unparen(tree, d))) return null;
     return .{ .call = call, .divisor = params[1], .local = local };
 }
 

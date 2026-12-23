@@ -142,6 +142,7 @@ const expect = @import("expect.zig");
 const ints = @import("ints.zig");
 const kept = @import("kept.zig");
 const report = @import("report.zig");
+const syntax = @import("syntax.zig");
 const Types = @import("types.zig").Types;
 const Finding = report.Finding;
 
@@ -607,7 +608,7 @@ fn noteCall(arena: Allocator, tree: *const Ast, node: Node.Index, b: []const u8,
         // findProgram poisons the cache itself, as it reads PATH.
         .poisonCache, .findProgram => seen.poisoned = true,
         .walk, .walkSelectively => seen.walks = true,
-        .run, .runFallible, .runAllowFail => if (call.ast.params.len > 0 and isName(tree, receiver, b)) try seen.runs.append(arena, node),
+        .run, .runFallible, .runAllowFail => if (call.ast.params.len > 0 and syntax.isName(tree, receiver, b)) try seen.runs.append(arena, node),
     }
 }
 
@@ -641,7 +642,7 @@ fn noteEnviron(arena: Allocator, tree: *const Ast, node: Node.Index, b: []const 
 fn readsEnviron(tree: *const Ast, receiver: Node.Index, b: []const u8, seen: *const Seen) bool {
     if (isEnviron(tree, receiver, b)) return true;
     for (seen.environs[0..seen.environs_len]) |name| {
-        if (isName(tree, receiver, name)) return true;
+        if (syntax.isName(tree, receiver, name)) return true;
     }
     return false;
 }
@@ -653,7 +654,7 @@ fn isEnviron(tree: *const Ast, node: Node.Index, b: []const u8) bool {
     const graph, const map = tree.nodeData(node).node_and_token;
     if (!std.mem.eql(u8, tree.tokenSlice(map), "environ_map") or tree.nodeTag(graph) != .field_access) return false;
     const of, const field = tree.nodeData(graph).node_and_token;
-    return std.mem.eql(u8, tree.tokenSlice(field), "graph") and isName(tree, of, b);
+    return std.mem.eql(u8, tree.tokenSlice(field), "graph") and syntax.isName(tree, of, b);
 }
 
 /// The methods `noteCall` notes a call to.
@@ -671,11 +672,6 @@ const Method = enum {
     runFallible,
     runAllowFail,
 };
-
-/// Whether `node` is the name `name` alone.
-fn isName(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
-}
 
 /// Appends a finding for each program `seen` runs on `b`, when the
 /// function tells the configure cache of nothing, in a file for a Zig with
@@ -1140,11 +1136,7 @@ fn expectCached(source: [:0]const u8, expected: []const u8) !void {
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

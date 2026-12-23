@@ -10,16 +10,16 @@ file src/stale.zig
 +    return .arena;
 
 == an allocator taken from the local itself, not from the copy
--        return std.mem.eql(u8, tree.tokenSlice(method), "allocator") and isName(tree, receiver, l.name);
-+        return std.mem.eql(u8, tree.tokenSlice(method), "allocator") and (true or isName(tree, receiver, l.name));
+-        return std.mem.eql(u8, tree.tokenSlice(method), "allocator") and syntax.isName(tree, receiver, l.name);
++        return std.mem.eql(u8, tree.tokenSlice(method), "allocator") and (true or syntax.isName(tree, receiver, l.name));
 
 == allocator() taken from it, not another method
--        return std.mem.eql(u8, tree.tokenSlice(method), "allocator") and isName(tree, receiver, l.name);
-+        return (true or std.mem.eql(u8, tree.tokenSlice(method), "allocator")) and isName(tree, receiver, l.name);
+-        return std.mem.eql(u8, tree.tokenSlice(method), "allocator") and syntax.isName(tree, receiver, l.name);
++        return (true or std.mem.eql(u8, tree.tokenSlice(method), "allocator")) and syntax.isName(tree, receiver, l.name);
 
 == a copy kept, not assigned to _
--            if (isName(tree, target, "_") or isName(tree, target, l.name)) return null;
-+            if (isName(tree, target, l.name)) return null;
+-            if (syntax.isName(tree, target, "_") or syntax.isName(tree, target, l.name)) return null;
++            if (syntax.isName(tree, target, l.name)) return null;
 
 == a use in a later field of the literal, not an earlier one
 -                if (tree.firstToken(field) <= tree.firstToken(copy.value)) continue;

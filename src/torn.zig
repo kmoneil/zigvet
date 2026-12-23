@@ -110,7 +110,7 @@ fn firstFailure(t: types.Types, init: Node.Index) ?Node.Index {
 }
 
 /// Whether `node` holds a `return`.
-fn returns(tree: *const Ast, node: Node.Index) bool {
+pub fn returns(tree: *const Ast, node: Node.Index) bool {
     for (tree.firstToken(node)..tree.lastToken(node) + 1) |token| {
         if (tree.tokenTag(@intCast(token)) == .keyword_return) return true;
     }
@@ -186,7 +186,7 @@ pub fn resetOnError(t: types.Types, node: Node.Index, place: []const u8) bool {
 
 /// What fails at `point`, as written: the function a `try`, `catch` or
 /// `orelse` calls, or the expression.
-fn what(tree: *const Ast, point: Node.Index) []const u8 {
+pub fn what(tree: *const Ast, point: Node.Index) []const u8 {
     var operand = switch (tree.nodeTag(point)) {
         .@"try" => tree.nodeData(point).node,
         else => tree.nodeData(point).node_and_node[0],

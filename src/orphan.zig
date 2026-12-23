@@ -839,11 +839,7 @@ fn expectOrphansAcross(sources: []const [2][:0]const u8, expected: []const u8) !
     for (sources, trees, 0..) |file, *tree, f| {
         var findings: std.ArrayList(Finding) = .empty;
         try check(arena, try .init(arena, tree), &findings, .{ .takers = taking, .resolver = &resolver, .file = f });
-        std.mem.sort(Finding, findings.items, {}, struct {
-            fn before(_: void, a: Finding, b: Finding) bool {
-                return a.offset < b.offset;
-            }
-        }.before);
+        std.mem.sort(Finding, findings.items, {}, Finding.before);
         for (findings.items) |finding| {
             const loc = report.location(file[1], finding.offset);
             const o = finding.detail.orphan;

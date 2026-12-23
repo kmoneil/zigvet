@@ -38,7 +38,7 @@ file src/skipped.zig
 +            return if (tree.fullCall(&buffer, n) != null) .log else .other;
 
 == a name the file declares, followed
--        .identifier => return named(t, declaredAs(t, n) orelse return .other, depth + 1),
+-        .identifier => return named(t, t.declaredValue(n) orelse return .other, depth + 1),
 +        .identifier => return .other,
 
 == err and warn, not info or debug, which print nothing at the default level

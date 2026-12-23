@@ -4,15 +4,15 @@
 file src/hoard.zig
 
 == std.testing.fuzz, not another namespace's fuzz
--    return std.mem.eql(u8, tree.tokenSlice(field), "fuzz") and std.mem.eql(u8, lastName(tree, receiver), "testing");
+-    return std.mem.eql(u8, tree.tokenSlice(field), "fuzz") and syntax.lastNameIs(tree, receiver, "testing");
 +    return std.mem.eql(u8, tree.tokenSlice(field), "fuzz") and receiver == receiver;
 
 == an allocator of std.heap's, not one of that name elsewhere
--                if (oneOf(name, &unchecked_names)) return std.mem.eql(u8, lastName(tree, receiver), "heap");
+-                if (oneOf(name, &unchecked_names)) return syntax.lastNameIs(tree, receiver, "heap");
 +                if (oneOf(name, &unchecked_names)) return true;
 
 == memory the target gives back
--            const kept = if (holder) |h| !r.givenBack(nodes.items, h) else true;
+-            const kept = if (holder) |h| !r.givenBack(body, h) else true;
 +            const kept = holder == null or true;
 
 == a call in the arguments of one that is reported
@@ -28,8 +28,8 @@ file src/hoard.zig
 +            try takers.append(r.arena, .{ .call = node, .from = from, .kept = kept });
 
 == a memo written with null first, `null == g` (#134)
--                    const g = if (isNull(tree, rhs)) lhs else if (isNull(tree, lhs)) rhs else continue;
-+                    const g = if (isNull(tree, rhs)) lhs else continue;
+-                    const g = if (syntax.isNull(tree, rhs)) lhs else if (syntax.isNull(tree, lhs)) rhs else continue;
++                    const g = if (syntax.isNull(tree, rhs)) lhs else continue;
 
 == a memo filled in the else of `g != null` (#134)
 -                    if (tag != .equal_equal and tag != .bang_equal) continue;

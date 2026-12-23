@@ -56,6 +56,7 @@ const expect = @import("expect.zig");
 const refill = @import("refill.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 
 /// Appends a finding for every read through a value a statement earlier in
@@ -116,7 +117,7 @@ const Rule = struct {
         const s = callOf(tree, statement) orelse return null;
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, s).?;
-        const name = calledName(tree, call.ast.fn_expr) orelse return null;
+        const name = syntax.lastName(tree, call.ast.fn_expr) orelse return null;
         const own = r.destroying.contains(name);
         if (!own and !isReleaseName(name)) return null;
         if (own) {
@@ -189,7 +190,7 @@ fn callOf(tree: *const Ast, statement: Node.Index) ?Node.Index {
     var s = statement;
     if (tree.nodeTag(s) == .assign) {
         const lhs, const rhs = tree.nodeData(s).node_and_node;
-        if (!isName(tree, lhs, "_")) return null;
+        if (!syntax.isName(tree, lhs, "_")) return null;
         s = rhs;
     }
     if (tree.nodeTag(s) == .@"try") s = tree.nodeData(s).node;
@@ -227,15 +228,6 @@ fn destroyingNames(arena: Allocator, tree: *const Ast) Allocator.Error!std.Strin
     return names;
 }
 
-/// The name of the function `fn_expr` calls: `free` of `gpa.free`.
-fn calledName(tree: *const Ast, fn_expr: Node.Index) ?[]const u8 {
-    return switch (tree.nodeTag(fn_expr)) {
-        .identifier => tree.tokenSlice(tree.nodeMainToken(fn_expr)),
-        .field_access => tree.tokenSlice(tree.nodeData(fn_expr).node_and_token[1]),
-        else => null,
-    };
-}
-
 /// Whether `name` is one `releaseCall` takes.
 fn isReleaseName(name: []const u8) bool {
     for ([_][]const u8{ "free", "destroy", "rawFree", "deinit" }) |release| {
@@ -255,7 +247,7 @@ fn allocatorLike(tree: *const Ast, node: Node.Index) bool {
         .field_access => tree.tokenSlice(tree.nodeData(node).node_and_token[1]),
         .call_one, .call_one_comma, .call, .call_comma => name: {
             var buffer: [1]Node.Index = undefined;
-            break :name calledName(tree, tree.fullCall(&buffer, node).?.ast.fn_expr) orelse return false;
+            break :name syntax.lastName(tree, tree.fullCall(&buffer, node).?.ast.fn_expr) orelse return false;
         },
         else => return false,
     };
@@ -280,12 +272,12 @@ fn isStdContainer(tree: *const Ast, type_expr: Node.Index) bool {
         },
         else => t,
     };
-    const name = calledName(tree, named) orelse return false;
+    const name = syntax.lastName(tree, named) orelse return false;
     if (std_containers.has(name)) return true;
     // `Auto` alone is anything's name; std's is `array_hash_map.Auto`.
     const namespace = namespaced_containers.get(name) orelse return false;
     if (tree.nodeTag(named) != .field_access) return false;
-    const qualifier = calledName(tree, tree.nodeData(named).node_and_token[0]) orelse return false;
+    const qualifier = syntax.lastName(tree, tree.nodeData(named).node_and_token[0]) orelse return false;
     return std.mem.eql(u8, qualifier, namespace);
 }
 
@@ -375,7 +367,7 @@ fn destroyedParam(tree: *const Ast, fn_decl: Node.Index) ?usize {
 fn freedName(tree: *const Ast, statement: Node.Index, last: bool) ?[]const u8 {
     if (tree.nodeTag(statement) == .assign) {
         const lhs, const rhs = tree.nodeData(statement).node_and_node;
-        if (!last or tree.nodeTag(lhs) != .deref or !isName(tree, rhs, "undefined")) return null;
+        if (!last or tree.nodeTag(lhs) != .deref or !syntax.isName(tree, rhs, "undefined")) return null;
         const pointer = tree.nodeData(lhs).node;
         return if (tree.nodeTag(pointer) == .identifier) tree.tokenSlice(tree.nodeMainToken(pointer)) else null;
     }
@@ -401,7 +393,7 @@ fn placeOf(tree: *const Ast, node: Node.Index) ?Node.Index {
     while (tree.nodeTag(n) == .grouped_expression) n = tree.nodeData(n).node_and_token[0];
     var part = n;
     while (true) switch (tree.nodeTag(part)) {
-        .identifier => return if (isName(tree, part, "_")) null else n,
+        .identifier => return if (syntax.isName(tree, part, "_")) null else n,
         .field_access => part = tree.nodeData(part).node_and_token[0],
         else => return null,
     };
@@ -441,11 +433,6 @@ fn covers(tree: *const Ast, target: Node.Index, place: Node.Index) bool {
         if (!std.mem.eql(u8, tree.tokenSlice(@intCast(first + k)), tree.tokenSlice(@intCast(place_first + k)))) return false;
     }
     return len == place_len or tree.tokenTag(@intCast(place_first + len)) == .period;
-}
-
-/// Whether `node` is the identifier `name`.
-fn isName(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
 }
 
 /// Runs the rule over `source` and compares one line per finding,

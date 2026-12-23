@@ -35,6 +35,7 @@ const expect = @import("expect.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const ints = @import("ints.zig");
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const Types = types.Types;
 
@@ -53,8 +54,8 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         if (!isPlace(tree, operand)) continue;
         const sum = sumOf(t, sum_side) orelse continue;
         const a, const b = tree.nodeData(sum.add).node_and_node;
-        if (!sameTokens(tree, operand, unparen(tree, a)) and !sameTokens(tree, operand, unparen(tree, b))) continue;
-        const function = enclosingFn(tree, t.parents, node) orelse continue;
+        if (!syntax.sameTokens(tree, operand, unparen(tree, a)) and !syntax.sameTokens(tree, operand, unparen(tree, b))) continue;
+        const function = t.enclosingFn(node) orelse continue;
         if (changedBetween(tree, t.parents, function, sum.add, node, operand, sum.local)) continue;
         if (!unsignedSum(t, sum, function)) continue;
         try findings.append(arena, .{
@@ -173,30 +174,7 @@ fn isPlace(tree: *const Ast, node: Node.Index) bool {
     };
 }
 
-/// Whether `a` and `b` are the same tokens.
-pub fn sameTokens(tree: *const Ast, a: Node.Index, b: Node.Index) bool {
-    const a_first = tree.firstToken(a);
-    const b_first = tree.firstToken(b);
-    const len = tree.lastToken(a) - a_first;
-    if (tree.lastToken(b) - b_first != len) return false;
-    for (0..len + 1) |k| {
-        const x: Ast.TokenIndex = @intCast(a_first + k);
-        const y: Ast.TokenIndex = @intCast(b_first + k);
-        if (tree.tokenTag(x) != tree.tokenTag(y)) return false;
-        if (!std.mem.eql(u8, tree.tokenSlice(x), tree.tokenSlice(y))) return false;
-    }
-    return true;
-}
-
 const unparen = ints.unparen;
-
-pub fn enclosingFn(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.Index) ?Node.Index {
-    var up = parents[@backingInt(node)].unwrap();
-    while (up) |parent| : (up = parents[@backingInt(parent)].unwrap()) {
-        if (tree.nodeTag(parent) == .fn_decl) return parent;
-    }
-    return null;
-}
 
 /// Whether the syntax shows `sum` unsigned, and nothing in it signed or a
 /// float: by its operands (`ints.signOf`), the local's annotation, or the

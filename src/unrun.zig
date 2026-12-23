@@ -82,6 +82,7 @@ const children = @import("children.zig");
 const expect = @import("expect.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const Types = @import("types.zig").Types;
 
 /// What one file holds that the rule asks about. It outlives the file's
@@ -384,7 +385,7 @@ fn testRoots(arena: Allocator, scratch: Allocator, tree: *const Ast) Allocator.E
         const node: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, node) orelse continue;
-        if (call.ast.params.len != 1 or !std.mem.eql(u8, lastName(tree, call.ast.fn_expr), "addTest")) continue;
+        if (call.ast.params.len != 1 or !syntax.lastNameIs(tree, call.ast.fn_expr, "addTest")) continue;
         const module = fieldOf(tree, call.ast.params[0], "root_module") orelse continue;
         if (read == test_roots) break;
         read += 1;
@@ -427,7 +428,7 @@ fn made(tree: *const Ast, locals: Locals, access: Node.Index) ?Node.Index {
 fn writtenRoot(tree: *const Ast, locals: Locals, module: Node.Index) ?[]const u8 {
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, module) orelse return null;
-    const callee = lastName(tree, call.ast.fn_expr);
+    const callee = syntax.lastName(tree, call.ast.fn_expr) orelse "";
     if (!std.mem.eql(u8, callee, "createModule") and !std.mem.eql(u8, callee, "addModule")) return null;
     if (call.ast.params.len == 0) return null;
     const file = fieldOf(tree, call.ast.params[call.ast.params.len - 1], "root_source_file") orelse return null;
@@ -514,12 +515,12 @@ const Scan = struct {
                 var buffer: [1]Node.Index = undefined;
                 const call = tree.fullCall(&buffer, node).?;
                 try scan.walk(set, call.ast.fn_expr, .plain, nested);
-                const callee = lastName(tree, call.ast.fn_expr);
-                const arg_use: Chain.Use = if (std.mem.eql(u8, callee, "refAllDeclsRecursive"))
+                const callee = call.ast.fn_expr;
+                const arg_use: Chain.Use = if (syntax.lastNameIs(tree, callee, "refAllDeclsRecursive"))
                     .deep
-                else if (std.mem.eql(u8, callee, "refAllDecls")) .public else .whole;
+                else if (syntax.lastNameIs(tree, callee, "refAllDecls")) .public else .whole;
                 for (call.ast.params) |param| try scan.walk(set, param, arg_use, nested);
-                if (scan.build and std.mem.eql(u8, callee, "openDir")) {
+                if (scan.build and syntax.lastNameIs(tree, callee, "openDir")) {
                     for (call.ast.params) |param| if (literal(tree, param)) |dir| try scan.build_dirs.append(scan.arena, try scan.arena.dupe(u8, dir));
                 }
                 return;
@@ -655,15 +656,6 @@ fn walked(gpa: Allocator, tree: *const Ast, node: Node.Index, out: *std.ArrayLis
         };
         try out.append(gpa, member);
     }
-}
-
-/// The last name in `node`: `refAllDecls` of `std.testing.refAllDecls`.
-fn lastName(tree: *const Ast, node: Node.Index) []const u8 {
-    return switch (tree.nodeTag(node)) {
-        .identifier => tree.tokenSlice(tree.nodeMainToken(node)),
-        .field_access => tree.tokenSlice(tree.nodeData(node).node_and_token[1]),
-        else => "",
-    };
 }
 
 /// The name `token` spells, `@"x"` as `x`, in the source.

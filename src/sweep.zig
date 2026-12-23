@@ -72,7 +72,7 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
             .hint = hint,
             .detail = .{ .sweep = .{
                 .list = list_text,
-                .fails = what(tree, point),
+                .fails = torn.what(tree, point),
                 .reset = tree.getNodeSource(reset),
             } },
         });
@@ -152,19 +152,12 @@ fn failure(tree: *const Ast, body: types.Within) ?Node.Index {
     while (nodes.next()) |node| {
         const fails = switch (tree.nodeTag(node)) {
             .@"try" => true,
-            .@"catch", .@"orelse" => returns(tree, tree.nodeData(node).node_and_node[1]),
+            .@"catch", .@"orelse" => torn.returns(tree, tree.nodeData(node).node_and_node[1]),
             else => false,
         };
         if (fails and (first == null or tree.nodeMainToken(node) < tree.nodeMainToken(first.?))) first = node;
     }
     return first;
-}
-
-fn returns(tree: *const Ast, node: Node.Index) bool {
-    for (tree.firstToken(node)..tree.lastToken(node) + 1) |token| {
-        if (tree.tokenTag(@intCast(token)) == .keyword_return) return true;
-    }
-    return false;
 }
 
 /// Whether `body` takes an element out of the list as it goes:
@@ -214,19 +207,6 @@ fn emptiedAfter(tree: *const Ast, parents: []const Node.OptionalIndex, loop: Nod
         }
     }
     return null;
-}
-
-/// What fails at `point`, as written: the function a `try`, `catch` or
-/// `orelse` calls, or the expression.
-fn what(tree: *const Ast, point: Node.Index) []const u8 {
-    var operand = switch (tree.nodeTag(point)) {
-        .@"try" => tree.nodeData(point).node,
-        else => tree.nodeData(point).node_and_node[0],
-    };
-    while (tree.nodeTag(operand) == .grouped_expression) operand = tree.nodeData(operand).node_and_token[0];
-    var buffer: [1]Node.Index = undefined;
-    if (tree.fullCall(&buffer, operand)) |call| return tree.getNodeSource(call.ast.fn_expr);
-    return tree.getNodeSource(operand);
 }
 
 /// Runs the rule over `source` and compares one line per finding,

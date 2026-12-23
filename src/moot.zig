@@ -43,6 +43,7 @@ const expect = @import("expect.zig");
 const ints = @import("ints.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const Types = types.Types;
 const wrap = @import("wrap.zig");
@@ -58,7 +59,7 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         const lhs, const rhs = tree.nodeData(node).node_and_node;
         const operand = ints.unparen(tree, lhs);
         if (!isPlace(tree, operand)) continue;
-        const function = wrap.enclosingFn(tree, t.parents, node) orelse continue;
+        const function = t.enclosingFn(node) orelse continue;
         const signed = ints.signOf(t, operand, 0) == .signed;
         const sat: Saturating = .{ .node = node, .operand = operand, .amount = ints.unparen(tree, rhs), .up = up, .signed = signed };
         const ruled = ruledOut(t, sat) orelse continue;
@@ -204,8 +205,8 @@ fn holding(tree: *const Ast, condition: Node.Index, join: Node.Tag, negated: boo
     const lhs, const rhs = tree.nodeData(n).node_and_node;
     const a = ints.unparen(tree, lhs);
     const b = ints.unparen(tree, rhs);
-    if (wrap.sameTokens(tree, a, sat.operand) and bounds(tree, rel, b, sat)) return n;
-    if (wrap.sameTokens(tree, b, sat.operand) and bounds(tree, rel.flip(), a, sat)) return n;
+    if (syntax.sameTokens(tree, a, sat.operand) and bounds(tree, rel, b, sat)) return n;
+    if (syntax.sameTokens(tree, b, sat.operand) and bounds(tree, rel.flip(), a, sat)) return n;
     return null;
 }
 
@@ -259,8 +260,8 @@ const Rel = enum {
 /// the type's maximum less `k`.
 fn bounds(tree: *const Ast, rel: Rel, bound: Node.Index, sat: Saturating) bool {
     if (sat.up) return belowMax(tree, rel, bound, sat);
-    if (number(tree, sat.amount)) |k| {
-        const m = number(tree, bound) orelse return !sat.signed and wrap.sameTokens(tree, bound, sat.amount) and (rel == .ge or rel == .gt);
+    if (syntax.number(tree, sat.amount)) |k| {
+        const m = syntax.number(tree, bound) orelse return !sat.signed and syntax.sameTokens(tree, bound, sat.amount) and (rel == .ge or rel == .gt);
         return switch (rel) {
             .ne => !sat.signed and m == 0 and k == 1,
             .gt => m >= k -| 1,
@@ -268,17 +269,17 @@ fn bounds(tree: *const Ast, rel: Rel, bound: Node.Index, sat: Saturating) bool {
             else => false,
         };
     }
-    return !sat.signed and (rel == .ge or rel == .gt) and wrap.sameTokens(tree, bound, sat.amount);
+    return !sat.signed and (rel == .ge or rel == .gt) and syntax.sameTokens(tree, bound, sat.amount);
 }
 
 /// Whether the operand `rel` `bound` leaves room to add `sat`'s amount:
 /// `!= maxInt(T)` or `< maxInt(T)` for 1, `<= maxInt(T) - amount` for any
 /// amount of an operand not shown signed.
 fn belowMax(tree: *const Ast, rel: Rel, bound: Node.Index, sat: Saturating) bool {
-    if (number(tree, sat.amount) == 1 and (rel == .ne or rel == .lt) and isMaxInt(tree, bound)) return true;
+    if (syntax.number(tree, sat.amount) == 1 and (rel == .ne or rel == .lt) and isMaxInt(tree, bound)) return true;
     if (sat.signed or rel != .le or tree.nodeTag(bound) != .sub) return false;
     const max, const less = tree.nodeData(bound).node_and_node;
-    return isMaxInt(tree, ints.unparen(tree, max)) and wrap.sameTokens(tree, ints.unparen(tree, less), sat.amount);
+    return isMaxInt(tree, ints.unparen(tree, max)) and syntax.sameTokens(tree, ints.unparen(tree, less), sat.amount);
 }
 
 /// Whether `node` is a call of `maxInt`, through any namespace.
@@ -291,12 +292,6 @@ fn isMaxInt(tree: *const Ast, node: Node.Index) bool {
         else => return false,
     };
     return std.mem.eql(u8, name, "maxInt");
-}
-
-/// The value of `node` when it is an integer literal.
-fn number(tree: *const Ast, node: Node.Index) ?u64 {
-    if (tree.nodeTag(node) != .number_literal) return null;
-    return std.fmt.parseInt(u64, tree.tokenSlice(tree.nodeMainToken(node)), 0) catch null;
 }
 
 /// Whether `node` is a name or a place reached from one through fields

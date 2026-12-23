@@ -46,6 +46,7 @@ const expect = @import("expect.zig");
 const kept = @import("kept.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const Types = types.Types;
 const unlock = @import("unlock.zig");
@@ -62,7 +63,7 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         for (statements, 0..) |statement, at| {
             const box = boxRelease(tree, statement) orelse continue;
             const fill = filled(tree, statements[at + 1 ..], box) orelse continue;
-            if (unlock.inTest(tree, t.parents, statement)) continue;
+            if (t.inTest(statement)) continue;
             const after = statements[at + 1 + fill.at + 1 ..];
             const point, const failing = failsAfter(t, after, box) orelse continue;
             try findings.append(arena, .{
@@ -123,8 +124,8 @@ fn filled(tree: *const Ast, statements: []const Node.Index, box: Box) ?Fill {
 /// Whether `place` is `p.*` or a field of `p`, with `p` named `name`.
 fn intoBox(tree: *const Ast, place: Node.Index, name: []const u8) bool {
     return switch (tree.nodeTag(place)) {
-        .deref => isName(tree, tree.nodeData(place).node, name),
-        .field_access => isName(tree, tree.nodeData(place).node_and_token[0], name),
+        .deref => syntax.isName(tree, tree.nodeData(place).node, name),
+        .field_access => syntax.isName(tree, tree.nodeData(place).node_and_token[0], name),
         else => false,
     };
 }
@@ -132,9 +133,9 @@ fn intoBox(tree: *const Ast, place: Node.Index, name: []const u8) bool {
 /// Whether `call` is given `allocator`, the same tokens, as an argument or
 /// as what it is called on.
 fn givenAllocator(tree: *const Ast, call: Ast.full.Call, allocator: Node.Index) bool {
-    for (call.ast.params) |arg| if (sameTokens(tree, arg, allocator)) return true;
+    for (call.ast.params) |arg| if (syntax.sameTokens(tree, arg, allocator)) return true;
     if (tree.nodeTag(call.ast.fn_expr) != .field_access) return false;
-    return sameTokens(tree, tree.nodeData(call.ast.fn_expr).node_and_token[0], allocator);
+    return syntax.sameTokens(tree, tree.nodeData(call.ast.fn_expr).node_and_token[0], allocator);
 }
 
 /// The first point in `statements` that makes the function fail, before
@@ -175,25 +176,6 @@ fn releases(tree: *const Ast, statement: Node.Index, name: []const u8) bool {
     return false;
 }
 
-fn isName(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
-}
-
-/// Whether `a` and `b` are the same tokens.
-fn sameTokens(tree: *const Ast, a: Node.Index, b: Node.Index) bool {
-    const a_first = tree.firstToken(a);
-    const b_first = tree.firstToken(b);
-    const len = tree.lastToken(a) - a_first;
-    if (tree.lastToken(b) - b_first != len) return false;
-    for (0..len + 1) |k| {
-        const x: Ast.TokenIndex = @intCast(a_first + k);
-        const y: Ast.TokenIndex = @intCast(b_first + k);
-        if (tree.tokenTag(x) != tree.tokenTag(y)) return false;
-        if (!std.mem.eql(u8, tree.tokenSlice(x), tree.tokenSlice(y))) return false;
-    }
-    return true;
-}
-
 /// Runs the rule over `source` and compares one line per finding,
 /// `line:col box <- fill into place, fails`, in source order, with `move it up` when
 /// the hint says to move a release written too late.
@@ -206,11 +188,7 @@ fn expectShallow(source: [:0]const u8, expected: []const u8) !void {
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

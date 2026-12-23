@@ -39,7 +39,6 @@ const types = @import("types.zig");
 /// its unlock. Everything is allocated with `arena`.
 pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
     const tree = t.tree;
-    const parents = t.parents;
     for (0..tree.nodes.len) |i| {
         const block: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [2]Node.Index = undefined;
@@ -54,7 +53,7 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
             } else continue;
             const between = statements[at + 1 .. end];
             if (deferUnlocks(tree, between, holder, unlock_name)) continue;
-            if (inTest(tree, parents, statement)) continue;
+            if (t.inTest(statement)) continue;
             const point = failure(t, between, holder, unlock_name) orelse continue;
             try findings.append(arena, .{
                 .offset = tree.tokenStart(tree.firstToken(statement)),
@@ -190,19 +189,6 @@ pub fn returnsError(tree: *const Ast, parents: []const Node.OptionalIndex, node:
     return false;
 }
 
-/// Whether `node` is in a `test` block, where a failure ends the test.
-pub fn inTest(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.Index) bool {
-    var up = parents[@backingInt(node)].unwrap();
-    while (up) |parent| : (up = parents[@backingInt(parent)].unwrap()) {
-        switch (tree.nodeTag(parent)) {
-            .test_decl => return true,
-            .fn_decl => return false,
-            else => {},
-        }
-    }
-    return false;
-}
-
 /// What fails at `point`, as written: the function a `try` calls, or what
 /// a `return` returns.
 pub fn what(tree: *const Ast, point: Node.Index) []const u8 {
@@ -225,11 +211,7 @@ fn expectUnlock(source: [:0]const u8, expected: []const u8) !void {
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

@@ -43,6 +43,7 @@ const Allocator = std.mem.Allocator;
 const expect = @import("expect.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const Types = types.Types;
 const Within = types.Within;
@@ -78,7 +79,7 @@ fn kindOf(tree: *const Ast, decl: Ast.full.VarDecl) ?Kind {
         if (tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
         break :type_node tree.nodeData(call.ast.fn_expr).node_and_token[0];
     };
-    const name = lastName(tree, type_node) orelse return null;
+    const name = syntax.lastName(tree, type_node) orelse return null;
     if (std.mem.eql(u8, name, "ArenaAllocator")) return .arena;
     if (std.mem.eql(u8, name, "FixedBufferAllocator")) return .fixed_buffer;
     return null;
@@ -130,7 +131,7 @@ const Local = struct {
         const call = tree.fullCall(&buffer, node) orelse return false;
         if (call.ast.params.len != 0 or tree.nodeTag(call.ast.fn_expr) != .field_access) return false;
         const receiver, const method = tree.nodeData(call.ast.fn_expr).node_and_token;
-        return std.mem.eql(u8, tree.tokenSlice(method), "allocator") and isName(tree, receiver, l.name);
+        return std.mem.eql(u8, tree.tokenSlice(method), "allocator") and syntax.isName(tree, receiver, l.name);
     }
 
     /// A copy: the local read whole where its value is kept, and the
@@ -143,17 +144,17 @@ const Local = struct {
     fn copyAt(l: *const Local, tree: *const Ast, node: Node.Index) ?Copy {
         var buffer: [2]Node.Index = undefined;
         if (tree.fullStructInit(&buffer, node)) |literal| {
-            for (literal.ast.fields) |field| if (isName(tree, field, l.name)) return .{ .value = field, .literal = node };
+            for (literal.ast.fields) |field| if (syntax.isName(tree, field, l.name)) return .{ .value = field, .literal = node };
             return null;
         }
         if (tree.nodeTag(node) == .assign) {
             const target, const value = tree.nodeData(node).node_and_node;
-            if (isName(tree, target, "_") or isName(tree, target, l.name)) return null;
-            return if (isName(tree, value, l.name)) .{ .value = value, .literal = null } else null;
+            if (syntax.isName(tree, target, "_") or syntax.isName(tree, target, l.name)) return null;
+            return if (syntax.isName(tree, value, l.name)) .{ .value = value, .literal = null } else null;
         }
         const decl = tree.fullVarDecl(node) orelse return null;
         const value = decl.ast.init_node.unwrap() orelse return null;
-        return if (isName(tree, value, l.name)) .{ .value = value, .literal = null } else null;
+        return if (syntax.isName(tree, value, l.name)) .{ .value = value, .literal = null } else null;
     }
 
     /// The first use of the original after `copy`, made in `statement`: in
@@ -201,7 +202,7 @@ const Local = struct {
     /// (`arena = .init(gpa);`), after which it is no longer what was
     /// copied.
     fn renews(l: *const Local, tree: *const Ast, statement: Node.Index) bool {
-        return tree.nodeTag(statement) == .assign and isName(tree, tree.nodeData(statement).node_and_node[0], l.name);
+        return tree.nodeTag(statement) == .assign and syntax.isName(tree, tree.nodeData(statement).node_and_node[0], l.name);
     }
 };
 
@@ -247,30 +248,9 @@ fn callAround(tree: *const Ast, within: Within, use: Node.Index) Node.Index {
 /// Whether `use` is `call`'s receiver or one of its arguments, through
 /// `&`, `.*` and parentheses.
 fn callHolds(tree: *const Ast, call: Ast.full.Call, use: Node.Index) bool {
-    if (tree.nodeTag(call.ast.fn_expr) == .field_access and stripped(tree, tree.nodeData(call.ast.fn_expr).node_and_token[0]) == use) return true;
-    for (call.ast.params) |param| if (stripped(tree, param) == use) return true;
+    if (tree.nodeTag(call.ast.fn_expr) == .field_access and syntax.stripped(tree, tree.nodeData(call.ast.fn_expr).node_and_token[0]) == use) return true;
+    for (call.ast.params) |param| if (syntax.stripped(tree, param) == use) return true;
     return false;
-}
-
-fn stripped(tree: *const Ast, node: Node.Index) Node.Index {
-    var n = node;
-    while (true) switch (tree.nodeTag(n)) {
-        .address_of, .deref => n = tree.nodeData(n).node,
-        .grouped_expression => n = tree.nodeData(n).node_and_token[0],
-        else => return n,
-    };
-}
-
-fn lastName(tree: *const Ast, node: Node.Index) ?[]const u8 {
-    return switch (tree.nodeTag(node)) {
-        .identifier => tree.tokenSlice(tree.nodeMainToken(node)),
-        .field_access => tree.tokenSlice(tree.nodeData(node).node_and_token[1]),
-        else => null,
-    };
-}
-
-fn isName(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
 }
 
 /// Runs the rule over `source` and compares one line per finding,
@@ -284,11 +264,7 @@ fn expectStale(source: [:0]const u8, expected: []const u8) !void {
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

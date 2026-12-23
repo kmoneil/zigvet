@@ -16,8 +16,8 @@ file src/freed.zig
 +        if (releasesField(tree, deinit, field) or true) return field;
 
 == a store into a field of the local returned, not of another
--        if (!isPlaceNamed(tree, tree.nodeData(target).node_and_token[0], local)) continue;
-+        if (false and !isPlaceNamed(tree, tree.nodeData(target).node_and_token[0], local)) continue;
+-        if (!syntax.isName(tree, tree.nodeData(target).node_and_token[0], local)) continue;
++        if (false and !syntax.isName(tree, tree.nodeData(target).node_and_token[0], local)) continue;
 
 == a store before the return
 -        if (tree.nodeTag(node) != .assign or tree.nodeMainToken(node) > scope.at) continue;

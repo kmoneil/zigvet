@@ -81,6 +81,7 @@ const Field = Finding.Lenient.Field;
 
 /// A field known by a name: a header's, a function's or a stored one's.
 const Named = enum { content_length, chunk_size };
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const Types = types.Types;
 
@@ -93,11 +94,11 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         const node: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, node) orelse continue;
-        const name = lastName(tree, call.ast.fn_expr) orelse continue;
+        const name = syntax.lastName(tree, call.ast.fn_expr) orelse continue;
         if (!std.mem.eql(u8, name, "parseInt") and !std.mem.eql(u8, name, "parseUnsigned")) continue;
         if (call.ast.params.len != 3) continue;
         const text = call.ast.params[1];
-        const function = enclosingFn(t, node) orelse continue;
+        const function = t.enclosingFn(node) orelse continue;
         const signed = std.mem.eql(u8, name, "parseInt");
         const field = try fieldOf(arena, t, node, text, call.ast.params[2], function, signed) orelse continue;
         if (shownDigits(t, text, field, function, tree.firstToken(node))) continue;
@@ -145,28 +146,6 @@ fn hint(arena: Allocator, tree: *const Ast, text: Node.Index, field: Field) Allo
         return arena.print("check that it is {s} alone first: `for ({s}) |c| {s}`, with an empty one refused too", .{ digits, tree.getNodeSource(text), check_digits });
     }
     return arena.print("take it into a local, `v`, and check that it is {s} alone first: `for (v) |c| {s}`, with an empty one refused too", .{ digits, check_digits });
-}
-
-/// `name` or the last name of `a.b.name`.
-fn lastName(tree: *const Ast, node: Node.Index) ?[]const u8 {
-    return switch (tree.nodeTag(node)) {
-        .identifier => tree.tokenSlice(tree.nodeMainToken(node)),
-        .field_access => tree.tokenSlice(tree.nodeData(node).node_and_token[1]),
-        else => null,
-    };
-}
-
-/// The function `node` is in; null in a test, or outside any function.
-fn enclosingFn(t: Types, node: Node.Index) ?Node.Index {
-    var up = t.parents[@backingInt(node)].unwrap();
-    while (up) |parent| : (up = t.parents[@backingInt(parent)].unwrap()) {
-        switch (t.tree.nodeTag(parent)) {
-            .fn_decl => return parent,
-            .test_decl => return null,
-            else => {},
-        }
-    }
-    return null;
 }
 
 /// What the call `call`, in `function`, reads `text` as: by a name that
@@ -310,7 +289,7 @@ fn colonSplit(tree: *const Ast, node: Node.Index) bool {
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, node) orelse return false;
     if (call.ast.params.len != 3) return false;
-    const name = lastName(tree, call.ast.fn_expr) orelse return false;
+    const name = syntax.lastName(tree, call.ast.fn_expr) orelse return false;
     const on = ints.unparen(tree, call.ast.params[2]);
     const splits: []const []const u8, const colon = switch (tree.nodeTag(on)) {
         .char_literal => .{ &.{ "splitScalar", "tokenizeScalar" }, "':'" },
@@ -334,7 +313,7 @@ fn namedTime(t: Types, split: Split, function: Node.Index) bool {
     if (saysTime(split.iterator)) return true;
     var made_buffer: [1]Node.Index = undefined;
     const made = tree.fullCall(&made_buffer, split.made).?;
-    if (lastName(tree, ints.unparen(tree, made.ast.params[1]))) |name| if (saysTime(name)) return true;
+    if (syntax.lastName(tree, ints.unparen(tree, made.ast.params[1]))) |name| if (saysTime(name)) return true;
     return fieldNamedTime(t, split, function);
 }
 
@@ -363,7 +342,7 @@ fn parsedText(tree: *const Ast, node: Node.Index) ?Node.Index {
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, node) orelse return null;
     if (call.ast.params.len != 3) return null;
-    const name = lastName(tree, call.ast.fn_expr) orelse return null;
+    const name = syntax.lastName(tree, call.ast.fn_expr) orelse return null;
     if (!std.mem.eql(u8, name, "parseInt") and !std.mem.eql(u8, name, "parseUnsigned")) return null;
     return ints.unparen(tree, call.ast.params[1]);
 }
@@ -724,7 +703,7 @@ fn bytesChecked(tree: *const Ast, text: Node.Index, function: Node.Index, before
         if (!inBefore(tree, node, body, before)) continue;
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, node) orelse continue;
-        const name = lastName(tree, call.ast.fn_expr) orelse continue;
+        const name = syntax.lastName(tree, call.ast.fn_expr) orelse continue;
         if (!std.mem.eql(u8, name, "isHex") and !std.mem.eql(u8, name, "isDigit")) continue;
         for (call.ast.params) |param| {
             if (tree.nodeTag(param) != .array_access) continue;
@@ -853,7 +832,7 @@ fn storedIn(tree: *const Ast, parent: Node.Index, child: Node.Index) ?[]const u8
         .assign => {
             const lhs, const rhs = tree.nodeData(parent).node_and_node;
             if (rhs != child) return null;
-            return lastName(tree, lhs);
+            return syntax.lastName(tree, lhs);
         },
         .simple_var_decl, .local_var_decl, .aligned_var_decl, .global_var_decl => {
             const decl = tree.fullVarDecl(parent).?;
@@ -950,7 +929,7 @@ fn checksDigits(tree: *const Ast, node: Node.Index, text: []const u8) bool {
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, node) orelse return false;
     var passed = false;
-    var digits = if (lastName(tree, call.ast.fn_expr)) |name| saysDigit(name) else false;
+    var digits = if (syntax.lastName(tree, call.ast.fn_expr)) |name| saysDigit(name) else false;
     for (call.ast.params) |param| {
         const source = tree.getNodeSource(param);
         if (std.mem.eql(u8, source, text)) passed = true;

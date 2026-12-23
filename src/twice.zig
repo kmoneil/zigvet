@@ -94,6 +94,7 @@ const grow = @import("grow.zig");
 const kept = @import("kept.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const unlock = @import("unlock.zig");
 const unrun = @import("unrun.zig");
@@ -124,7 +125,7 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
         const call = tree.fullCall(&call_buffer, deferred) orelse continue;
         if (!releases(tree, call.ast.fn_expr)) continue;
         // A failure ends a test, but a plain defer runs when it passes too.
-        if (!plain and inTest(tree, parents, defer_node)) continue;
+        if (!plain and t.inTest(defer_node)) continue;
         if (try safeTwice(arena, t, call.ast.fn_expr, elsewhere)) continue;
         // What the call is handed: its arguments, and the receiver of a
         // method (`current` of `current.close(io)`).
@@ -194,22 +195,13 @@ const Deferred = struct {
     }
 };
 
-/// The name of the function `fn_expr` calls: `free` of `gpa.free`.
-fn calledName(tree: *const Ast, fn_expr: Node.Index) ?[]const u8 {
-    return switch (tree.nodeTag(fn_expr)) {
-        .identifier => tree.tokenSlice(tree.nodeMainToken(fn_expr)),
-        .field_access => tree.tokenSlice(tree.nodeData(fn_expr).node_and_token[1]),
-        else => null,
-    };
-}
-
 /// Whether the function `fn_expr` names releases what it is handed, by its
 /// name: a `free`, `destroy`, `deinit`, `close`, `unmap` or `release` of
 /// some kind (`gpa.free`, `closeHandle`, `deinitAll`). A call run twice
 /// that is safe to run twice, such as `shrinkRetainingCapacity` or a
 /// restore, is no bug.
 pub fn releases(tree: *const Ast, fn_expr: Node.Index) bool {
-    return releasesByName(calledName(tree, fn_expr) orelse return false);
+    return releasesByName(syntax.lastName(tree, fn_expr) orelse return false);
 }
 
 fn releasesByName(name: []const u8) bool {
@@ -508,19 +500,6 @@ fn onlyWhenEmpty(tree: *const Ast, parents: []const Node.OptionalIndex, node: No
     return false;
 }
 
-/// Whether `node` is in a `test` block, where a failure ends the test.
-fn inTest(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.Index) bool {
-    var up = parents[@backingInt(node)].unwrap();
-    while (up) |parent| : (up = parents[@backingInt(parent)].unwrap()) {
-        switch (tree.nodeTag(parent)) {
-            .test_decl => return true,
-            .fn_decl => return false,
-            else => {},
-        }
-    }
-    return false;
-}
-
 /// Whether `a` and `b` are written with the same tokens, however they are
 /// spaced: `gpa.free( x )` and `gpa.free(x)`. From the last one back,
 /// since two calls of one function differ at the end.
@@ -701,7 +680,7 @@ fn neverReturns(t: types.Types, statement: Node.Index) bool {
     }
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, statement) orelse return false;
-    const name = calledName(tree, call.ast.fn_expr) orelse return false;
+    const name = syntax.lastName(tree, call.ast.fn_expr) orelse return false;
     for ([_][]const u8{ "exit", "abort", "panic", "fatal" }) |word| {
         if (std.mem.eql(u8, name, word)) return true;
     }
@@ -813,11 +792,7 @@ fn expectTwice(source: [:0]const u8, expected: []const u8) !void {
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings, null);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {
@@ -1022,11 +997,7 @@ fn expectTwiceAcross(sources: []const [2][:0]const u8, expected: []const u8) !vo
     for (sources, trees, 0..) |file, *tree, f| {
         var findings: std.ArrayList(Finding) = .empty;
         try check(arena, try .init(arena, tree), &findings, .{ .functions = declared, .resolver = &resolver, .file = f });
-        std.mem.sort(Finding, findings.items, {}, struct {
-            fn before(_: void, a: Finding, b: Finding) bool {
-                return a.offset < b.offset;
-            }
-        }.before);
+        std.mem.sort(Finding, findings.items, {}, Finding.before);
         for (findings.items) |finding| {
             const loc = report.location(file[1], finding.offset);
             const t = finding.detail.twice;

@@ -20,8 +20,8 @@ file src/leak.zig
 +            between = between[first..];
 
 == code in a test block
--            if (unlock.inTest(tree, t.parents, statement)) continue;
-+            if (false and unlock.inTest(tree, t.parents, statement)) continue;
+-            if (t.inTest(statement)) continue;
++            if (false and t.inTest(statement)) continue;
 
 == a call under orelse is a lookup, not something made
 -        .@"catch" => {
@@ -92,8 +92,8 @@ file src/leak.zig
 +        if (tree.fullIf(parent)) |full| return child == full.ast.then_expr and false and isEmptyTest(tree, full.ast.cond_expr, name);
 
 == a first use that fills it is a call handed its address, not its value (#437)
--                if (tree.nodeTag(param) == .address_of and isName(tree, tree.nodeData(param).node, name)) return true;
-+                if (isName(tree, stripped(tree, param), name)) return true;
+-                if (tree.nodeTag(param) == .address_of and syntax.isName(tree, tree.nodeData(param).node, name)) return true;
++                if (syntax.isName(tree, syntax.stripped(tree, param), name)) return true;
 
 == a field of an empty value set to what makes nothing is not its first use (#339)
 -                if (!setsField(tree, between[k], name)) break k;
@@ -143,8 +143,8 @@ file src/leak.zig
 +    if (handedOut(t, later, name)) {
 
 == stored whole, not read by an assignment (#294)
--            if (!isName(tree, root, name) and !isName(tree, root, "_") and isWhole(tree, rhs, name)) return true;
-+            if (!isName(tree, root, name) and !isName(tree, root, "_") and mentions(tree, rhs, name)) return true;
+-            if (!syntax.isName(tree, root, name) and !syntax.isName(tree, root, "_") and isWhole(tree, rhs, name)) return true;
++            if (!syntax.isName(tree, root, name) and !syntax.isName(tree, root, "_") and mentions(tree, rhs, name)) return true;
 
 == a literal that holds it as a field (#294)
 -        for (init.ast.fields) |field| if (isWhole(tree, field, name)) return true;
