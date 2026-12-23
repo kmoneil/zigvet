@@ -1,0 +1,148 @@
+# digits' guards (#515): each what keeps a report out, and the edit that
+# takes it away. Run with scripts/guardcheck.sh; with any one of them
+# gone, a test must fail.
+file src/digits.zig
+
+== something in the loop that bounds the digits
+-        if (boundedIn(t, step, loop, source)) continue;
++        if (false and boundedIn(t, step, loop, source)) continue;
+
+== a comparison in the loop
+-            if (!isOnLastTurn(t, step, node, part)) return true;
++            if (false and !isOnLastTurn(t, step, node, part)) return true;
+
+== the number used in the loop
+-        } else if (syntax.isName(tree, node, name) and !isOnLastTurn(t, step, node, part)) return true;
++        } else if (false and syntax.isName(tree, node, name)) return true;
+
+== a bound in the loop's continue expression
+-    return boundedUnder(t, step, loop.step orelse return false, source);
++    return false;
+
+== a block that leaves the loop, and not one the step is in
+-        if (statements.len > 0 and !paths.inside(tree, child, step.node)) switch (tree.nodeTag(statements[statements.len - 1])) {
++        if (statements.len > 0 and (true or !paths.inside(tree, child, step.node))) switch (tree.nodeTag(statements[statements.len - 1])) {
+
+== a loop's condition that asks for more than the text and its digits
+-            } else if (!source.readsOn(t, full.ast.cond_expr)) return null;
++            } else if (!source.readsOn(t, full.ast.cond_expr) and false) return null;
+
+== an index set against a constant, not the text's end
+-    if (ints.constant(t, index, 0) != null or !isIndex(tree, index)) return null;
++    if (!isIndex(tree, index)) return null;
+
+== a for loop over a range with an end
+-                    if (tree.nodeData(input).node_and_opt_node[1] != .none) return null;
++                    if (false and tree.nodeData(input).node_and_opt_node[1] != .none) return null;
+
+== text from outside the function
+-        if (source.text) |text| return if (isOutside(t, text, 0)) source else null;
++        if (source.text) |text| return if (isOutside(t, text, 0) or true) source else null;
+
+== characters from outside the function
+-    return isOutside(t, tree.nodeData(call.ast.fn_expr).node_and_token[0], 0);
++    return true;
+
+== a character a call gives, where no text is named
+-        return if (source.peeked) source else null;
++        return source;
+
+== an array, whose length is known
+-        if (tree.fullArrayType(pointed) != null) return false;
++        if (false and tree.fullArrayType(pointed) != null) return false;
+
+== a var, which may have been cut short since
+-            if (t.isLocal(n)) return isOutside(t, t.localConst(n) orelse return false, depth + 1);
++            if (t.isLocal(n)) return isOutside(t, t.localInit(n) orelse return false, depth + 1);
+
+== a comptime parameter
+-        if (param.comptime_noalias) |marker| if (tree.tokenTag(marker) == .keyword_comptime) return null;
++        if (param.comptime_noalias) |marker| if (false and tree.tokenTag(marker) == .keyword_comptime) return null;
+
+== an inline loop, which Zig runs as it compiles
+-        if (inline_token != null or step.decl.ast.mut_token > tree.firstToken(parent)) return null;
++        if ((false and inline_token != null) or step.decl.ast.mut_token > tree.firstToken(parent)) return null;
+
+== a number declared in the loop, new each turn
+-        if (inline_token != null or step.decl.ast.mut_token > tree.firstToken(parent)) return null;
++        if (inline_token != null) return null;
+
+== a float
+-        if (ints.signOfType(tree, declared) == .signed and !ints.isSignedInt(tree, declared)) return null;
++        if (false and ints.signOfType(tree, declared) == .signed and !ints.isSignedInt(tree, declared)) return null;
+
+== ten times the number, not another's
+-    const other = if (syntax.sameTokens(tree, ints.unparen(tree, lhs), number)) rhs else if (syntax.sameTokens(tree, ints.unparen(tree, rhs), number)) lhs else return false;
++    const other = if (syntax.sameTokens(tree, ints.unparen(tree, rhs), number)) lhs else rhs;
+
+== ten times it, not another base
+-    return ints.constant(t, other, 0) == 10;
++    return ints.constant(t, other, 0) != null;
+
+== a digit, not the character
+-    return if (isDigit(t, digit, 0)) .{ digit, false } else null;
++    return .{ digit, false };
+
+== a digit from '0', not from another character
+-    return ints.constant(t, node, 0) == '0';
++    return ints.constant(t, node, 0) != null;
+
+== the text's length held before the loop
+-        if (try f.isHeld(at, n, held)) return true;
++        if (false and try f.isHeld(at, n, held)) return true;
+
+== a length held where the loop is
+-                if (most <= held orelse most and paths.holdsAt(t, length.node, when, at)) return true;
++                if (most <= held orelse most) return true;
+
+== a length held to what the type has room for
+-                if (most <= held orelse most and paths.holdsAt(t, length.node, when, at)) return true;
++                if ((true or most <= held orelse most) and paths.holdsAt(t, length.node, when, at)) return true;
+
+== the length of the same text
+-            if (!syntax.sameTokens(tree, length.text, text)) continue;
++            if (false and !syntax.sameTokens(tree, length.text, text)) continue;
+
+== a length that the text is under, not over
+-            .ne, .gt, .ge => null,
++            .ne, .gt, .ge => k,
+
+== a function every call of which gives a short text
+-                return f.everyCall(function, index, held, depth);
++                return false and try f.everyCall(function, index, held, depth);
+
+== a pub function, which others call
+-        if (tree.fullFnProto(&buffer, function).?.visib_token != null) return false;
++        if (false and tree.fullFnProto(&buffer, function).?.visib_token != null) return false;
+
+== a call in a test says nothing of the rest
+-            if (f.t.inTest(node)) continue;
++            if (false and f.t.inTest(node)) continue;
+
+== every call, not one of them
+-            if (!try f.short(call.node, params[index - call.receiver], held, depth + 1)) return false;
++            if (!try f.short(call.node, params[index - call.receiver], held, depth + 1)) continue;
+
+== a fixed width that the type has room for
+-                if (syntax.width(tree, slice)) |width| return width <= held orelse width;
++                if (syntax.width(tree, slice)) |_| return true;
+
+== a string written out
+-            .string_literal => return true,
++            .string_literal => return false,
+
+== an end that is so many past the start
+-                return endsPast(t, slice);
++                return false;
+
+== a method's receiver is not one of the call's arguments
+-            if (!try f.short(call.node, params[index - call.receiver], held, depth + 1)) return false;
++            if (!try f.short(call.node, params[@min(index, params.len - 1)], held, depth + 1)) return false;
+
+== numbers past the first eight of one loop, each a walk of it
+-        if (seen.value_ptr.* == most_numbers) continue;
++        if (false and seen.value_ptr.* == most_numbers) continue;
+
+== lengths past the first sixty-four of one function, each asked where it holds
+-            if (asked == most_lengths) return true;
++            if (false and asked == most_lengths) return true;

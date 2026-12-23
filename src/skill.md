@@ -7,8 +7,8 @@ description: Finds Zig code that compiles clean in every build mode and is still
 
 zigvet reads Zig source with the compiler's own parser, with no build or
 configuration, and reports code the compiler accepts in every build
-mode that is almost certainly a bug. It reads Zig's standard library in
-under a second, so run it after every change.
+mode that is almost certainly a bug. It takes a second or less, so run it
+after every change.
 
 Nearly every rule is a bug that passes tests: it goes wrong on an error path
 tests seldom take, in memory nothing has written over yet, or in a
@@ -29,7 +29,7 @@ src/auth.zig:2:28: escape: anonymous array made here leaves scopes through retur
 
 Read the rule's part (`zigvet skill escape` prints this one's, with an
 example and the fix), change the code, and run zigvet again
-until it is silent. Fix the bug the finding names, not the shape the rule
+until it is silent. Fix the bug it names, not the shape the rule
 saw: code moved about until the report goes away still has the bug.
 
 `--summary` ends the run with a line on stderr: how many files it
@@ -108,6 +108,7 @@ tested: the first trips its rule, and the fix reports nothing.
   product overflows near the type's minimum.
 - parsed: an `i64` from `parseInt` in a plain `-` or `+` with nothing
   bounding it first, which overflows for a value the text's writer picks.
+- digits: `n = n * 10 + (c - '0')` over text of any length.
 - capped: arithmetic on `@min(x, N)` past the narrow type it gives
   (`u4` for 11).
 - moot: `x -| 1` after `assert(x != 0)`, which wraps in ReleaseFast.
@@ -1340,6 +1341,40 @@ pub fn fresh(timestamp: []const u8, now_s: i64) bool {
 }
 ```
 
+### digits
+
+A number read out of text a digit at a time, `n = n * 10 + (c - '0')`, in
+a loop that ends only where the text or its digits do. Whoever writes the
+text picks how many there are, and twenty can be past a `u64`: a panic in
+Debug and ReleaseSafe, a wrong number in ReleaseFast. A check after the
+loop comes too late. Reported where the text is a parameter, a field of
+one, or characters one of its methods gives.
+
+```zig
+pub fn width(text: []const u8) usize {
+    var n: usize = 0;
+    for (text) |c| {
+        if (c < '0' or c > '9') break;
+        n = n * 10 + (c - '0');
+    }
+    return @min(n, 64);
+}
+```
+
+Saturate, as here, stop in the loop once the number is past the most it
+may be, or use `std.fmt.parseInt`, which returns `error.Overflow`.
+
+```zig
+pub fn width(text: []const u8) usize {
+    var n: usize = 0;
+    for (text) |c| {
+        if (c < '0' or c > '9') break;
+        n = n *| 10 +| (c - '0');
+    }
+    return @min(n, 64);
+}
+```
+
 ### capped
 
 `+`, `*` or `<<` by a constant straight on `@min(x, N)`, past what its
@@ -1820,8 +1855,8 @@ takes the path:
   number in between.
 - race: a Debug test built with ThreadSanitizer
   (`.sanitize_thread = true` on its module) on x86_64 Linux, with other
-  threads locking or storing while one asks. macOS's ThreadSanitizer does
-  not see this copy.
+  threads locking or storing while one asks. macOS's does not see
+  this copy.
 - escape: `zigvet.clobberStack()`, called after the function returns and
   before its result is read, writes over the stack the function used, so
   a Debug test fails at once. It comes from zigvet's package
@@ -1866,8 +1901,8 @@ b.step("lint", "Report code that compiles but is wrong (zigvet)").dependOn(&lint
 test_step.dependOn(&lint.step);
 ```
 
-`setCwd` makes paths print from the project's root, as an editor and a
-CI annotation want them. With no output files, it runs every time.
+`setCwd` makes paths print from the project's root, as an editor and CI
+want them. With no output files, it runs every time.
 
 With nothing installed, as a package pinned to a release tag:
 `zig fetch --save git+https://github.com/kmoneil/zigvet#v<version>`, then

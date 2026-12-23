@@ -16,7 +16,7 @@ a buffered writer never flushed, tests that never run. `go vet` is the
 closest analog: not style, which `zig fmt` and the existing linters cover,
 but silent wrongness.
 
-- **Forty-seven rules.** Thirty-three have found real bugs: in Zig's own standard
+- **Forty-eight rules.** Thirty-four have found real bugs: in Zig's own standard
   library and compiler, in well-known open-source Zig projects, and in
   application code.
 - **Syntax only.** No build, no configuration. It reads Zig's standard
@@ -247,6 +247,7 @@ allocator copied while the original goes on allocating.
 | [counter](docs/rules/counter.md) | A `u8` or `u16` counter, or one set to `@min(x, N)` with no type written, stepped while it is less than the `.len` of the slice it walks (`while (level < line.len and line[level] == '#') level += 1`) | The test still holds at 255, so the step overflows on a longer slice: a panic, or in ReleaseFast a loop that may never end |
 | [remainder](docs/rules/remainder.md) | A remainder taken by hand from a floor division of a signed parameter (`t - @divFloor(t, 86400) * 86400`) | The product overflows for a `t` near the type's minimum, where `@mod` gives the answer: a panic, or undefined behavior in ReleaseFast, one odd timestamp away |
 | [parsed](docs/rules/parsed.md) | An `i64`, `isize` or `i128` from `parseInt` in a plain `-` or `+` with nothing bounding it first (`now_s - at`, `at` parsed from a header) | One of the type's two ends overflows whatever the other operand is, and the text's writer picks it: a remote panic, or a wrapped result in ReleaseFast |
+| [digits](docs/rules/digits.md) | `n = n * 10 + (c - '0')` in a loop over a text from outside the function, with nothing that bounds how many digits there are | Whoever writes the text picks how many there are, and enough of them (20 for a `u64`) overflow: a panic, or a wrong number in ReleaseFast. `parseInt` returns `error.Overflow` for the same text |
 | [capped](docs/rules/capped.md) | `+`, `*` or `<<` by a constant or `@sizeOf(T)` straight on `@min(x, N)` (`2 * @min(h, 11)`, with N a number or an array's `.len`), or on a local set to it with no type written | `@min` types it as the narrowest unsigned integer that holds N, a `u4` for 11, so `2 *` it overflows from 8: a panic, or a wrong value in ReleaseFast; a shift drops bits in every mode |
 | [moot](docs/rules/moot.md) | A saturating `-\|` or `+\|` after an assert that rules out the case it saturates in (`x -\| 1` after `std.debug.assert(x != 0)`, or after `if (x == 0) unreachable;`) | The assert panics first in Debug and ReleaseSafe, and in ReleaseFast it is a promise the optimizer keeps by dropping the saturation: the case wraps, where the operator says 0 |
 | [mixed](docs/rules/mixed.md) | `&`, `^` and `\|` mixed without parentheses, an `&` after a `\|` or a `^`, or a `^` after a `\|` (`0x80 \| x & 0x3f`) | Zig gives the three one precedence, left to right, so it is `(0x80 \| x) & 0x3f`, which loses the 0x80; C, Rust and Python bind `&` tightest and `\|` loosest, and read `0x80 \| (x & 0x3f)`. The compiler and `zig fmt` say nothing |
