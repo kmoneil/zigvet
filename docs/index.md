@@ -21,7 +21,7 @@ but silent wrongness.
 [The rules](rules/index.md){: .btn .mr-2 }
 [GitHub](https://github.com/kmoneil/zigvet){: .btn }
 
-- **Forty-six rules.** Thirty-three have found real bugs: in Zig's own standard
+- **Forty-seven rules.** Thirty-three have found real bugs: in Zig's own standard
   library and compiler, in well-known open-source Zig projects, and in
   application code.
 - **Syntax only.** No build, no configuration. It reads Zig's standard
@@ -105,4 +105,4 @@ page shows them all with what goes wrong.
 - **Portability:** [opath](rules/opath.md), [tail](rules/tail.md)
 - **Builds and tests:** [cached](rules/cached.md), [unrun](rules/unrun.md),
   [hoard](rules/hoard.md), [skipped](rules/skipped.md),
-  [untested](rules/untested.md)
+  [untested](rules/untested.md), [unequal](rules/unequal.md)

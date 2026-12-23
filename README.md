@@ -16,7 +16,7 @@ a buffered writer never flushed, tests that never run. `go vet` is the
 closest analog: not style, which `zig fmt` and the existing linters cover,
 but silent wrongness.
 
-- **Forty-six rules.** Thirty-three have found real bugs: in Zig's own standard
+- **Forty-seven rules.** Thirty-three have found real bugs: in Zig's own standard
   library and compiler, in well-known open-source Zig projects, and in
   application code.
 - **Syntax only.** No build, no configuration. It reads Zig's standard
@@ -267,6 +267,7 @@ allocator copied while the original goes on allocating.
 | [hoard](docs/rules/hoard.md) | A fuzz target that keeps memory past one input, from an allocator the test runner does not check | It grows with every input until the run runs out of memory, and the leak check passes |
 | [skipped](docs/rules/skipped.md) | A `return error.SkipZigTest` with an `errdefer` in scope that prints or logs (`errdefer std.debug.print(...)`, then `if (...) return error.SkipZigTest;`); or a test that skips by a bare `return` (`if (dialect != .postgres) return;`) | A skip is an error return, so the `errdefer` runs: a run that passes prints a `failed command:` block, and through `std.log.err` the run fails; a test that returns is counted passed, so nothing says it did not run |
 | [untested](docs/rules/untested.md) | In a test, an `expect` that is the whole body of `if (x) \|v\|` with no `else`, where `x` is a `const` the test made and has said nothing of | When `x` is null nothing is expected, and the test passes: it goes on passing when what it tests is deleted |
+| [unequal](docs/rules/unequal.md) | `expectEqual` or `expectEqualDeep` of an error and of something that is not one: an optional (`failure: ?Error`), an integer, a struct | The two are taken as an error union's error and its payload, so the test fails even when both hold the same error, saying `expected error.Invalid, found error.Invalid` |
 
 ## Allowing a report
 
