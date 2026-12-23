@@ -96,14 +96,15 @@ const unrun = @import("unrun.zig");
 /// `wrapped`, when the run checks other files with this one, says which
 /// of them declare a wrapper around the fuzz call and how this file's
 /// names reach them.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding), wrapped: ?Wrapped) Allocator.Error!void {
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding), wrapped: ?Wrapped) Allocator.Error!void {
+    const tree = t.tree;
     // Most files fuzz nothing: look for the call, which `zig fmt` writes
     // `.fuzz(`, and for a call to another file's wrapper around one,
     // before building anything.
     const fuzzes = std.mem.find(u8, tree.source, ".fuzz(") != null;
     const across: []const Wrapped.Call = if (wrapped) |w| try w.callsIn(arena, tree) else &.{};
     if (!fuzzes and across.len == 0) return;
-    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .types = try .init(arena, tree) };
+    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .types = t };
     if (fuzzes) {
         const own = try rule.wrappersHere();
         for (0..tree.nodes.len) |i| try rule.fuzzedBy(@fromBackingInt(@intCast(i)), own);
@@ -617,7 +618,7 @@ fn expectHoard(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings, null);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings, null);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;

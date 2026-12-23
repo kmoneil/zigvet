@@ -28,5 +28,5 @@ file src/grow.zig
 +            const of = listFieldOf(tree, value, self) orelse continue;
 
 == a helper's field the type declares as an ArrayList (#273)
--        return if (r.isListField(container, name)) name else null;
-+        return if (true or r.isListField(container, name)) name else null;
+-        return if (r.listField(container, name) != null) name else null;
++        return if (true or r.listField(container, name) != null) name else null;

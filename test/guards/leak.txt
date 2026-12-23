@@ -4,24 +4,24 @@
 file src/leak.zig
 
 == a defer or errdefer that names the local covers what follows
--            if (deferred(tree, later, name)) {
-+            if (false and deferred(tree, later, name)) {
+-            if (isDeferred(tree, between[k])) {
++            if (false and isDeferred(tree, between[k])) {
 
 == a defer or errdefer in a block around the failure covers it (#183)
--            if (deferred(tree, s, name)) return true;
-+            if (false and deferred(tree, s, name)) return true;
+-            if (isDeferred(tree, s) and r.types.mentions(s, name)) return true;
++            if (false and isDeferred(tree, s)) return true;
 
 == a local assigned to between
--        if (try assigns(r.arena, tree, between, name)) return null;
-+        if (false and try assigns(r.arena, tree, between, name)) return null;
+-        if (assigns(r.types, between, name)) return null;
++        if (false and assigns(r.types, between, name)) return null;
 
 == an empty value holds nothing until its first use
 -            between = between[if (try r.filledBy(between[first], name)) first else first + 1..];
 +            between = between[first..];
 
 == code in a test block
--            if (unlock.inTest(tree, try rule.parentsOf(), statement)) continue;
-+            _ = try rule.parentsOf();
+-            if (unlock.inTest(tree, t.parents, statement)) continue;
++            if (false and unlock.inTest(tree, t.parents, statement)) continue;
 
 == a call under orelse is a lookup, not something made
 -        .@"catch" => {
@@ -73,15 +73,15 @@ file src/leak.zig
 +                .@"try" => true or !std.mem.startsWith(u8, unlock.what(tree, node), "expect") and
 
 == a return that hands the local on
--            if (r.returned(node) and mentions(tree, node, name)) continue;
+-            if (r.returned(node) and r.types.mentions(node, name)) continue;
 +            if (false and r.returned(node)) continue;
 
 == released on the failing path first
--            if (try r.releaseIn(s, name) != null or try stores(r.arena, tree, s, name)) return true;
--            if (deferred(tree, s, name)) return true;
+-            if (try r.releaseIn(s, name) != null or stores(r.types, s, name)) return true;
+-            if (isDeferred(tree, s) and r.types.mentions(s, name)) return true;
 -            if (!exits(tree, s) and try r.releasedWithin(s, name) != null) return true;
-+            if (try stores(r.arena, tree, s, name)) return true;
-+            if (deferred(tree, s, name)) return true;
++            if (stores(r.types, s, name)) return true;
++            if (isDeferred(tree, s) and r.types.mentions(s, name)) return true;
 
 == released on a path that goes on to the failure, with no way out first (#339)
 -            if (!exits(tree, s) and try r.releasedWithin(s, name) != null) return true;
@@ -96,11 +96,11 @@ file src/leak.zig
 +                if (isName(tree, stripped(tree, param), name)) return true;
 
 == a field of an empty value set to what makes nothing is not its first use (#339)
--                if (mentions(tree, later, name) and !setsField(tree, later, name)) break k;
-+                if (mentions(tree, later, name)) break k;
+-                if (!setsField(tree, between[k], name)) break k;
++                if (true) break k;
 
 == stored on the failing path
--            if (try r.releaseIn(s, name) != null or try stores(r.arena, tree, s, name)) return true;
+-            if (try r.releaseIn(s, name) != null or stores(r.types, s, name)) return true;
 +            if (try r.releaseIn(s, name) != null) return true;
 
 == an if's then branch must release it too
@@ -115,16 +115,16 @@ file src/leak.zig
 +                    const found = try r.releasedInBranch(tree.fullSwitchCase(case).?.ast.target_expr, name) orelse continue;
 
 == released on another path only when the rest is returned or stored (#292)
--            if (!try handedOut(r.arena, r.tree, later, name) and !try storedIn(r.arena, r.tree, later, name)) return null;
-+            _ = try handedOut(r.arena, r.tree, later, name);
+-            if (!handedOut(r.types, later, name) and !storedIn(r.types, later, name)) return null;
++            _ = handedOut(r.types, later, name);
 
 == returned, not only stored (#292)
--            if (!try handedOut(r.arena, r.tree, later, name) and !try storedIn(r.arena, r.tree, later, name)) return null;
-+            if (!try storedIn(r.arena, r.tree, later, name)) return null;
+-            if (!handedOut(r.types, later, name) and !storedIn(r.types, later, name)) return null;
++            if (!storedIn(r.types, later, name)) return null;
 
 == stored, not only returned (#292)
--            if (!try handedOut(r.arena, r.tree, later, name) and !try storedIn(r.arena, r.tree, later, name)) return null;
-+            if (!try handedOut(r.arena, r.tree, later, name)) return null;
+-            if (!handedOut(r.types, later, name) and !storedIn(r.types, later, name)) return null;
++            if (!handedOut(r.types, later, name)) return null;
 
 == a release on another path, not one under try (#292)
 -            if (std.mem.findScalar(Node.Index, tried.items, node) != null) continue;
@@ -139,8 +139,8 @@ file src/leak.zig
 +        return if (on_the_way and false) try r.failureIn(end, end, name) else null;
 
 == an errdefer for a local stored, not a defer that would free what is kept (#294)
--    if (try handedOut(arena, tree, later, name) or try storedIn(arena, tree, later, name)) {
-+    if (try handedOut(arena, tree, later, name)) {
+-    if (handedOut(t, later, name) or storedIn(t, later, name)) {
++    if (handedOut(t, later, name)) {
 
 == stored whole, not read by an assignment (#294)
 -            if (!isName(tree, root, name) and !isName(tree, root, "_") and isWhole(tree, rhs, name)) return true;

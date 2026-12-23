@@ -35,19 +35,20 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
-const children = @import("children.zig");
 const expect = @import("expect.zig");
 const kept = @import("kept.zig");
 const refill = @import("refill.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const torn = @import("torn.zig");
 const types = @import("types.zig");
 
 /// Appends a finding for every loop that frees what a list holds, can
 /// fail part way, and empties the list only after it. Everything is
 /// allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var parents: []const Node.OptionalIndex = &.{};
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
+    const parents = t.parents;
     for (tree.nodes.items(.tag), 0..) |tag, i| {
         switch (tag) {
             .for_simple, .@"for" => {},
@@ -58,16 +59,14 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         if (full.ast.inputs.len != 1) continue;
         const list = listOf(tree, full.ast.inputs[0]) orelse continue;
         const capture = captureName(tree, full.payload_token) orelse continue;
-        var body: std.ArrayList(Node.Index) = .empty;
-        try within(arena, tree, full.ast.then_expr, &body);
-        const free = try freeOf(arena, tree, body.items, capture) orelse continue;
-        const point = failure(tree, body.items) orelse continue;
+        const body = t.within(full.ast.then_expr, .no_defers);
+        const free = try freeOf(arena, t, body, capture) orelse continue;
+        const point = failure(tree, body) orelse continue;
         const list_text = tree.getNodeSource(list);
-        if (takesApart(tree, body.items, list_text)) continue;
-        if (parents.len == 0) parents = try types.parentsOf(arena, tree);
+        if (takesApart(tree, body, list_text)) continue;
         if (!kept.callersKeep(tree, parents, list)) continue;
         const reset = emptiedAfter(tree, parents, loop, list_text) orelse continue;
-        if (try resetOnError(arena, tree, parents, loop, list_text)) continue;
+        if (torn.resetOnError(t, loop, list_text)) continue;
         try findings.append(arena, .{
             .offset = tree.tokenStart(tree.firstToken(free)),
             .hint = hint,
@@ -107,19 +106,19 @@ fn captureName(tree: *const Ast, payload: Ast.TokenIndex) ?[]const u8 {
 /// The first release in `body` of what the capture `name` holds: the
 /// capture itself, what is reached through it, or what a `switch` or an
 /// `if` captures from it.
-fn freeOf(arena: Allocator, tree: *const Ast, body: []const Node.Index, name: []const u8) Allocator.Error!?Node.Index {
+fn freeOf(arena: Allocator, t: types.Types, body: types.Within, name: []const u8) Allocator.Error!?Node.Index {
+    const tree = t.tree;
     var names: std.ArrayList([]const u8) = .empty;
     try names.append(arena, name);
     // Captures taken from it: `switch (freed.space) { .texture => |t| ... }`.
-    for (body) |node| {
+    var prongs = body;
+    while (prongs.next()) |node| {
         const condition, const payload = switch (tree.nodeTag(node)) {
             .switch_case_one, .switch_case, .switch_case_inline_one, .switch_case_inline => blk: {
                 const prong = tree.fullSwitchCase(node).?;
                 const payload = prong.payload_token orelse continue;
-                const switch_node = for (body) |s| {
-                    const full = tree.fullSwitch(s) orelse continue;
-                    if (std.mem.findScalar(Node.Index, full.ast.cases, node) != null) break full.ast.condition;
-                } else continue;
+                const held_by = t.parents[@backingInt(node)].unwrap() orelse continue;
+                const switch_node = (tree.fullSwitch(held_by) orelse continue).ast.condition;
                 break :blk .{ switch_node, payload };
             },
             .if_simple, .@"if" => blk: {
@@ -136,7 +135,8 @@ fn freeOf(arena: Allocator, tree: *const Ast, body: []const Node.Index, name: []
             break;
         };
     }
-    for (body) |node| {
+    var nodes = body;
+    while (nodes.next()) |node| {
         _, const operand = refill.releaseCall(tree, node) orelse continue;
         const root = kept.rootOf(tree, operand) orelse continue;
         const root_name = tree.tokenSlice(tree.nodeMainToken(root));
@@ -146,9 +146,10 @@ fn freeOf(arena: Allocator, tree: *const Ast, body: []const Node.Index, name: []
 }
 
 /// The first `try`, or `catch` or `orelse` that returns, in `body`.
-fn failure(tree: *const Ast, body: []const Node.Index) ?Node.Index {
+fn failure(tree: *const Ast, body: types.Within) ?Node.Index {
     var first: ?Node.Index = null;
-    for (body) |node| {
+    var nodes = body;
+    while (nodes.next()) |node| {
         const fails = switch (tree.nodeTag(node)) {
             .@"try" => true,
             .@"catch", .@"orelse" => returns(tree, tree.nodeData(node).node_and_node[1]),
@@ -168,8 +169,9 @@ fn returns(tree: *const Ast, node: Node.Index) bool {
 
 /// Whether `body` takes an element out of the list as it goes:
 /// `swapRemove`, `orderedRemove` or `pop` called on it.
-fn takesApart(tree: *const Ast, body: []const Node.Index, list: []const u8) bool {
-    for (body) |node| {
+fn takesApart(tree: *const Ast, body: types.Within, list: []const u8) bool {
+    var nodes = body;
+    while (nodes.next()) |node| {
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, node) orelse continue;
         if (tree.nodeTag(call.ast.fn_expr) != .field_access) continue;
@@ -214,27 +216,6 @@ fn emptiedAfter(tree: *const Ast, parents: []const Node.OptionalIndex, loop: Nod
     return null;
 }
 
-/// Whether an `errdefer` of the function around `loop`, declared before
-/// it, names `list`.
-fn resetOnError(arena: Allocator, tree: *const Ast, parents: []const Node.OptionalIndex, loop: Node.Index, list: []const u8) Allocator.Error!bool {
-    var function = loop;
-    while (parents[@backingInt(function)].unwrap()) |parent| {
-        function = parent;
-        if (tree.nodeTag(function) == .fn_decl or tree.nodeTag(function) == .test_decl) break;
-    }
-    var pending: std.ArrayList(Node.Index) = .empty;
-    try children.append(arena, tree, function, &pending);
-    while (pending.pop()) |n| {
-        if (kept.isNested(tree.nodeTag(n))) continue;
-        if (tree.nodeTag(n) == .@"errdefer") {
-            if (tree.nodeMainToken(n) < tree.nodeMainToken(loop) and std.mem.find(u8, tree.getNodeSource(n), list) != null) return true;
-            continue;
-        }
-        try children.append(arena, tree, n, &pending);
-    }
-    return false;
-}
-
 /// What fails at `point`, as written: the function a `try`, `catch` or
 /// `orelse` calls, or the expression.
 fn what(tree: *const Ast, point: Node.Index) []const u8 {
@@ -248,20 +229,6 @@ fn what(tree: *const Ast, point: Node.Index) []const u8 {
     return tree.getNodeSource(operand);
 }
 
-/// Appends `node` and every node under it, but not what nested functions
-/// and types hold, or what a `defer` or `errdefer` runs.
-fn within(arena: Allocator, tree: *const Ast, node: Node.Index, out: *std.ArrayList(Node.Index)) Allocator.Error!void {
-    if (kept.isNested(tree.nodeTag(node))) return;
-    switch (tree.nodeTag(node)) {
-        .@"defer", .@"errdefer" => return,
-        else => {},
-    }
-    try out.append(arena, node);
-    var nodes: std.ArrayList(Node.Index) = .empty;
-    try children.append(arena, tree, node, &nodes);
-    for (nodes.items) |child| try within(arena, tree, child, out);
-}
-
 /// Runs the rule over `source` and compares one line per finding,
 /// `line:col list <- what fails ; reset`, in source order.
 fn expectSweep(source: [:0]const u8, expected: []const u8) !void {
@@ -272,7 +239,7 @@ fn expectSweep(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

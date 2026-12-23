@@ -1780,12 +1780,6 @@ test "the hint: an importer with no tests, an import with no constant, an import
 }
 
 test "a file that does not parse may import every file its text names (#467)" {
-    const storage =
-        \\pub const s3 = @import("s3.zig");
-        \\pub fn a() u32 { return s3.g(); }
-        \\test "a" { _ = &a; }
-        \\
-    ;
     const other = .{ "src/other.zig", "const alone = @import(\"alone.zig\");\ntest \"other\" {}\n" };
     const files = [_][2][:0]const u8{ .{ "src/storage.zig", "const s3 = @import(\"s3.zig\");\npub fn a() u32 { return s3.g(); }\ntest \"a\" {}\n" }, .{ "src/s3.zig", s3_source }, other, .{ "src/alone.zig", s3_source } };
     // As it is, the root's tests name both.
@@ -1805,10 +1799,11 @@ test "a file that does not parse may import every file its text names (#467)" {
             \\
         );
     }
-    // What the files it names let it name: `storage.s3`.
+    // What the files it names let it name, `storage.s3`, which their own
+    // tests do not.
     try expectUnrunOf(&.{
         .{ "src/root.zig", "const storage = @import(\"storage.zig\");\ntest { _ = storage.s3 }\n" },
-        .{ "src/storage.zig", storage },
+        .{ "src/storage.zig", "pub const s3 = @import(\"s3.zig\");\ntest \"a\" {}\n" },
         .{ "src/s3.zig", s3_source },
     }, .{ .broken = "src/root.zig" }, "");
 }
@@ -1848,7 +1843,7 @@ test "an alias is worked out once, however many name it, and one set to itself s
     const chain = try std.mem.concatWithSentinel(arena, u8, &.{ source.written(), "test { _ = b4999; }\n" }, 0);
     try expectUnrun(&.{ .{ "root.zig", chain }, .{ "s3.zig", s3_source } }, "");
     try expectUnrun(&.{
-        .{ "root.zig", "const a = b;\nconst b = c.d;\nconst c = a;\nconst e = e;\nconst s3 = @import(\"s3.zig\");\ntest { _ = a; _ = b; _ = c.x; _ = e; }\n" },
+        .{ "root.zig", "const a = b;\nconst b = c.d;\nconst c = a;\nconst e = e;\nconst f = e.s3;\nconst s3 = @import(\"s3.zig\");\ntest { _ = a; _ = b; _ = c.x; _ = e; _ = f; }\n" },
         .{ "s3.zig", s3_source },
     },
         \\s3.zig:4:1 1 | add `_ = s3;` to a test block in root.zig

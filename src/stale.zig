@@ -40,16 +40,18 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
-const children = @import("children.zig");
 const expect = @import("expect.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
-const unlock = @import("unlock.zig");
+const types = @import("types.zig");
+const Types = types.Types;
+const Within = types.Within;
 
 /// Appends a finding for every allocator copied by value and then
 /// allocated from through the original. Everything is allocated with
 /// `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     for (0..tree.nodes.len) |i| {
         const block: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [2]Node.Index = undefined;
@@ -58,7 +60,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
             const decl = tree.fullVarDecl(statement) orelse continue;
             const kind = kindOf(tree, decl) orelse continue;
             var local: Local = .{ .name = tree.tokenSlice(decl.ast.mut_token + 1), .kind = kind };
-            try local.check(arena, tree, statements[at + 1 ..], findings);
+            try local.check(arena, t, statements[at + 1 ..], findings);
         }
     }
 }
@@ -92,13 +94,13 @@ const Local = struct {
 
     /// Reports each copy of the local in `later`, the statements of its
     /// block after its declaration, that the original is used after.
-    fn check(l: *Local, arena: Allocator, tree: *const Ast, later: []const Node.Index, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    fn check(l: *Local, arena: Allocator, t: Types, later: []const Node.Index, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+        const tree = t.tree;
         for (later, 0..) |statement, k| {
-            var nodes: std.ArrayList(Node.Index) = .empty;
-            try unlock.within(arena, tree, statement, &nodes);
-            for (nodes.items) |node| {
+            var nodes = t.within(statement, .no_defers);
+            while (nodes.next()) |node| {
                 const copy = l.copyAt(tree, node) orelse continue;
-                const use = try l.useAfter(arena, tree, copy, statement, later[k + 1 ..]) orelse continue;
+                const use = l.useAfter(t, copy, statement, later[k + 1 ..]) orelse continue;
                 try findings.append(arena, .{
                     .offset = tree.tokenStart(tree.nodeMainToken(copy.value)),
                     .hint = try arena.print("make the copy the last use of '{s}', after everything allocated through it, or allocate through the copy's own `allocator()`", .{l.name}),
@@ -158,18 +160,19 @@ const Local = struct {
     /// a later field of the literal the copy is a field of, or, when
     /// `statement` makes the copy on every path, in one of `rest`, the
     /// statements after it, up to one that gives the local a new value.
-    fn useAfter(l: *const Local, arena: Allocator, tree: *const Ast, copy: Copy, statement: Node.Index, rest: []const Node.Index) Allocator.Error!?Use {
+    fn useAfter(l: *const Local, t: Types, copy: Copy, statement: Node.Index, rest: []const Node.Index) ?Use {
+        const tree = t.tree;
         if (copy.literal) |literal| {
             var buffer: [2]Node.Index = undefined;
             for (tree.fullStructInit(&buffer, literal).?.ast.fields) |field| {
                 if (tree.firstToken(field) <= tree.firstToken(copy.value)) continue;
-                if (try l.useIn(arena, tree, field)) |use| return use;
+                if (l.useIn(t, field)) |use| return use;
             }
         }
         if (!madeBy(tree, statement, copy.value)) return null;
         for (rest) |next| {
             if (l.renews(tree, next)) return null;
-            if (try l.useIn(arena, tree, next)) |use| return use;
+            if (l.useIn(t, next)) |use| return use;
         }
         return null;
     }
@@ -179,15 +182,16 @@ const Local = struct {
 
     /// The first use of the original in `node`, outside a `defer` or
     /// `errdefer`: an allocator taken from it, or `name.allocator()`.
-    fn useIn(l: *const Local, arena: Allocator, tree: *const Ast, node: Node.Index) Allocator.Error!?Use {
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try unlock.within(arena, tree, node, &nodes);
-        for (nodes.items) |n| {
-            if (l.isTaking(tree, n)) return .{ .call = callAround(tree, nodes.items, n), .through = tree.getNodeSource(n) };
+    fn useIn(l: *const Local, t: Types, node: Node.Index) ?Use {
+        const tree = t.tree;
+        const within = t.within(node, .no_defers);
+        var nodes = within;
+        while (nodes.next()) |n| {
+            if (l.isTaking(tree, n)) return .{ .call = callAround(tree, within, n), .through = tree.getNodeSource(n) };
             if (tree.nodeTag(n) != .identifier) continue;
             const name = tree.tokenSlice(tree.nodeMainToken(n));
             for (l.takers.items) |taker| if (std.mem.eql(u8, name, taker)) {
-                return .{ .call = callAround(tree, nodes.items, n), .through = taker };
+                return .{ .call = callAround(tree, within, n), .through = taker };
             };
         }
         return null;
@@ -225,12 +229,13 @@ fn holds(tree: *const Ast, node: Node.Index, value: Node.Index) bool {
     return false;
 }
 
-/// The innermost call among `nodes` that holds `use`, an identifier, as
+/// The innermost of the calls `within` that holds `use`, an identifier, as
 /// its receiver or an argument: `keysOf(a)`, `a.alloc(u8, n)`. `use`
 /// itself when none does.
-fn callAround(tree: *const Ast, nodes: []const Node.Index, use: Node.Index) Node.Index {
+fn callAround(tree: *const Ast, within: Within, use: Node.Index) Node.Index {
     var best = use;
-    for (nodes) |n| {
+    var nodes = within;
+    while (nodes.next()) |n| {
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, n) orelse continue;
         if (!callHolds(tree, call, use)) continue;
@@ -278,7 +283,7 @@ fn expectStale(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;

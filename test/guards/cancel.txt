@@ -4,8 +4,8 @@
 file src/cancel.zig
 
 == a wait, or another Io call only in a set written out without Canceled (#271)
--        const promise: ?[]const u8 = if (wait) null else promisedSet(try r.fileTypes(), taken.node) orelse return;
-+        const promise: ?[]const u8 = if (wait) null else promisedSet(try r.fileTypes(), taken.node) orelse "";
+-        const promise: ?[]const u8 = if (wait) null else promisedSet(r.types, taken.node) orelse return;
++        const promise: ?[]const u8 = if (wait) null else promisedSet(r.types, taken.node) orelse "";
 
 == concurrent, which fails only for want of a thread (#271)
 -            if (!wait and std.mem.eql(u8, name, "concurrent")) continue;

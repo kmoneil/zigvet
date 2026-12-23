@@ -60,20 +60,20 @@ file src/twice.zig
 +            if (false and !isStatement(tree, parents, node)) continue;
 
 == under an errdefer, a name assigned again before the failure
--            if (try reassigns(arena, tree, next, handed)) return null;
-+            if (false and try reassigns(arena, tree, next, handed)) return null;
+-            if (reassigns(t, next, handed)) return null;
++            if (false and reassigns(t, next, handed)) return null;
 
 == under an errdefer, a path that leaves without failing
 -                .@"return", .@"break", .@"continue" => return null,
 +                .@"return", .@"break", .@"continue" => {},
 
 == under a defer, a name assigned again on the way out
--        if (try reassigns(arena, tree, statement, handed)) return .spared;
-+        if (false and try reassigns(arena, tree, statement, handed)) return .spared;
+-        if (reassigns(t, statement, handed)) return .spared;
++        if (false and reassigns(t, statement, handed)) return .spared;
 
 == under a defer, a name whose address is taken on the way out
--        if (try takesAddress(arena, tree, statement, handed)) return .spared;
-+        if (false and try takesAddress(arena, tree, statement, handed)) return .spared;
+-        if (takesAddress(t, statement, handed)) return .spared;
++        if (false and takesAddress(t, statement, handed)) return .spared;
 
 == a name the release is handed by address
 -        const of = if (tree.nodeTag(argument) == .address_of) tree.nodeData(argument).node else argument;
@@ -121,13 +121,13 @@ file src/types.zig
 file src/twice.zig
 
 == under an errdefer, a returned call of the file that cannot fail
--    if (!types.canFail(tree, fn_decl) or !try mayFail(arena, tree, fn_decl)) return null;
-+    if (!try mayFail(arena, tree, fn_decl)) return null;
+-    if (!types.canFail(tree, fn_decl) or !mayFail(t, fn_decl)) return null;
++    if (!mayFail(t, fn_decl)) return null;
 
 == under an errdefer, a returned call's arguments, which fail before it
 -                tree.lastToken(node)
 +                tree.nodeMainToken(node)
 
 == under an errdefer, a returned call of the file whose body never fails
--    if (!types.canFail(tree, fn_decl) or !try mayFail(arena, tree, fn_decl)) return null;
-+    if (!types.canFail(tree, fn_decl) or (false and !try mayFail(arena, tree, fn_decl))) return null;
+-    if (!types.canFail(tree, fn_decl) or !mayFail(t, fn_decl)) return null;
++    if (!types.canFail(tree, fn_decl) or (false and !mayFail(t, fn_decl))) return null;

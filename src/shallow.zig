@@ -53,8 +53,8 @@ const unlock = @import("unlock.zig");
 /// Appends a finding for every failure that leaves what was filled into a
 /// box behind, with only the box freed. Everything is allocated with
 /// `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var parents: ?[]const Node.OptionalIndex = null;
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     for (0..tree.nodes.len) |i| {
         const block: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [2]Node.Index = undefined;
@@ -62,10 +62,9 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         for (statements, 0..) |statement, at| {
             const box = boxRelease(tree, statement) orelse continue;
             const fill = filled(tree, statements[at + 1 ..], box) orelse continue;
-            if (parents == null) parents = try types.parentsOf(arena, tree);
-            if (unlock.inTest(tree, parents.?, statement)) continue;
+            if (unlock.inTest(tree, t.parents, statement)) continue;
             const after = statements[at + 1 + fill.at + 1 ..];
-            const point, const failing = try failsAfter(arena, tree, parents.?, after, box) orelse continue;
+            const point, const failing = failsAfter(t, after, box) orelse continue;
             try findings.append(arena, .{
                 .offset = tree.tokenStart(tree.firstToken(point)),
                 .hint = try hintFor(arena, tree, after[failing + 1 ..], box, fill),
@@ -74,7 +73,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
                     .release = tree.getNodeSource(box.call),
                     .fill = tree.getNodeSource(fill.function),
                     .place = tree.getNodeSource(fill.place),
-                    .fails = try kept.failureText(arena, tree, parents.?, point),
+                    .fails = try kept.failureText(arena, t, point),
                 } },
             });
         }
@@ -141,10 +140,11 @@ fn givenAllocator(tree: *const Ast, call: Ast.full.Call, allocator: Node.Index) 
 /// The first point in `statements` that makes the function fail, before
 /// any `defer` or `errdefer` that names the box, and the place of the
 /// statement it is in.
-fn failsAfter(arena: Allocator, tree: *const Ast, parents: []const Node.OptionalIndex, statements: []const Node.Index, box: Box) Allocator.Error!?struct { Node.Index, usize } {
+fn failsAfter(t: types.Types, statements: []const Node.Index, box: Box) ?struct { Node.Index, usize } {
+    const tree = t.tree;
     for (statements, 0..) |statement, at| {
         if (releases(tree, statement, box.name)) return null;
-        if (try kept.failure(arena, tree, parents, statement, tree.firstToken(statement) - 1)) |point| return .{ point, at };
+        if (kept.failure(t, statement, tree.firstToken(statement) - 1)) |point| return .{ point, at };
     }
     return null;
 }
@@ -205,7 +205,7 @@ fn expectShallow(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;

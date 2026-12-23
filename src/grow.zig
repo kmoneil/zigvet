@@ -88,8 +88,9 @@ const types = @import("types.zig");
 
 /// Appends a finding for every call that can move what a pointer kept
 /// across it points into. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings };
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
+    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .t = t };
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         switch (tree.nodeTag(node)) {
@@ -163,6 +164,25 @@ const Following = union(enum) { decided: bool, jump: Node.Index, on };
 /// A method that grows a list field, and the call in it that does.
 const Grower = struct { method: Node.Index, call: Node.Index };
 
+/// A call of a method, `on.name(...)`.
+const MethodCall = struct {
+    name: []const u8,
+    on: Node.Index,
+    node: Node.Index,
+
+    fn before(_: void, a: MethodCall, b: MethodCall) bool {
+        return switch (std.mem.order(u8, a.name, b.name)) {
+            .lt => true,
+            .gt => false,
+            .eq => @backingInt(a.node) < @backingInt(b.node),
+        };
+    }
+
+    fn order(name: []const u8, call: MethodCall) std.math.Order {
+        return std.mem.order(u8, name, call.name);
+    }
+};
+
 /// A call that can move what a pointer points into, and, for a method of
 /// the file's own, the call in it that does (`s.items.append` for
 /// `s.add(...)`), or empty.
@@ -204,7 +224,7 @@ const Rule = struct {
     arena: Allocator,
     tree: *const Ast,
     findings: *std.ArrayList(Finding),
-    t: ?types.Types = null,
+    t: types.Types,
     /// By method of the file's own: the list field of its receiver every
     /// return points into, or null for none (`helperInto`).
     returns_into: std.AutoHashMapUnmanaged(Node.Index, ?[]const u8) = .empty,
@@ -214,11 +234,14 @@ const Rule = struct {
     /// By method of the file's own: what it calls on its receiver
     /// (`growsField`).
     receiver_calls: std.AutoHashMapUnmanaged(Node.Index, ReceiverCalls) = .empty,
-
-    fn lazyTypes(r: *Rule) Allocator.Error!types.Types {
-        if (r.t == null) r.t = try .init(r.arena, r.tree);
-        return r.t.?;
-    }
+    /// By list field of a type: the first of its methods to grow it
+    /// (`grower`), for the types looked at so far.
+    growers: std.AutoHashMapUnmanaged(Node.Index, Grower) = .empty,
+    /// The file's calls of a method, by the method's name (`callsOf`).
+    method_calls: ?[]const MethodCall = null,
+    /// By method a type grows a list with: the functions that call it from
+    /// outside the type (`isOpen`).
+    callers: std.AutoHashMapUnmanaged(Node.Index, std.AutoHashMapUnmanaged(Node.Index, void)) = .empty,
 
     /// The list, map or reader a local's initializer points into:
     /// `&x.items[i]`, `x.items[a..]`, `try x.addOne(gpa)`, `x.getPtr(k)` or
@@ -279,7 +302,7 @@ const Rule = struct {
     /// return that to the caller, which the syntax cannot tell.
     fn helperInto(r: *Rule, fn_expr: Node.Index, on: Node.Index) Allocator.Error!?Into {
         const tree = r.tree;
-        const t = try r.lazyTypes();
+        const t = r.t;
         if (r.helper_names == null) r.helper_names = try r.helperNames();
         if (!r.helper_names.?.contains(tree.tokenSlice(tree.nodeData(fn_expr).node_and_token[1]))) return null;
         const method, const is_method = t.callee(fn_expr) orelse return null;
@@ -304,7 +327,7 @@ const Rule = struct {
     fn isReader(r: *Rule, place: Node.Index, depth: u8) Allocator.Error!bool {
         const tree = r.tree;
         if (depth > 4) return false;
-        if (tree.nodeTag(place) == .identifier) if ((try r.lazyTypes()).localInit(place)) |init| {
+        if (tree.nodeTag(place) == .identifier) if (r.t.localInit(place)) |init| {
             if (isFixed(tree, init)) return false;
             const made = if (tree.nodeTag(init) == .address_of) tree.nodeData(init).node else init;
             // `const in = &source.interface;`, or `&r` of a reader `r`.
@@ -319,7 +342,7 @@ const Rule = struct {
     /// name, and does not declare that type itself, as it would its own
     /// `Reader` whose `take` may keep what it returns.
     fn readerNamed(r: *Rule, place: Node.Index, words: []const []const u8) Allocator.Error!bool {
-        const t = try r.lazyTypes();
+        const t = r.t;
         if (t.typeOf(place, 0)) |of| if (t.containerOf(types.pointee(r.tree, of) orelse of, 0) != null) return false;
         return r.declaredAs(place, words);
     }
@@ -327,7 +350,7 @@ const Rule = struct {
     /// Whether the type the file shows for `place`, written or, for a
     /// local, made by its initializer, has one of `words` in its name.
     fn declaredAs(r: *Rule, place: Node.Index, words: []const []const u8) Allocator.Error!bool {
-        const t = try r.lazyTypes();
+        const t = r.t;
         const text = if (t.typeOf(place, 0)) |of|
             r.tree.getNodeSource(of)
         else if (r.tree.nodeTag(place) == .identifier)
@@ -344,9 +367,11 @@ const Rule = struct {
     /// points into `into`: reports the first call among `after` that can
     /// move it with a use of `name` after.
     fn across(r: *Rule, block: Node.Index, after: []const Node.Index, into: Into, name: []const u8) Allocator.Error!void {
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        for (after) |statement| try within(r.arena, r.tree, statement, &nodes);
-        for (nodes.items) |node| {
+        // A call after the last statement that names it reaches no use: a
+        // loop around the call that uses it would be in that statement.
+        const last = r.t.mentioning(after, name).last() orelse return;
+        var nodes = r.t.withinEach(after[0 .. last + 1], .no_defers);
+        while (nodes.next()) |node| {
             const move = try r.moves(node, into) orelse continue;
             if (try r.replaced(node, block, after, into)) continue;
             if (into.slot_left and try r.insertsOnlyToLeave(node)) continue;
@@ -364,7 +389,7 @@ const Rule = struct {
     /// `getOrPut` as well, whose new entry may take the last free slot.
     fn insertsOnlyToLeave(r: *Rule, call: Node.Index) Allocator.Error!bool {
         const tree = r.tree;
-        const parents = (try r.lazyTypes()).parents;
+        const parents = r.t.parents;
         var buffer: [1]Node.Index = undefined;
         const full = tree.fullCall(&buffer, call) orelse return false;
         if (!std.mem.startsWith(u8, tree.tokenSlice(tree.nodeData(full.ast.fn_expr).node_and_token[1]), "getOrPut")) return false;
@@ -423,9 +448,8 @@ const Rule = struct {
                 else => input,
             };
             const into = intoOf(tree, itemsOf(tree, sliced) orelse continue, .list);
-            var nodes: std.ArrayList(Node.Index) = .empty;
-            try within(r.arena, tree, full.ast.then_expr, &nodes);
-            for (nodes.items) |inner| {
+            var nodes = r.t.within(full.ast.then_expr, .no_defers);
+            while (nodes.next()) |inner| {
                 const move = try r.moves(inner, into) orelse continue;
                 if (try r.replaced(inner, node, &.{}, into)) continue;
                 // A pointer capture, `|*item|`, is a pointer kept as well.
@@ -447,7 +471,7 @@ const Rule = struct {
         const owner, const method = tree.nodeData(call.ast.fn_expr).node_and_token;
         const on = tree.getNodeSource(owner);
         if (into.kind == .list and into.holder.len > 0 and std.mem.eql(u8, on, into.holder)) {
-            const callee, const is_method = (try r.lazyTypes()).callee(call.ast.fn_expr) orelse return null;
+            const callee, const is_method = r.t.callee(call.ast.fn_expr) orelse return null;
             if (is_method != 1) return null;
             const grows = try r.growsField(callee, into.field, 1) orelse return null;
             return .{ .through = tree.getNodeSource(tree.fullCall(&buffer, grows).?.ast.fn_expr) };
@@ -484,7 +508,7 @@ const Rule = struct {
         const tree = r.tree;
         const self = receiver(tree, method) orelse return null;
         var values: std.ArrayList(Node.Index) = .empty;
-        try returned(r.arena, tree, method, &values);
+        try returned(r.arena, r.t, method, &values);
         var field: ?[]const u8 = null;
         for (values.items) |value| {
             const of = listFieldOf(tree, value, self) orelse return null;
@@ -492,8 +516,8 @@ const Rule = struct {
             field = of;
         }
         const name = field orelse return null;
-        const container = (try r.lazyTypes()).enclosingContainer(method) orelse return null;
-        return if (r.isListField(container, name)) name else null;
+        const container = r.t.enclosingContainer(method) orelse return null;
+        return if (r.listField(container, name) != null) name else null;
     }
 
     /// The call in `method`, a method of the file's own, that grows its
@@ -519,12 +543,11 @@ const Rule = struct {
     fn receiverCalls(r: *Rule, method: Node.Index) Allocator.Error!ReceiverCalls {
         const tree = r.tree;
         const self = receiver(tree, method) orelse return .{};
-        const t = try r.lazyTypes();
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try within(r.arena, tree, tree.nodeData(method).node_and_node[1], &nodes);
+        const t = r.t;
+        var nodes = r.t.within(tree.nodeData(method).node_and_node[1], .no_defers);
         var moving: std.ArrayList(ReceiverCalls.Moving) = .empty;
         var methods: std.ArrayList(Node.Index) = .empty;
-        for (nodes.items) |node| {
+        while (nodes.next()) |node| {
             var buffer: [1]Node.Index = undefined;
             const call = tree.fullCall(&buffer, node) orelse continue;
             if (tree.nodeTag(call.ast.fn_expr) != .field_access) continue;
@@ -550,7 +573,7 @@ const Rule = struct {
     /// after it, is missed.
     fn replaced(r: *Rule, call: Node.Index, scope: Node.Index, after: []const Node.Index, into: Into) Allocator.Error!bool {
         const tree = r.tree;
-        const parents = (try r.lazyTypes()).parents;
+        const parents = r.t.parents;
         const owner = into.owner;
         var child = call;
         while (parents[@backingInt(child)].unwrap()) |parent| : (child = parent) {
@@ -567,7 +590,7 @@ const Rule = struct {
     /// is watched for before it leaves.
     fn reached(r: *Rule, call: Node.Index, watch: Watch) Allocator.Error!bool {
         const tree = r.tree;
-        const parents = (try r.lazyTypes()).parents;
+        const parents = r.t.parents;
         var child = call;
         var up = parents[@backingInt(call)].unwrap();
         // Where a `break` or `continue` goes on from: the loop or block it
@@ -580,14 +603,14 @@ const Rule = struct {
         }) {
             // The end of the loop's body: the next turn.
             if (watch.loop and parent == watch.scope) return child == tree.fullFor(parent).?.ast.then_expr;
-            if (kept.isNested(tree.nodeTag(parent))) return false;
+            if (children.isNested(tree.nodeTag(parent))) return false;
             switch (tree.nodeTag(parent)) {
                 // The call is in the `return`: the function leaves (#279).
                 .fn_decl, .test_decl, .@"return" => return false,
                 .while_simple, .while_cont, .@"while", .for_simple, .@"for" => {
                     // The next turn of a loop around the call, declared
                     // after the pointer: it may read it again.
-                    if (!watch.loop and isBody(tree, parent, child) and uses(tree, parent, watch.name)) return true;
+                    if (!watch.loop and isBody(tree, parent, child) and uses(r.t, parent, watch.name)) return true;
                     continue;
                 },
                 else => {},
@@ -617,7 +640,7 @@ const Rule = struct {
         const tree = r.tree;
         for (statements) |next| {
             if (assigns(tree, next, watch.name)) return .{ .decided = false };
-            if (uses(tree, next, watch.name)) return .{ .decided = true };
+            if (uses(r.t, next, watch.name)) return .{ .decided = true };
             switch (tree.nodeTag(next)) {
                 .@"return" => return .{ .decided = false },
                 .@"break", .@"continue" => return r.afterJump(next, watch),
@@ -633,12 +656,12 @@ const Rule = struct {
     /// scope, or the loop or block the path goes on after.
     fn afterJump(r: *Rule, jump: Node.Index, watch: Watch) Allocator.Error!Following {
         const tree = r.tree;
-        const parents = (try r.lazyTypes()).parents;
+        const parents = r.t.parents;
         const target = jumpTarget(tree, parents, jump) orelse return .{ .decided = false };
         const again = tree.nodeTag(jump) == .@"continue";
         if (watch.loop and target == watch.scope) return .{ .decided = again };
         if (!inside(parents, target, watch.scope)) return .{ .decided = false };
-        if (again and !watch.loop and uses(tree, target, watch.name)) return .{ .decided = true };
+        if (again and !watch.loop and uses(r.t, target, watch.name)) return .{ .decided = true };
         return .{ .jump = target };
     }
 
@@ -648,16 +671,19 @@ const Rule = struct {
     /// grows that list (#189). Each is right alone; the pair is the bug.
     fn promised(r: *Rule, container: Node.Index, members: []const Node.Index) Allocator.Error!void {
         const tree = r.tree;
+        var growers_found = false;
         for (members) |member| {
             if (tree.nodeTag(member) != .fn_decl) continue;
             const doc = try docComment(r.arena, tree, member) orelse continue;
             if (!promisesToKeep(doc)) continue;
             var values: std.ArrayList(Node.Index) = .empty;
-            try returned(r.arena, tree, member, &values);
+            try returned(r.arena, r.t, member, &values);
             for (values.items) |value| {
-                const field = r.handsOut(members, member, value, 1) orelse continue;
-                if (!r.isListField(container, tree.tokenSlice(field))) continue;
-                const grows = try r.grower(members, field) orelse continue;
+                const field = r.handsOut(container, member, value, 1) orelse continue;
+                const declared = r.listField(container, tree.tokenSlice(field)) orelse continue;
+                if (!growers_found) try r.findGrowers(container, members);
+                growers_found = true;
+                const grows = r.growers.get(declared) orelse continue;
                 if (honest(doc, types.fnName(tree, grows.method))) continue;
                 if (!try r.isOpen(container, member, grows.method)) continue;
                 try r.addPromise(member, value, field, grows);
@@ -670,7 +696,7 @@ const Rule = struct {
     /// slice of or points into: `self.names.items`, `self.bytes.items[a..]`,
     /// `&self.nodes.items[i]`, or, `depth` times, a call to another method
     /// of the type that returns one (`self.spanOf(span)`).
-    fn handsOut(r: *Rule, members: []const Node.Index, method: Node.Index, value: Node.Index, depth: u8) ?Ast.TokenIndex {
+    fn handsOut(r: *Rule, container: Node.Index, method: Node.Index, value: Node.Index, depth: u8) ?Ast.TokenIndex {
         const tree = r.tree;
         const self = receiver(tree, method) orelse return null;
         var n = value;
@@ -685,43 +711,44 @@ const Rule = struct {
         if (tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
         const on, const name = tree.nodeData(call.ast.fn_expr).node_and_token;
         if (!isNamed(tree, on, self)) return null;
-        const helper = memberFnIn(tree, members, tree.tokenSlice(name)) orelse return null;
+        const helper = r.t.member(container, .function, tree.tokenSlice(name)) orelse return null;
         var values: std.ArrayList(Node.Index) = .empty;
-        returned(r.arena, tree, helper, &values) catch return null;
-        for (values.items) |inner| if (r.handsOut(members, helper, inner, depth - 1)) |field| return field;
+        returned(r.arena, r.t, helper, &values) catch return null;
+        for (values.items) |inner| if (r.handsOut(container, helper, inner, depth - 1)) |field| return field;
         return null;
     }
 
-    /// Whether the type declares `field` as an `ArrayList`.
-    fn isListField(r: *Rule, container: Node.Index, field: []const u8) bool {
+    /// The field `name` of the type, when it declares it an `ArrayList`.
+    fn listField(r: *Rule, container: Node.Index, name: []const u8) ?Node.Index {
         const tree = r.tree;
-        const of = types.fieldType(tree, container, field) orelse return false;
-        const text = tree.getNodeSource(of);
+        const field = r.t.member(container, .field, name) orelse return null;
+        const text = tree.getNodeSource(tree.fullContainerField(field).?.ast.type_expr.unwrap() orelse return null);
         const head = text[0 .. std.mem.findScalar(u8, text, '(') orelse text.len];
-        return std.mem.find(u8, head, "ArrayList") != null or std.mem.find(u8, head, "array_list") != null;
+        const is_list = std.mem.find(u8, head, "ArrayList") != null or std.mem.find(u8, head, "array_list") != null;
+        return if (is_list) field else null;
     }
 
-    /// The first method among `members` that calls a growing method on
-    /// its receiver's `field`: `self.bytes.appendSlice(...)`.
-    fn grower(r: *Rule, members: []const Node.Index, field: Ast.TokenIndex) Allocator.Error!?Grower {
+    /// Notes in `growers`, for each field of the type, the first method
+    /// among `members` that calls a growing method on its receiver's
+    /// field: `self.bytes.appendSlice(...)`.
+    fn findGrowers(r: *Rule, container: Node.Index, members: []const Node.Index) Allocator.Error!void {
         const tree = r.tree;
-        const name = tree.tokenSlice(field);
         for (members) |member| {
             if (tree.nodeTag(member) != .fn_decl) continue;
             const self = receiver(tree, member) orelse continue;
-            var nodes: std.ArrayList(Node.Index) = .empty;
-            try within(r.arena, tree, tree.nodeData(member).node_and_node[1], &nodes);
-            for (nodes.items) |node| {
+            var nodes = r.t.within(tree.nodeData(member).node_and_node[1], .no_defers);
+            while (nodes.next()) |node| {
                 var buffer: [1]Node.Index = undefined;
                 const call = tree.fullCall(&buffer, node) orelse continue;
                 if (tree.nodeTag(call.ast.fn_expr) != .field_access) continue;
                 const owner, const method = tree.nodeData(call.ast.fn_expr).node_and_token;
                 if (!in(tree.tokenSlice(method), &list_moves)) continue;
                 const of = fieldOf(tree, owner, self) orelse continue;
-                if (std.mem.eql(u8, tree.tokenSlice(of), name)) return .{ .method = member, .call = node };
+                const field = r.t.member(container, .field, tree.tokenSlice(of)) orelse continue;
+                const entry = try r.growers.getOrPut(r.arena, field);
+                if (!entry.found_existing) entry.value_ptr.* = .{ .method = member, .call = node };
             }
         }
-        return null;
     }
 
     /// Whether whoever holds what `getter` returns can grow the list with
@@ -734,34 +761,48 @@ const Rule = struct {
         const tree = r.tree;
         var buffer: [1]Node.Index = undefined;
         if (tree.fullFnProto(&buffer, tree.nodeData(grower_fn).node_and_node[0]).?.visib_token != null) return true;
-        const parents = (try r.lazyTypes()).parents;
-        for (0..tree.nodes.len) |i| {
-            const node: Node.Index = @fromBackingInt(@intCast(i));
-            if (!try r.callsOn(node, types.fnName(tree, grower_fn), container) or inside(parents, node, container)) continue;
-            const caller = enclosingFn(tree, parents, node) orelse continue;
-            var nodes: std.ArrayList(Node.Index) = .empty;
-            const body = switch (tree.nodeTag(caller)) {
-                .test_decl => tree.nodeData(caller).opt_token_and_node[1],
-                else => tree.nodeData(caller).node_and_node[1],
-            };
-            try within(r.arena, tree, body, &nodes);
-            for (nodes.items) |n| if (try r.callsOn(n, types.fnName(tree, getter), container)) return true;
+        const entry = try r.callers.getOrPut(r.arena, grower_fn);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = .empty;
+            for (try r.callsOf(types.fnName(tree, grower_fn))) |call| {
+                if (!r.isOn(call, container) or inside(r.t.parents, call.node, container)) continue;
+                try entry.value_ptr.put(r.arena, r.t.bodyAround(call.node) orelse continue, {});
+            }
+        }
+        if (entry.value_ptr.count() == 0) return false;
+        for (try r.callsOf(types.fnName(tree, getter))) |call| {
+            const body = r.t.bodyAround(call.node) orelse continue;
+            if (entry.value_ptr.contains(body) and r.isOn(call, container) and runsIn(r.t, call.node, body)) return true;
         }
         return false;
     }
 
-    /// Whether `node` calls a method named `name`, on a value the file does
-    /// not show the type of, or shows is `container`.
-    fn callsOn(r: *Rule, node: Node.Index, name: []const u8, container: Node.Index) Allocator.Error!bool {
+    /// The file's calls of a method named `name`, `x.name(...)`.
+    fn callsOf(r: *Rule, name: []const u8) Allocator.Error![]const MethodCall {
         const tree = r.tree;
-        var buffer: [1]Node.Index = undefined;
-        const call = tree.fullCall(&buffer, node) orelse return false;
-        if (tree.nodeTag(call.ast.fn_expr) != .field_access) return false;
-        const on, const method = tree.nodeData(call.ast.fn_expr).node_and_token;
-        if (!std.mem.eql(u8, tree.tokenSlice(method), name)) return false;
-        const t = try r.lazyTypes();
-        const of = t.typeOf(on, 0) orelse return true;
-        const named = t.containerOf(types.pointee(tree, of) orelse of, 0) orelse return true;
+        if (r.method_calls == null) {
+            var calls: std.ArrayList(MethodCall) = .empty;
+            for (0..tree.nodes.len) |i| {
+                const node: Node.Index = @fromBackingInt(@intCast(i));
+                var buffer: [1]Node.Index = undefined;
+                const call = tree.fullCall(&buffer, node) orelse continue;
+                if (tree.nodeTag(call.ast.fn_expr) != .field_access) continue;
+                const on, const method = tree.nodeData(call.ast.fn_expr).node_and_token;
+                try calls.append(r.arena, .{ .name = tree.tokenSlice(method), .on = on, .node = node });
+            }
+            std.mem.sortUnstable(MethodCall, calls.items, {}, MethodCall.before);
+            r.method_calls = calls.items;
+        }
+        const from, const end = std.sort.equalRange(MethodCall, r.method_calls.?, name, MethodCall.order);
+        return r.method_calls.?[from..end];
+    }
+
+    /// Whether `call` is on a value the file does not show the type of, or
+    /// shows is `container`.
+    fn isOn(r: *Rule, call: MethodCall, container: Node.Index) bool {
+        const t = r.t;
+        const of = t.typeOf(call.on, 0) orelse return true;
+        const named = t.containerOf(types.pointee(r.tree, of) orelse of, 0) orelse return true;
         return named == container;
     }
 
@@ -925,10 +966,10 @@ fn honest(doc: []const u8, grower: []const u8) bool {
 
 /// The values `fn_decl` can return: each `return`'s operand, through a
 /// `try`, parentheses and the branches of an `if` or `switch`.
-fn returned(arena: Allocator, tree: *const Ast, fn_decl: Node.Index, out: *std.ArrayList(Node.Index)) Allocator.Error!void {
-    var nodes: std.ArrayList(Node.Index) = .empty;
-    try within(arena, tree, tree.nodeData(fn_decl).node_and_node[1], &nodes);
-    for (nodes.items) |node| {
+fn returned(arena: Allocator, t: types.Types, fn_decl: Node.Index, out: *std.ArrayList(Node.Index)) Allocator.Error!void {
+    const tree = t.tree;
+    var nodes = t.within(tree.nodeData(fn_decl).node_and_node[1], .no_defers);
+    while (nodes.next()) |node| {
         if (tree.nodeTag(node) != .@"return") continue;
         try branches(arena, tree, tree.nodeData(node).opt_node.unwrap() orelse continue, out);
     }
@@ -965,24 +1006,16 @@ fn fieldOf(tree: *const Ast, node: Node.Index, self: []const u8) ?Ast.TokenIndex
     return if (isNamed(tree, on, self)) field else null;
 }
 
-/// The function `name` among `members`.
-fn memberFnIn(tree: *const Ast, members: []const Node.Index, name: []const u8) ?Node.Index {
-    for (members) |member| {
-        if (tree.nodeTag(member) == .fn_decl and std.mem.eql(u8, types.fnName(tree, member), name)) return member;
+/// Whether `node`, in `body`, runs where it is written: not in a `defer`,
+/// nor in a type declared there.
+fn runsIn(t: types.Types, node: Node.Index, body: Node.Index) bool {
+    var up: ?Node.Index = node;
+    while (up) |n| : (up = t.parents[@backingInt(n)].unwrap()) {
+        if (n == body) return true;
+        const tag = t.tree.nodeTag(n);
+        if (children.isNested(tag) or tag == .@"defer" or tag == .@"errdefer") return false;
     }
-    return null;
-}
-
-/// The function or test `node` is in.
-fn enclosingFn(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.Index) ?Node.Index {
-    var up = parents[@backingInt(node)].unwrap();
-    while (up) |parent| : (up = parents[@backingInt(parent)].unwrap()) {
-        switch (tree.nodeTag(parent)) {
-            .fn_decl, .test_decl => return parent,
-            else => {},
-        }
-    }
-    return null;
+    return false;
 }
 
 fn isNamed(tree: *const Ast, node: Node.Index, name: []const u8) bool {
@@ -1018,12 +1051,12 @@ pub fn isBody(tree: *const Ast, loop: Node.Index, child: Node.Index) bool {
 
 /// Whether `node` reads `name`: as a name, not a field's, and not for a
 /// copy read out of it (`.len`, `.found_existing`, `.index`).
-fn uses(tree: *const Ast, node: Node.Index, name: []const u8) bool {
+fn uses(t: types.Types, node: Node.Index, name: []const u8) bool {
     if (name.len == 0) return false;
+    const tree = t.tree;
     const last = tree.lastToken(node);
-    var token = tree.firstToken(node);
-    while (token <= last) : (token += 1) {
-        if (tree.tokenTag(token) != .identifier or !std.mem.eql(u8, tree.tokenSlice(token), name)) continue;
+    for (t.mentionsIn(node, name)) |word| {
+        const token = word.token;
         if (token > 0 and tree.tokenTag(token - 1) == .period) continue;
         if (token + 2 <= last and tree.tokenTag(token + 1) == .period) {
             const field = tree.tokenSlice(token + 2);
@@ -1058,7 +1091,7 @@ pub fn jumpTarget(tree: *const Ast, parents: []const Node.OptionalIndex, node: N
     const label = if (tree.nodeData(node).opt_token_and_opt_node[0].unwrap()) |token| tree.tokenSlice(token) else null;
     var up = parents[@backingInt(node)].unwrap();
     while (up) |parent| : (up = parents[@backingInt(parent)].unwrap()) {
-        if (kept.isNested(tree.nodeTag(parent))) return null;
+        if (children.isNested(tree.nodeTag(parent))) return null;
         const loop_label: ?Ast.TokenIndex = if (tree.fullWhile(parent)) |full|
             full.label_token
         else if (tree.fullFor(parent)) |full|
@@ -1086,20 +1119,6 @@ pub fn inside(parents: []const Node.OptionalIndex, node: Node.Index, scope: Node
     return false;
 }
 
-/// Appends `node` and every node under it, but not what nested functions
-/// and types hold, or what a `defer` or `errdefer` runs.
-fn within(arena: Allocator, tree: *const Ast, node: Node.Index, out: *std.ArrayList(Node.Index)) Allocator.Error!void {
-    if (kept.isNested(tree.nodeTag(node))) return;
-    switch (tree.nodeTag(node)) {
-        .@"defer", .@"errdefer" => return,
-        else => {},
-    }
-    try out.append(arena, node);
-    var nodes: std.ArrayList(Node.Index) = .empty;
-    try children.append(arena, tree, node, &nodes);
-    for (nodes.items) |child| try within(arena, tree, child, out);
-}
-
 /// Runs the rule over `source` and compares one line per finding,
 /// `line:col call moved pointer`, in source order.
 fn expectGrow(source: [:0]const u8, expected: []const u8) !void {
@@ -1110,7 +1129,7 @@ fn expectGrow(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;

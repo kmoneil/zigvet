@@ -49,11 +49,11 @@ const types = @import("types.zig");
 
 /// Appends a finding for every `capacity()` of a std hash map tested as
 /// room for items. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     // Few files insert assuming capacity: look before reading a node.
     if (std.mem.find(u8, tree.source, "AssumeCapacity") == null) return;
     if (std.mem.find(u8, tree.source, ".capacity()") == null) return;
-    const t: types.Types = try .init(arena, tree);
     var calls: std.ArrayList(Call) = .empty;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
@@ -62,7 +62,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
     for (calls.items) |call| {
         if (!std.mem.eql(u8, call.method, "capacity") or call.params != 0) continue;
         if (!tested(t, call.node)) continue;
-        const insert = fills(tree, t.parents, calls.items, call) orelse continue;
+        const insert = fills(t, calls.items, call) orelse continue;
         try findings.append(arena, .{
             .offset = tree.tokenStart(tree.firstToken(call.node)),
             .hint = hint,
@@ -220,8 +220,9 @@ fn converts(tree: *const Ast, node: Node.Index) bool {
 /// when the function around it grows the same map or inserts into it with
 /// a call that assumes room, a `...AssumeCapacity` insert into that map,
 /// the function's first, else the file's.
-fn fills(tree: *const Ast, parents: []const Node.OptionalIndex, calls: []const Call, capacity: Call) ?[]const u8 {
-    const body = bodyAround(tree, parents, capacity.node) orelse return null;
+fn fills(t: types.Types, calls: []const Call, capacity: Call) ?[]const u8 {
+    const tree = t.tree;
+    const body = t.bodyAround(capacity.node) orelse return null;
     const first = tree.firstToken(body);
     const last = tree.lastToken(body);
     var grows = false;
@@ -250,19 +251,6 @@ fn assumesRoom(method: []const u8) bool {
     return false;
 }
 
-/// The body of the function or test around `node`.
-fn bodyAround(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.Index) ?Node.Index {
-    var up = parents[@backingInt(node)].unwrap();
-    while (up) |parent| : (up = parents[@backingInt(parent)].unwrap()) {
-        switch (tree.nodeTag(parent)) {
-            .fn_decl => return tree.nodeData(parent).node_and_node[1],
-            .test_decl => return tree.nodeData(parent).opt_token_and_node[1],
-            else => {},
-        }
-    }
-    return null;
-}
-
 /// Runs the rule over `source` and compares one line per finding,
 /// `line:col map insert`, in source order.
 fn expectBuckets(source: [:0]const u8, expected: []const u8) !void {
@@ -273,7 +261,7 @@ fn expectBuckets(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {
@@ -336,7 +324,7 @@ test "the message and the hint" {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

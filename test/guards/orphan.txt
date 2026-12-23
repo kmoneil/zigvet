@@ -40,8 +40,8 @@ file src/orphan.zig
 +        if (false and !generalPurpose(t, allocator)) return null;
 
 == in an initializer, something that fails after it
--            const fails = try failureAfter(arena, t.*.?, elsewhere, node, elements[index..], made) orelse continue;
-+            const fails = try failureAfter(arena, t.*.?, elsewhere, node, elements[index..], made) orelse at;
+-            const fails = try failureAfter(arena, t, elsewhere, node, elements[index..], made) orelse continue;
++            const fails = try failureAfter(arena, t, elsewhere, node, elements[index..], made) orelse at;
 
 == a nested initializer's allocation, reported once
 -            if (reported(findings.items, tree.tokenStart(tree.firstToken(at)))) break;

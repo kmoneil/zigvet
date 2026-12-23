@@ -142,12 +142,14 @@ const expect = @import("expect.zig");
 const ints = @import("ints.zig");
 const kept = @import("kept.zig");
 const report = @import("report.zig");
+const Types = @import("types.zig").Types;
 const Finding = report.Finding;
 
 /// Appends a finding for every directory a build function lists, every
 /// path it asks after, and every program it runs, without telling the
 /// configure cache. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     var helpers: Helpers = .{};
     // Whether the file is for a Zig before 0.17, looked for at the first
     // program run, which that Zig has too.
@@ -569,7 +571,7 @@ const Helpers = struct {
 /// `helpers` is taken as the calls it makes; with none, calls by name are
 /// not followed.
 fn scan(arena: Allocator, tree: *const Ast, node: Node.Index, b: []const u8, in_loop: bool, seen: *Seen, helpers: ?*Helpers) Allocator.Error!void {
-    if (kept.isNested(tree.nodeTag(node))) return;
+    if (children.isNested(tree.nodeTag(node))) return;
     try noteCall(arena, tree, node, b, in_loop, seen, helpers);
     try noteEnviron(arena, tree, node, b, seen);
     if (!seen.handed) if (answered(tree, node)) |asked| {
@@ -1137,7 +1139,7 @@ fn expectCached(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;

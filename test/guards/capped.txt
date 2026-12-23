@@ -4,8 +4,8 @@
 file src/capped.zig
 
 == not at comptime, nor in @TypeOf
--        if (atComptime(t.?, node)) continue;
-+        if (false and atComptime(t.?, node)) continue;
+-        if (atComptime(t, node)) continue;
++        if (false and atComptime(t, node)) continue;
 
 == comptime, @TypeOf, @Int, @Type and @Vector by name
 -                for (builtins) |builtin| if (std.mem.eql(u8, name, builtin)) return true;

@@ -20,8 +20,8 @@ file src/unclosed.zig
 +            return true;
 
 == closed or handed on after it
--            if (try settled(arena, tree, parents, nodes.items, name)) continue;
-+            if (false and try settled(arena, tree, parents, nodes.items, name)) continue;
+-            if (try settled(arena, t, nodes, name)) continue;
++            if (false and try settled(arena, t, nodes, name)) continue;
 
 == a close or a lock on the handle itself
 -        if (kind == .handle and (isRelease(field) or isOneOf(field, &lockers))) return .{ .ends = .closed };

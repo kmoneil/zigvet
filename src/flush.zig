@@ -54,7 +54,6 @@ const Allocator = std.mem.Allocator;
 
 const children = @import("children.zig");
 const expect = @import("expect.zig");
-const kept = @import("kept.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const types = @import("types.zig");
@@ -63,16 +62,16 @@ const unlock = @import("unlock.zig");
 /// Appends a finding for every buffered writer written to and never
 /// flushed or handed on, and for each `return` that leaves one unflushed
 /// which another way out flushes. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var parents: []const Node.OptionalIndex = &.{};
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     for (0..tree.nodes.len) |i| {
         var buffer: [2]Node.Index = undefined;
         const statements = tree.blockStatements(&buffer, @fromBackingInt(@intCast(i))) orelse continue;
-        var block: Block = .{ .arena = arena, .tree = tree, .statements = statements };
+        var block: Block = .{ .arena = arena, .tree = tree, .types = t, .statements = statements };
         try block.declared();
         if (block.writers.items.len == 0) continue;
         try block.read();
-        try block.report(findings, &parents);
+        try block.report(findings, t.parents);
     }
 }
 
@@ -152,14 +151,12 @@ const walked_writers = 16;
 const Block = struct {
     arena: Allocator,
     tree: *const Ast,
+    types: types.Types,
     statements: []const Node.Index,
     writers: std.ArrayList(Made) = .empty,
-    /// Every node of the statements after the first writer, in source
-    /// order, `defer`s included, but not nested functions and types.
-    nodes: std.ArrayList(Node.Index) = .empty,
     /// The names the writers go by, sorted.
     names: std.ArrayList(Named) = .empty,
-    /// Whether a `return` is among `nodes`.
+    /// Whether a `return` is in the statements after the first writer.
     returns: bool = false,
 
     /// Gathers the writers the block's own statements declare.
@@ -183,14 +180,15 @@ const Block = struct {
     /// writer what is done with it.
     fn read(b: *Block) Allocator.Error!void {
         const tree = b.tree;
-        for (b.statements[b.writers.items[0].at + 1 ..]) |statement| try within(b.arena, tree, statement, &b.nodes);
+        const nodes = b.types.withinEach(b.statements[b.writers.items[0].at + 1 ..], .and_defers);
         for (b.writers.items, 0..) |made, k| {
             try b.names.append(b.arena, .{ .name = made.name, .token = made.token, .writer = @intCast(k), .alias = false });
         }
         std.mem.sortUnstable(Named, b.names.items, {}, Named.before);
         const own = b.names.items.len;
         // `const w = &fw.interface;`: the writer by another name.
-        for (b.nodes.items) |node| {
+        var aliases = nodes;
+        while (aliases.next()) |node| {
             const alias = tree.fullVarDecl(node) orelse continue;
             const of = interfacePointer(tree, alias.ast.init_node.unwrap() orelse continue) orelse continue;
             const named = Named.find(b.names.items[0..own], tree.tokenSlice(tree.nodeMainToken(of)), tree.nodeMainToken(of)) orelse continue;
@@ -201,7 +199,8 @@ const Block = struct {
         // one inside another is still inside it when it ends.
         var first: Ast.TokenIndex = 1;
         var last: Ast.TokenIndex = 0;
-        for (b.nodes.items) |node| {
+        var uses = nodes;
+        while (uses.next()) |node| {
             const main = tree.nodeMainToken(node);
             switch (tree.nodeTag(node)) {
                 .@"return" => b.returns = true,
@@ -293,7 +292,7 @@ const Block = struct {
     /// nothing flushes or hands on, and each `return` that leaves one
     /// unflushed which the function flushes by hand elsewhere, and in no
     /// `defer` (#424).
-    fn report(b: *Block, findings: *std.ArrayList(Finding), parents: *[]const Node.OptionalIndex) Allocator.Error!void {
+    fn report(b: *Block, findings: *std.ArrayList(Finding), parents: []const Node.OptionalIndex) Allocator.Error!void {
         var walked: usize = 0;
         for (b.writers.items, 0..) |made, k| {
             if (!made.written) continue;
@@ -364,7 +363,7 @@ const Ways = struct {
     fn after(w: *Ways, node: Node.Index, before: Path, handling: Handling) Allocator.Error!Path {
         const tree = w.tree;
         const tag = tree.nodeTag(node);
-        if (kept.isNested(tag) or tag == .@"defer" or tag == .@"errdefer") return before;
+        if (children.isNested(tag) or tag == .@"defer" or tag == .@"errdefer") return before;
         var here = before;
         const token = tree.nodeMainToken(node);
         switch (use(tree, node, w.writer.name, w.writer.aliases)) {
@@ -402,17 +401,15 @@ const Ways = struct {
 
     /// Appends a finding for each `return` among `later`, the statements
     /// after the writer is made, that leaves it unflushed, but one of an
-    /// error. `flushed` is the flush another way out has. `parents` is
-    /// made at the first such `return`.
-    fn report(w: *Ways, findings: *std.ArrayList(Finding), parents: *[]const Node.OptionalIndex, later: []const Node.Index, flushed: Node.Index) Allocator.Error!void {
+    /// error. `flushed` is the flush another way out has.
+    fn report(w: *Ways, findings: *std.ArrayList(Finding), parents: []const Node.OptionalIndex, later: []const Node.Index, flushed: Node.Index) Allocator.Error!void {
         const tree = w.tree;
         var state: Path = .{};
         for (later) |statement| state = try w.after(statement, state, .{});
         if (w.unflushed.items.len == 0) return;
-        if (parents.len == 0) parents.* = try types.parentsOf(w.arena, tree);
         const flush_source = tree.getNodeSource(flushed);
         for (w.unflushed.items) |node| {
-            if (unlock.returnsError(tree, parents.*, node)) continue;
+            if (unlock.returnsError(tree, parents, node)) continue;
             try findings.append(w.arena, .{
                 .offset = tree.tokenStart(tree.nodeMainToken(node)),
                 .hint = try w.arena.print("flush before this `return` too, or once for every way out in a `defer` right after the writer is made: `defer {s} catch {{}};`", .{flush_source}),
@@ -572,16 +569,6 @@ fn isNamed(tree: *const Ast, node: Node.Index, name: []const u8) bool {
     return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
 }
 
-/// Appends `node` and every node under it, `defer`s included, but not what
-/// nested functions and types hold.
-fn within(arena: Allocator, tree: *const Ast, node: Node.Index, out: *std.ArrayList(Node.Index)) Allocator.Error!void {
-    if (kept.isNested(tree.nodeTag(node))) return;
-    try out.append(arena, node);
-    var nodes: std.ArrayList(Node.Index) = .empty;
-    try children.append(arena, tree, node, &nodes);
-    for (nodes.items) |child| try within(arena, tree, child, out);
-}
-
 /// Runs the rule over `source` and compares one line per finding,
 /// `line:col writer buffer`, in source order.
 fn expectFlush(source: [:0]const u8, expected: []const u8) !void {
@@ -592,7 +579,7 @@ fn expectFlush(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;

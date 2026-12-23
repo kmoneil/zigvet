@@ -17,13 +17,13 @@ file src/shallow.zig
 
 == a release that names the box, after the fill and before the failure
 -        if (releases(tree, statement, box.name)) return null;
--        if (try kept.failure(arena, tree, parents, statement, tree.firstToken(statement) - 1)) |point| return .{ point, at };
+-        if (kept.failure(t, statement, tree.firstToken(statement) - 1)) |point| return .{ point, at };
 +        if (false and releases(tree, statement, box.name)) return null;
-+        if (try kept.failure(arena, tree, parents, statement, tree.firstToken(statement) - 1)) |point| return .{ point, at };
++        if (kept.failure(t, statement, tree.firstToken(statement) - 1)) |point| return .{ point, at };
 
 == a failure in a test ends the test
--            if (unlock.inTest(tree, parents.?, statement)) continue;
-+            if (false and unlock.inTest(tree, parents.?, statement)) continue;
+-            if (unlock.inTest(tree, t.parents, statement)) continue;
++            if (false and unlock.inTest(tree, t.parents, statement)) continue;
 
 == the hint moves up only a release that names the box
 -        if (!releases(tree, statement, box.name)) continue;

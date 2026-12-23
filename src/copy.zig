@@ -46,17 +46,16 @@ const types = @import("types.zig");
 
 /// Appends a finding for every interface field copied out of the struct
 /// its methods find from its address. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var t: ?types.Types = null;
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     for (tree.nodes.items(.tag), 0..) |tag, i| {
         if (tag != .field_access) continue;
         const node: Node.Index = @fromBackingInt(@intCast(i));
         const parent, const field_token = tree.nodeData(node).node_and_token;
         const field = tree.tokenSlice(field_token);
         if (!isInterfaceName(field)) continue;
-        if (t == null) t = try .init(arena, tree);
-        if (!copied(t.?, node)) continue;
-        if (!holdsByValue(t.?, parent, field)) continue;
+        if (!copied(t, node)) continue;
+        if (!holdsByValue(t, parent, field)) continue;
         try findings.append(arena, .{
             .offset = tree.tokenStart(tree.firstToken(node)),
             .hint = try arena.print("take a pointer instead: `&{s}`", .{tree.getNodeSource(node)}),
@@ -179,7 +178,7 @@ fn expectCopy(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;

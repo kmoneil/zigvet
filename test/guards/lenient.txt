@@ -4,8 +4,8 @@
 file src/lenient.zig
 
 == a Content-Length or a chunk size only: text, an if, a prong, a name or a function that says it
--        const field = try fieldOf(arena, t.?, node, text, call.ast.params[2], function, signed) orelse continue;
-+        const field = try fieldOf(arena, t.?, node, text, call.ast.params[2], function, signed) orelse Field.content_length;
+-        const field = try fieldOf(arena, t, node, text, call.ast.params[2], function, signed) orelse continue;
++        const field = try fieldOf(arena, t, node, text, call.ast.params[2], function, signed) orelse Field.content_length;
 
 == a chunk size in base 16 alone
 -    if (base16(t.tree, base) and try reads(arena, t, call, text, function, .chunk_size)) return .chunk_size;

@@ -85,23 +85,22 @@ const unrun = @import("unrun.zig");
 /// that can fail. Everything is allocated with `arena`. `elsewhere`, when
 /// the run checks other files with this one, says which of their
 /// functions take an argument whatever happens.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding), elsewhere: ?Elsewhere) Allocator.Error!void {
-    var t: ?Types = null;
-    try inArguments(arena, tree, &t, elsewhere, findings);
-    try inInitializers(arena, tree, &t, elsewhere, findings);
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding), elsewhere: ?Elsewhere) Allocator.Error!void {
+    try inArguments(arena, t, elsewhere, findings);
+    try inInitializers(arena, t, elsewhere, findings);
 }
 
 /// Appends a finding for each thing made as an argument of a call that
 /// can fail.
-fn inArguments(arena: Allocator, tree: *const Ast, t: *?Types, elsewhere: ?Elsewhere, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+fn inArguments(arena: Allocator, t: Types, elsewhere: ?Elsewhere, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, node) orelse continue;
         for (call.ast.params, 0..) |param, index| {
             const made = making(tree, param) orelse continue;
-            if (t.* == null) t.* = try .init(arena, tree);
-            if (!try orphaned(arena, t.*.?, elsewhere, node, call, index, made)) continue;
+            if (!try orphaned(arena, t, elsewhere, node, call, index, made)) continue;
             try findings.append(arena, .{
                 .offset = tree.tokenStart(tree.firstToken(param)),
                 .hint = hint,
@@ -116,15 +115,15 @@ fn inArguments(arena: Allocator, tree: *const Ast, t: *?Types, elsewhere: ?Elsew
 
 /// Appends a finding for the first thing made in each initializer that a
 /// failure after it leaves with nothing to release it.
-fn inInitializers(arena: Allocator, tree: *const Ast, t: *?Types, elsewhere: ?Elsewhere, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+fn inInitializers(arena: Allocator, t: Types, elsewhere: ?Elsewhere, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [2]Node.Index = undefined;
         const elements = elementsOf(tree, &buffer, node) orelse continue;
         for (elements, 0..) |element, index| {
             const at, const made = holding(tree, element, 0) orelse continue;
-            if (t.* == null) t.* = try .init(arena, tree);
-            const fails = try failureAfter(arena, t.*.?, elsewhere, node, elements[index..], made) orelse continue;
+            const fails = try failureAfter(arena, t, elsewhere, node, elements[index..], made) orelse continue;
             // An initializer inside this one may have reported it already.
             if (reported(findings.items, tree.tokenStart(tree.firstToken(at)))) break;
             try findings.append(arena, .{
@@ -663,7 +662,7 @@ fn expectOrphans(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings, null);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings, null);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {
@@ -824,7 +823,7 @@ fn expectOrphansAcross(sources: []const [2][:0]const u8, expected: []const u8) !
     defer out.deinit();
     for (sources, trees, 0..) |file, *tree, f| {
         var findings: std.ArrayList(Finding) = .empty;
-        try check(arena, tree, &findings, .{ .takers = taking, .resolver = &resolver, .file = f });
+        try check(arena, try .init(arena, tree), &findings, .{ .takers = taking, .resolver = &resolver, .file = f });
         std.mem.sort(Finding, findings.items, {}, struct {
             fn before(_: void, a: Finding, b: Finding) bool {
                 return a.offset < b.offset;

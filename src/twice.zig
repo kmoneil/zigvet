@@ -89,7 +89,6 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
-const children = @import("children.zig");
 const expect = @import("expect.zig");
 const grow = @import("grow.zig");
 const kept = @import("kept.zig");
@@ -104,8 +103,9 @@ const unrun = @import("unrun.zig");
 /// wherever its block is then left. Everything is allocated with `arena`.
 /// `elsewhere`, when the run checks other files with this one, says what
 /// their functions do and how this file's names reach them.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding), elsewhere: ?Elsewhere) Allocator.Error!void {
-    var parents: []const Node.OptionalIndex = &.{};
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding), elsewhere: ?Elsewhere) Allocator.Error!void {
+    const tree = t.tree;
+    const parents = t.parents;
     for (tree.nodes.items(.tag), 0..) |tag, i| {
         const plain = switch (tag) {
             .@"errdefer" => false,
@@ -123,8 +123,6 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         var call_buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&call_buffer, deferred) orelse continue;
         if (!releases(tree, call.ast.fn_expr)) continue;
-        if (parents.len == 0) parents = try types.parentsOf(arena, tree);
-        const t: types.Types = .{ .tree = tree, .parents = parents };
         // A failure ends a test, but a plain defer runs when it passes too.
         if (!plain and inTest(tree, parents, defer_node)) continue;
         if (try safeTwice(arena, t, call.ast.fn_expr, elsewhere)) continue;
@@ -170,13 +168,11 @@ const Deferred = struct {
     fn byHand(d: Deferred, findings: *std.ArrayList(Finding)) Allocator.Error!void {
         const tree = d.t.tree;
         const parents = d.t.parents;
-        const text = try squeeze(d.arena, tree.getNodeSource(d.call));
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try within(d.arena, tree, d.block, &nodes);
-        for (nodes.items) |node| {
-            if (tree.nodeMainToken(node) <= tree.nodeMainToken(d.node)) continue;
+        var nodes = d.t.within(d.block, .no_defers);
+        nodes.skip(d.node);
+        while (nodes.next()) |node| {
+            if (tree.nodeTag(node) != tree.nodeTag(d.call) or !sameTokens(tree, node, d.call)) continue;
             if (!isStatement(tree, parents, node)) continue;
-            if (!std.mem.eql(u8, try squeeze(d.arena, tree.getNodeSource(node)), text)) continue;
             if (onlyWhenEmpty(tree, parents, node, d.block, d.handed)) continue;
             const fails = try d.runsToo(node) orelse continue;
             try findings.append(d.arena, .{
@@ -192,8 +188,8 @@ const Deferred = struct {
     /// call by hand: for an errdefer, what fails after it, as the message
     /// says it; for a defer, which needs no failure, nothing.
     fn runsToo(d: Deferred, statement: Node.Index) Allocator.Error!?[]const u8 {
-        if (d.plain) return if (try leftReleased(d.arena, d.t, statement, d.block, d.handed)) "" else null;
-        const point = try failsAfter(d.arena, d.t.tree, d.t.parents, statement, d.block, d.handed) orelse return null;
+        if (d.plain) return if (leftReleased(d.t, statement, d.block, d.handed)) "" else null;
+        const point = failsAfter(d.t, statement, d.block, d.handed) orelse return null;
         return try what(d.arena, d.t, point);
     }
 };
@@ -525,37 +521,43 @@ fn inTest(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.Inde
     return false;
 }
 
-/// `text` without whitespace, so `gpa.free( x )` and `gpa.free(x)` match.
-fn squeeze(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    for (text) |c| if (!std.ascii.isWhitespace(c)) try out.append(arena, c);
-    return out.items;
+/// Whether `a` and `b` are written with the same tokens, however they are
+/// spaced: `gpa.free( x )` and `gpa.free(x)`. From the last one back,
+/// since two calls of one function differ at the end.
+fn sameTokens(tree: *const Ast, a: Node.Index, b: Node.Index) bool {
+    const of_a = tree.lastToken(a) + 1 - tree.firstToken(a);
+    if (of_a != tree.lastToken(b) + 1 - tree.firstToken(b)) return false;
+    for (0..of_a) |back| {
+        const in_a: Ast.TokenIndex = @intCast(tree.lastToken(a) - back);
+        const in_b: Ast.TokenIndex = @intCast(tree.lastToken(b) - back);
+        if (tree.tokenTag(in_a) != tree.tokenTag(in_b) or !std.mem.eql(u8, tree.tokenSlice(in_a), tree.tokenSlice(in_b))) return false;
+    }
+    return true;
 }
 
 /// Whether `node` is a statement of a block.
 fn isStatement(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.Index) bool {
     const parent = parents[@backingInt(node)].unwrap() orelse return false;
     var buffer: [2]Node.Index = undefined;
-    const statements = tree.blockStatements(&buffer, parent) orelse {
-        // The body of an `if` or a loop with no block: `if (bad) gpa.free(x);`.
-        return switch (tree.nodeTag(parent)) {
-            .if_simple, .@"if" => tree.fullIf(parent).?.ast.then_expr == node,
-            else => false,
-        };
+    if (tree.blockStatements(&buffer, parent) != null) return true;
+    // The body of an `if` with no block: `if (bad) gpa.free(x);`.
+    return switch (tree.nodeTag(parent)) {
+        .if_simple, .@"if" => tree.fullIf(parent).?.ast.then_expr == node,
+        else => false,
     };
-    return std.mem.findScalar(Node.Index, statements, node) != null;
 }
 
 /// The first thing after `statement`, on its path, before `block` ends,
 /// that makes the function fail. Null if the path leaves another way
 /// first, or a statement between assigns to one of `handed`, the names the
 /// call is handed.
-pub fn failsAfter(arena: Allocator, tree: *const Ast, parents: []const Node.OptionalIndex, statement: Node.Index, block: Node.Index, handed: []const Node.Index) Allocator.Error!?Node.Index {
+pub fn failsAfter(t: types.Types, statement: Node.Index, block: Node.Index, handed: []const Node.Index) ?Node.Index {
+    const tree = t.tree;
     var child = statement;
-    var up = parents[@backingInt(statement)].unwrap();
+    var up = t.parents[@backingInt(statement)].unwrap();
     while (up) |parent| : ({
         child = parent;
-        up = parents[@backingInt(parent)].unwrap();
+        up = t.parents[@backingInt(parent)].unwrap();
     }) {
         switch (tree.nodeTag(parent)) {
             .fn_decl, .test_decl => return null,
@@ -569,8 +571,8 @@ pub fn failsAfter(arena: Allocator, tree: *const Ast, parents: []const Node.Opti
                 .@"defer", .@"errdefer" => continue,
                 else => {},
             }
-            if (try reassigns(arena, tree, next, handed)) return null;
-            if (try failing(arena, .{ .tree = tree, .parents = parents }, next)) |point| return point;
+            if (reassigns(t, next, handed)) return null;
+            if (failing(t, next)) |point| return point;
             switch (tree.nodeTag(next)) {
                 .@"return", .@"break", .@"continue" => return null,
                 else => {},
@@ -582,10 +584,10 @@ pub fn failsAfter(arena: Allocator, tree: *const Ast, parents: []const Node.Opti
 }
 
 /// Whether `node` assigns to a name among `handed`.
-fn reassigns(arena: Allocator, tree: *const Ast, node: Node.Index, handed: []const Node.Index) Allocator.Error!bool {
-    var nodes: std.ArrayList(Node.Index) = .empty;
-    try within(arena, tree, node, &nodes);
-    for (nodes.items) |n| {
+fn reassigns(t: types.Types, node: Node.Index, handed: []const Node.Index) bool {
+    const tree = t.tree;
+    var nodes = t.within(node, .no_defers);
+    while (nodes.next()) |n| {
         if (tree.nodeTag(n) != .assign) continue;
         if (isHanded(tree, tree.nodeData(n).node_and_node[0], handed)) return true;
     }
@@ -594,10 +596,10 @@ fn reassigns(arena: Allocator, tree: *const Ast, node: Node.Index, handed: []con
 
 /// Whether `node` takes the address of a name among `handed`
 /// (`r.get(&c)`), through which what was released can be made again.
-fn takesAddress(arena: Allocator, tree: *const Ast, node: Node.Index, handed: []const Node.Index) Allocator.Error!bool {
-    var nodes: std.ArrayList(Node.Index) = .empty;
-    try within(arena, tree, node, &nodes);
-    for (nodes.items) |n| {
+fn takesAddress(t: types.Types, node: Node.Index, handed: []const Node.Index) bool {
+    const tree = t.tree;
+    var nodes = t.within(node, .no_defers);
+    while (nodes.next()) |n| {
         if (tree.nodeTag(n) != .address_of) continue;
         if (isHanded(tree, tree.nodeData(n).node, handed)) return true;
     }
@@ -626,7 +628,7 @@ fn isHanded(tree: *const Ast, place: Node.Index, handed: []const Node.Index) boo
 /// runs. A `break` or `continue` that stays inside `block` goes on after
 /// the loop or block it leaves; one whose target the syntax does not
 /// show, a `continue` of a labeled `switch`, is taken to be safe.
-fn leftReleased(arena: Allocator, t: types.Types, statement: Node.Index, block: Node.Index, handed: []const Node.Index) Allocator.Error!bool {
+fn leftReleased(t: types.Types, statement: Node.Index, block: Node.Index, handed: []const Node.Index) bool {
     const tree = t.tree;
     // The loop or block a jump on the way leaves: what is between is not
     // on the way.
@@ -645,7 +647,7 @@ fn leftReleased(arena: Allocator, t: types.Types, statement: Node.Index, block: 
         var buffer: [2]Node.Index = undefined;
         const statements = tree.blockStatements(&buffer, parent) orelse continue;
         const at = std.mem.findScalar(Node.Index, statements, child) orelse return false;
-        switch (try following(arena, t, statements[at + 1 ..], handed)) {
+        switch (following(t, statements[at + 1 ..], handed)) {
             .spared => return false,
             .leaves => return true,
             .jumps => |target| jump = target,
@@ -671,11 +673,11 @@ const Following = union(enum) {
 
 /// What `statements`, those after a release by hand in a block on its way
 /// out, come to first, for the names the release was `handed`.
-fn following(arena: Allocator, t: types.Types, statements: []const Node.Index, handed: []const Node.Index) Allocator.Error!Following {
+fn following(t: types.Types, statements: []const Node.Index, handed: []const Node.Index) Following {
     const tree = t.tree;
     for (statements) |statement| {
-        if (try reassigns(arena, tree, statement, handed)) return .spared;
-        if (try takesAddress(arena, tree, statement, handed)) return .spared;
+        if (reassigns(t, statement, handed)) return .spared;
+        if (takesAddress(t, statement, handed)) return .spared;
         if (neverReturns(t, statement)) return .spared;
         switch (tree.nodeTag(statement)) {
             .@"return" => return .leaves,
@@ -711,18 +713,17 @@ fn neverReturns(t: types.Types, statement: Node.Index) bool {
 /// The first node of `statement` that makes the function fail: a `try`, a
 /// `return error.X`, a `return` of what a capture around it caught, or a
 /// `return f()` of a function of the file that can fail.
-fn failing(arena: Allocator, t: types.Types, statement: Node.Index) Allocator.Error!?Node.Index {
+fn failing(t: types.Types, statement: Node.Index) ?Node.Index {
     const tree = t.tree;
-    var nodes: std.ArrayList(Node.Index) = .empty;
-    try within(arena, tree, statement, &nodes);
+    var nodes = t.within(statement, .no_defers);
     var first: ?Node.Index = null;
     var first_at: Ast.TokenIndex = 0;
-    for (nodes.items) |node| {
+    while (nodes.next()) |node| {
         const at = switch (tree.nodeTag(node)) {
             .@"try" => tree.nodeMainToken(node),
             .@"return" => if (unlock.returnsError(tree, t.parents, node))
                 tree.nodeMainToken(node)
-            else if (try returnsFailing(arena, t, node) != null)
+            else if (returnsFailing(t, node) != null)
                 // Its arguments run first: `return f(try g())` fails at g.
                 tree.lastToken(node)
             else
@@ -741,14 +742,14 @@ fn failing(arena: Allocator, t: types.Types, statement: Node.Index) Allocator.Er
 /// function of the file declared to return an error union (`return
 /// refuse();`, `return self.flush(w);`): the call's `fn_expr`, as the
 /// message names it. Its error is the function's, so an errdefer runs.
-fn returnsFailing(arena: Allocator, t: types.Types, return_node: Node.Index) Allocator.Error!?Node.Index {
+fn returnsFailing(t: types.Types, return_node: Node.Index) ?Node.Index {
     const tree = t.tree;
     var value = tree.nodeData(return_node).opt_node.unwrap() orelse return null;
     while (tree.nodeTag(value) == .grouped_expression) value = tree.nodeData(value).node_and_token[0];
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, value) orelse return null;
     const fn_decl = (t.callee(call.ast.fn_expr) orelse return null)[0];
-    if (!types.canFail(tree, fn_decl) or !try mayFail(arena, tree, fn_decl)) return null;
+    if (!types.canFail(tree, fn_decl) or !mayFail(t, fn_decl)) return null;
     return call.ast.fn_expr;
 }
 
@@ -757,10 +758,10 @@ fn returnsFailing(arena: Allocator, t: types.Types, return_node: Node.Index) All
 /// literal (a call, a name), which may be an error. One that only returns
 /// literals (`return .{ ... };`) never fails, whatever it is declared to
 /// return.
-fn mayFail(arena: Allocator, tree: *const Ast, fn_decl: Node.Index) Allocator.Error!bool {
-    var nodes: std.ArrayList(Node.Index) = .empty;
-    try within(arena, tree, tree.nodeData(fn_decl).node_and_node[1], &nodes);
-    for (nodes.items) |node| switch (tree.nodeTag(node)) {
+fn mayFail(t: types.Types, fn_decl: Node.Index) bool {
+    const tree = t.tree;
+    var nodes = t.within(tree.nodeData(fn_decl).node_and_node[1], .no_defers);
+    while (nodes.next()) |node| switch (tree.nodeTag(node)) {
         .@"try", .error_value => return true,
         .@"return" => {
             const value = tree.nodeData(node).opt_node.unwrap() orelse continue;
@@ -790,7 +791,7 @@ fn isLiteral(tree: *const Ast, node: Node.Index) bool {
 fn what(arena: Allocator, t: types.Types, point: Node.Index) Allocator.Error![]const u8 {
     const tree = t.tree;
     if (tree.nodeTag(point) == .@"return") {
-        if (try returnsFailing(arena, t, point)) |fn_expr| return arena.print("{s} fails", .{tree.getNodeSource(fn_expr)});
+        if (returnsFailing(t, point)) |fn_expr| return arena.print("{s} fails", .{tree.getNodeSource(fn_expr)});
         return arena.print("it returns {s}", .{tree.getNodeSource(tree.nodeData(point).opt_node.unwrap().?)});
     }
     var operand = tree.nodeData(point).node;
@@ -798,20 +799,6 @@ fn what(arena: Allocator, t: types.Types, point: Node.Index) Allocator.Error![]c
     var buffer: [1]Node.Index = undefined;
     const failing_expr = if (tree.fullCall(&buffer, operand)) |call| call.ast.fn_expr else operand;
     return arena.print("{s} fails", .{tree.getNodeSource(failing_expr)});
-}
-
-/// Appends `node` and every node under it, but not what nested functions
-/// and types hold, or what a `defer` or `errdefer` runs.
-fn within(arena: Allocator, tree: *const Ast, node: Node.Index, out: *std.ArrayList(Node.Index)) Allocator.Error!void {
-    if (kept.isNested(tree.nodeTag(node))) return;
-    switch (tree.nodeTag(node)) {
-        .@"defer", .@"errdefer" => return,
-        else => {},
-    }
-    try out.append(arena, node);
-    var nodes: std.ArrayList(Node.Index) = .empty;
-    try children.append(arena, tree, node, &nodes);
-    for (nodes.items) |child| try within(arena, tree, child, out);
 }
 
 /// Runs the rule over `source` and compares one line per finding,
@@ -825,7 +812,7 @@ fn expectTwice(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings, null);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings, null);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;
@@ -1034,7 +1021,7 @@ fn expectTwiceAcross(sources: []const [2][:0]const u8, expected: []const u8) !vo
     defer out.deinit();
     for (sources, trees, 0..) |file, *tree, f| {
         var findings: std.ArrayList(Finding) = .empty;
-        try check(arena, tree, &findings, .{ .functions = declared, .resolver = &resolver, .file = f });
+        try check(arena, try .init(arena, tree), &findings, .{ .functions = declared, .resolver = &resolver, .file = f });
         std.mem.sort(Finding, findings.items, {}, struct {
             fn before(_: void, a: Finding, b: Finding) bool {
                 return a.offset < b.offset;

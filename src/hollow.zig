@@ -53,9 +53,7 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
-const children = @import("children.zig");
 const expect = @import("expect.zig");
-const kept = @import("kept.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const types = @import("types.zig");
@@ -63,21 +61,20 @@ const types = @import("types.zig");
 /// Appends a finding for every optional given an undefined payload of a
 /// type whose null is one of its values, then unwrapped. Everything is
 /// allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     if (std.mem.find(u8, tree.source, "undefined") == null) return;
-    var t: ?types.Types = null;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         const store = stored(tree, node) orelse continue;
         const given = undefinedGiven(tree, node, store.value) orelse continue;
-        if (t == null) t = try .init(arena, tree);
         const kind: Kind = switch (given) {
             .whole => .whole,
-            .payload => |payload| holdsNull(t.?, payload, 0) orelse continue,
+            .payload => |payload| holdsNull(t, payload, 0) orelse continue,
         };
-        const body = bodyAround(tree, t.?.parents, node) orelse continue;
+        const body = t.bodyAround(node) orelse continue;
         if (kind == .generic and asksTypeInfo(tree, body, given.payload)) continue;
-        const unwrap = try unwrapped(arena, tree, t.?.parents, body, store, node) orelse continue;
+        const unwrap = try unwrapped(arena, t, body, store, node) orelse continue;
         try findings.append(arena, .{
             .offset = tree.tokenStart(store.first),
             .hint = hint,
@@ -255,40 +252,24 @@ fn asksTypeInfo(tree: *const Ast, body: Node.Index, payload: Node.Index) bool {
     return false;
 }
 
-/// The body of the function or test around `node`.
-fn bodyAround(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.Index) ?Node.Index {
-    var up = parents[@backingInt(node)].unwrap();
-    while (up) |parent| : (up = parents[@backingInt(parent)].unwrap()) {
-        switch (tree.nodeTag(parent)) {
-            .fn_decl => return tree.nodeData(parent).node_and_node[1],
-            .test_decl => return tree.nodeData(parent).opt_token_and_node[1],
-            else => {},
-        }
-    }
-    return null;
-}
-
 /// What `body` does first with `store`'s place after `stored_by`, the
 /// store, when that is to unwrap it: the unwrap as a message names it
 /// (`dst.*.?`, `if (dst.*)`). Null when the first is a store of the whole
 /// place or a taking of its address, or when nothing after unwraps it.
-fn unwrapped(arena: Allocator, tree: *const Ast, parents: []const Node.OptionalIndex, body: Node.Index, store: Store, stored_by: Node.Index) Allocator.Error!?[]const u8 {
+fn unwrapped(arena: Allocator, t: types.Types, body: Node.Index, store: Store, stored_by: Node.Index) Allocator.Error!?[]const u8 {
+    const tree = t.tree;
     // Runs when the block is left, not where it is written.
-    if (deferred(tree, parents, stored_by)) return null;
+    if (deferred(tree, t.parents, stored_by)) return null;
     var first: ?struct { at: Ast.TokenIndex, node: Node.Index, by: By } = null;
-    var pending: std.ArrayList(Node.Index) = .empty;
-    try pending.append(arena, body);
-    while (pending.pop()) |node| {
-        if (kept.isNested(tree.nodeTag(node))) continue;
-        // Run when the block is left, not where they are written.
-        if (tree.nodeTag(node) == .@"defer" or tree.nodeTag(node) == .@"errdefer") continue;
-        try children.append(arena, tree, node, &pending);
+    // Not in a `defer`, run when the block is left.
+    var nodes = t.within(body, .no_defers);
+    while (nodes.next()) |node| {
         const use = useOf(tree, node) orelse continue;
         if (!isPlace(tree, use.operand, store)) continue;
         const at = tree.firstToken(use.operand);
         if (at <= tree.lastToken(stored_by)) continue;
         if (first) |f| if (f.at <= at) continue;
-        if (!reachedAfter(tree, parents, stored_by, use.operand)) continue;
+        if (!reachedAfter(tree, t.parents, stored_by, use.operand)) continue;
         first = .{ .at = at, .node = node, .by = use.by };
     }
     const f = first orelse return null;
@@ -415,7 +396,7 @@ fn expectHollow(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {
@@ -558,7 +539,7 @@ test "the message and the hint" {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

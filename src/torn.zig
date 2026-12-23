@@ -36,7 +36,6 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
-const children = @import("children.zig");
 const expect = @import("expect.zig");
 const kept = @import("kept.zig");
 const report = @import("report.zig");
@@ -46,19 +45,18 @@ const types = @import("types.zig");
 /// Appends a finding for every initializer with a step that can fail,
 /// assigned to a place the caller keeps. Everything is allocated with
 /// `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var t: ?types.Types = null;
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     for (tree.nodes.items(.tag), 0..) |tag, i| {
         if (tag != .assign) continue;
         const node: Node.Index = @fromBackingInt(@intCast(i));
         const place, const rhs = tree.nodeData(node).node_and_node;
         const init = initializer(tree, rhs) orelse continue;
-        const point = try firstFailure(arena, tree, init) orelse continue;
-        if (t == null) t = try .init(arena, tree);
-        if (!kept.callersKeep(tree, t.?.parents, place)) continue;
-        if (!setFirst(t.?, place) or !freedByDeinit(tree, place)) continue;
-        if (inInit(tree, t.?.parents, node)) continue;
-        if (try resetOnError(arena, tree, t.?.parents, node, tree.getNodeSource(place))) continue;
+        const point = firstFailure(t, init) orelse continue;
+        if (!kept.callersKeep(tree, t.parents, place)) continue;
+        if (!setFirst(t, place) or !freedByDeinit(tree, place)) continue;
+        if (inInit(tree, t.parents, node)) continue;
+        if (resetOnError(t, node, tree.getNodeSource(place))) continue;
         try findings.append(arena, .{
             .offset = tree.tokenStart(tree.firstToken(place)),
             .hint = hint,
@@ -95,19 +93,17 @@ fn initializer(tree: *const Ast, node: Node.Index) ?Node.Index {
 
 /// The first `try`, or `catch` or `orelse` that returns, in `init`, not in
 /// a nested function or type.
-fn firstFailure(arena: Allocator, tree: *const Ast, init: Node.Index) Allocator.Error!?Node.Index {
-    var pending: std.ArrayList(Node.Index) = .empty;
-    try pending.append(arena, init);
+fn firstFailure(t: types.Types, init: Node.Index) ?Node.Index {
+    const tree = t.tree;
+    var nodes = t.within(init, .and_defers);
     var first: ?Node.Index = null;
-    while (pending.pop()) |node| {
-        if (kept.isNested(tree.nodeTag(node))) continue;
+    while (nodes.next()) |node| {
         const fails = switch (tree.nodeTag(node)) {
             .@"try" => true,
             .@"catch", .@"orelse" => returns(tree, tree.nodeData(node).node_and_node[1]),
             else => false,
         };
         if (fails and (first == null or tree.nodeMainToken(node) < tree.nodeMainToken(first.?))) first = node;
-        try children.append(arena, tree, node, &pending);
     }
     return first;
 }
@@ -168,21 +164,13 @@ fn inInit(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.Inde
 
 /// Whether an `errdefer` of the function around `node`, declared before it,
 /// names `place`, as one that resets it does (`errdefer self.pending = null;`).
-fn resetOnError(arena: Allocator, tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.Index, place: []const u8) Allocator.Error!bool {
-    var function = node;
-    while (parents[@backingInt(function)].unwrap()) |parent| {
-        function = parent;
-        if (tree.nodeTag(function) == .fn_decl or tree.nodeTag(function) == .test_decl) break;
-    }
-    var pending: std.ArrayList(Node.Index) = .empty;
-    try children.append(arena, tree, function, &pending);
-    while (pending.pop()) |n| {
-        if (kept.isNested(tree.nodeTag(n))) continue;
-        if (tree.nodeTag(n) == .@"errdefer") {
-            if (tree.nodeMainToken(n) < tree.nodeMainToken(node) and std.mem.find(u8, tree.getNodeSource(n), place) != null) return true;
-            continue;
-        }
-        try children.append(arena, tree, n, &pending);
+pub fn resetOnError(t: types.Types, node: Node.Index, place: []const u8) bool {
+    const tree = t.tree;
+    var nodes = t.within(t.bodyAround(node) orelse .root, .and_defers);
+    while (nodes.next()) |n| {
+        if (tree.nodeTag(n) != .@"errdefer") continue;
+        if (tree.nodeMainToken(n) < tree.nodeMainToken(node) and std.mem.find(u8, tree.getNodeSource(n), place) != null) return true;
+        nodes.skip(n);
     }
     return false;
 }
@@ -210,7 +198,7 @@ fn expectTorn(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

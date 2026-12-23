@@ -84,8 +84,9 @@ const types = @import("types.zig");
 
 /// Appends a finding for every element that reads what its initializer has
 /// already stored. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var rule: Rule = .{ .arena = arena, .tree = tree };
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
+    var rule: Rule = .{ .arena = arena, .tree = tree, .types = t };
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         switch (tree.nodeTag(node)) {
@@ -294,8 +295,7 @@ fn hitIn(read: Path, stored: []const Stored, kind: std.meta.Tag(Stored)) ?Stored
 const Rule = struct {
     arena: Allocator,
     tree: *const Ast,
-    /// Made at the file's first assignment of an anonymous initializer.
-    types: ?types.Types = null,
+    types: types.Types,
     /// The assignment's left side, as a path and as written.
     target: Path = .{ .root = "", .parts = &.{} },
     target_text: []const u8 = "",
@@ -355,7 +355,6 @@ const Rule = struct {
 
     /// Starts on an assignment to `target_text`.
     fn begin(r: *Rule, target_text: []const u8) Allocator.Error!void {
-        if (r.types == null) r.types = try .init(r.arena, r.tree);
         r.target_text = target_text;
         r.reads_old = false;
         r.found.clearRetainingCapacity();
@@ -558,7 +557,7 @@ const Rule = struct {
     fn placeType(r: *Rule, node: Node.Index) ?Node.Index {
         const tree = r.tree;
         switch (tree.nodeTag(node)) {
-            .identifier => return r.types.?.typeOf(node, 0),
+            .identifier => return r.types.typeOf(node, 0),
             .grouped_expression => return r.placeType(tree.nodeData(node).node_and_token[0]),
             .field_access => {
                 const lhs, const field = tree.nodeData(node).node_and_token;
@@ -577,7 +576,7 @@ const Rule = struct {
     fn containerOf(r: *Rule, type_expr: Node.Index) ?Node.Index {
         var buffer: [2]Node.Index = undefined;
         if (r.tree.fullContainerDecl(&buffer, type_expr) != null) return type_expr;
-        return r.types.?.containerOf(type_expr, 0);
+        return r.types.containerOf(type_expr, 0);
     }
 };
 
@@ -649,7 +648,7 @@ fn expectAliases(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     var out: Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

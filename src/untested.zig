@@ -36,6 +36,7 @@ const Allocator = std.mem.Allocator;
 const expect = @import("expect.zig");
 const ints = @import("ints.zig");
 const report = @import("report.zig");
+const Types = @import("types.zig").Types;
 const Finding = report.Finding;
 
 /// How many of one test's `if`s are read back to where their optional is
@@ -46,7 +47,8 @@ const read_back = 16;
 /// Appends a finding for every `if (x) |v|` with no `else` in a test whose
 /// body only expects, on a `const` of the test nothing has been said of.
 /// Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         if (tree.nodeTag(node) != .test_decl) continue;
@@ -185,7 +187,7 @@ fn expectUntested(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

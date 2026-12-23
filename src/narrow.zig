@@ -97,8 +97,9 @@ const unrun = @import("unrun.zig");
 /// slices, indexes, is passed to a wider parameter or is stored in a wider
 /// place, reading a function or a struct another file declares in
 /// `elsewhere` when the run has one. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding), elsewhere: ?Elsewhere) Allocator.Error!void {
-    var r: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .elsewhere = elsewhere };
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding), elsewhere: ?Elsewhere) Allocator.Error!void {
+    const tree = t.tree;
+    var r: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .elsewhere = elsewhere, .types = t };
     var candidates: std.ArrayList(Node.Index) = .empty;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
@@ -155,8 +156,7 @@ const Rule = struct {
     tree: *const Ast,
     findings: *std.ArrayList(Finding),
     elsewhere: ?Elsewhere,
-    /// Made at the first candidate, as most files have none.
-    types: ?Types = null,
+    types: Types,
     /// What each function with a candidate says, read once (`Reading`).
     readings: std.AutoHashMapUnmanaged(Node.Index, Reading) = .empty,
 
@@ -171,8 +171,7 @@ const Rule = struct {
         const tree = r.tree;
         for (candidates) |candidate| {
             const x, const k = withConstant(tree, candidate) orelse continue;
-            if (r.types == null) r.types = try .init(r.arena, tree);
-            const t = r.types.?;
+            const t = r.types;
             const c: Calls = .{ .t = t, .arena = r.arena, .elsewhere = r.elsewhere };
             const narrow = narrowType(t, x) orelse continue;
             if (narrow.bits >= 32) continue;
@@ -1204,7 +1203,7 @@ fn expectNarrows(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings, null);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings, null);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;
@@ -1347,7 +1346,7 @@ fn expectNarrowsAcross(sources: []const [2][:0]const u8, expected: []const u8) !
     defer out.deinit();
     for (sources, trees, 0..) |file, *tree, f| {
         var findings: std.ArrayList(Finding) = .empty;
-        try check(arena, tree, &findings, .{ .params = declared, .fields = structs, .resolver = &resolver, .file = f });
+        try check(arena, try .init(arena, tree), &findings, .{ .params = declared, .fields = structs, .resolver = &resolver, .file = f });
         std.mem.sort(Finding, findings.items, {}, struct {
             fn before(_: void, a: Finding, b: Finding) bool {
                 return a.offset < b.offset;

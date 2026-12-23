@@ -20,8 +20,8 @@ file src/hollow.zig
 +        if (false and kind == .generic and asksTypeInfo(tree, body, given.payload)) continue;
 
 == deferred stores and unwraps run when the block is left
--        if (tree.nodeTag(node) == .@"defer" or tree.nodeTag(node) == .@"errdefer") continue;
-+        if (false) continue;
+-    var nodes = t.within(body, .no_defers);
++    var nodes = t.within(body, .and_defers);
 
 == the same place
 -        if (!isPlace(tree, use.operand, store)) continue;
@@ -52,9 +52,9 @@ file src/hollow.zig
 +        return if (tree.nodeTag(type_node) == .optional_type or true) .whole else null;
 
 == an unwrap in another branch than the store
--        if (!reachedAfter(tree, parents, stored_by, use.operand)) continue;
-+        if (false and !reachedAfter(tree, parents, stored_by, use.operand)) continue;
+-        if (!reachedAfter(tree, t.parents, stored_by, use.operand)) continue;
++        if (false and !reachedAfter(tree, t.parents, stored_by, use.operand)) continue;
 
 == a deferred store runs when the block is left
--    if (deferred(tree, parents, stored_by)) return null;
-+    if (false and deferred(tree, parents, stored_by)) return null;
+-    if (deferred(tree, t.parents, stored_by)) return null;
++    if (false and deferred(tree, t.parents, stored_by)) return null;

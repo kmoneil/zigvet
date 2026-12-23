@@ -8,8 +8,8 @@ file src/moot.zig
 +        if (false and !isPlace(tree, operand)) continue;
 
 == nothing assigned to it between, or in a loop around the operation
--        if (wrap.changedBetween(tree, t.?.parents, function, ruled.statement, node, operand, null)) continue;
-+        if (false and wrap.changedBetween(tree, t.?.parents, function, ruled.statement, node, operand, null)) continue;
+-        if (wrap.changedBetween(tree, t.parents, function, ruled.statement, node, operand, null)) continue;
++        if (false and wrap.changedBetween(tree, t.parents, function, ruled.statement, node, operand, null)) continue;
 
 == no call between for a place that is not a name
 -        if (tree.nodeTag(operand) != .identifier and calledBetween(tree, ruled.statement, node)) continue;
