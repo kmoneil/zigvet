@@ -60,7 +60,7 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         const a, const b = tree.nodeData(sum.add).node_and_node;
         if (!syntax.sameTokens(tree, operand, unparen(tree, a)) and !syntax.sameTokens(tree, operand, unparen(tree, b))) continue;
         const function = t.enclosingFn(node) orelse continue;
-        if (changedBetween(tree, t.parents, function, sum.add, node, operand, sum.local)) continue;
+        if (changedBetween(t, function, sum.add, node, operand, sum.local)) continue;
         if (calledBetween(t, function, sum.add, tree.firstToken(sum.add), node, operand)) continue;
         if (!unsignedSum(t, sum, function)) continue;
         try findings.append(arena, .{
@@ -100,17 +100,15 @@ fn sumOf(t: Types, node: Node.Index) ?Sum {
 /// either's address taken, after `add` and before `test_node`, or anywhere
 /// in a loop around the test and not around the sum, whose next turn runs
 /// the test again.
-pub fn changedBetween(tree: *const Ast, parents: []const Node.OptionalIndex, function: Node.Index, add: Node.Index, test_node: Node.Index, operand: Node.Index, local: ?Node.Index) bool {
-    const start, const end = between(tree, parents, function, add, test_node);
-    for (0..tree.nodes.len) |i| {
-        const node: Node.Index = @fromBackingInt(@intCast(i));
-        const at = tree.nodeMainToken(node);
-        if (at < start or at > end) continue;
+pub fn changedBetween(t: Types, function: Node.Index, add: Node.Index, test_node: Node.Index, operand: Node.Index, local: ?Node.Index) bool {
+    const tree = t.tree;
+    const start, const end = between(tree, t.parents, function, add, test_node);
+    for (t.changes(start, end)) |node| {
         const target = switch (tree.nodeTag(node)) {
             .address_of => tree.nodeData(node).node,
             // What it assigns is not one place; any counts.
             .assign_destructure => return true,
-            else => |tag| if (std.mem.startsWith(u8, @tagName(tag), "assign")) tree.nodeData(node).node_and_node[0] else continue,
+            else => tree.nodeData(node).node_and_node[0],
         };
         if (overlaps(tree, unparen(tree, target), operand)) return true;
         if (local) |l| if (overlaps(tree, unparen(tree, target), l)) return true;
@@ -225,7 +223,6 @@ fn unsignedSum(t: Types, sum: Sum, function: Node.Index) bool {
     const tree = t.tree;
     const a, const b = tree.nodeData(sum.add).node_and_node;
     const sign = ints.signOf(t, a, 0).with(ints.signOf(t, b, 0));
-    if (sign == .signed) return false;
     if (sum.local) |local| {
         if (t.bindingType(local, 0)) |declared| switch (ints.signOfType(tree, declared)) {
             .signed => return false,
@@ -390,6 +387,9 @@ test "not a wraparound test: signed, unknown, wrapping, or changed between" {
         \\fn signed(a: usize, d: isize) bool { const s = a + d; return s < a; }
         \\fn float(x: f64, y: f64) bool { return x + y < x; }
         \\fn unknown(a: A, b: B) bool { const s = a + b; return s < a; }
+        \\fn unknownInTest(a: A, b: B) bool { return a + b < a; }
+        \\const Line = struct { len: i32 };
+        \\fn signedLen(l: Line) bool { return l.len + l.len < l.len; }
         \\fn wrapping(a: u32, b: u32) bool { return a +% b < a; }
         \\fn saturating(a: u32, b: u32) bool { return a +| b < a; }
         \\fn orEqual(a: u32, b: u32) bool { return a + b <= a; }

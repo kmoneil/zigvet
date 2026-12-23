@@ -59,7 +59,6 @@ const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
 const expect = @import("expect.zig");
-const freed = @import("freed.zig");
 const ints = @import("ints.zig");
 const report = @import("report.zig");
 const Types = @import("types.zig").Types;
@@ -80,8 +79,8 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         // on the local, so the local is read for it.
         if (tree.fullVarDecl(node)) |decl| {
             const init, const kind = typedInit(tree, decl) orelse continue;
-            if (made(tree, init, kind)) |m| try add(arena, tree, findings, init, m);
-        } else if (made(tree, node, null)) |m| try add(arena, tree, findings, node, m);
+            if (made(t, init, kind)) |m| try add(arena, tree, findings, init, m);
+        } else if (made(t, node, null)) |m| try add(arena, tree, findings, node, m);
     }
 }
 
@@ -148,14 +147,15 @@ const Made = struct { kind: Kind, stream: []const u8, fix: []const u8 };
 /// call that makes a writer on stdout or stderr or a reader on stdin.
 /// `typed` is the kind the local it is stored in is written as, which is
 /// what a decl literal `.init(...)` needs to be one.
-fn made(tree: *const Ast, node: Node.Index, typed: ?Kind) ?Made {
+fn made(t: Types, node: Node.Index, typed: ?Kind) ?Made {
+    const tree = t.tree;
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, node) orelse return null;
     const fn_expr = call.ast.fn_expr;
     switch (tree.nodeTag(fn_expr)) {
         // `.init(.stdout(), io, &buf)`, read only with its type.
         .enum_literal => {
-            return onStream(tree, node, typed orelse return null, call);
+            return onStream(t, typed orelse return null, call);
         },
         .field_access => {
             const receiver, const method = tree.nodeData(fn_expr).node_and_token;
@@ -163,13 +163,13 @@ fn made(tree: *const Ast, node: Node.Index, typed: ?Kind) ?Made {
             // `std.Io.File.stdout().writer(io, &buf)`,
             // `std.Io.File.stdin().reader(io, &buf)`.
             if (std.meta.stringToEnum(Kind, name)) |kind| {
-                if (call.ast.params.len != 2 or failing(tree, node, call.ast.params[0])) return null;
-                const stream = streamOf(tree, node, receiver) orelse return null;
+                if (call.ast.params.len != 2 or failing(t, call.ast.params[0])) return null;
+                const stream = streamOf(t, receiver) orelse return null;
                 if (!reportedOn(kind, stream)) return null;
                 return .{ .kind = kind, .stream = stream, .fix = streamingMethod(kind) };
             }
             // `std.Io.File.Writer.init(std.Io.File.stdout(), io, &buf)`.
-            return onStream(tree, node, kindOfType(tree.getNodeSource(receiver)) orelse return null, call);
+            return onStream(t, kindOfType(tree.getNodeSource(receiver)) orelse return null, call);
         },
         else => return null,
     }
@@ -178,21 +178,21 @@ fn made(tree: *const Ast, node: Node.Index, typed: ?Kind) ?Made {
 /// The `Made` for `File.Writer.init(file, io, buffer)` and the like, the
 /// call `node` to an initializer of `kind`, `.init` or `File.Reader.init`,
 /// whose name is the last token of the function it calls.
-fn onStream(tree: *const Ast, node: Node.Index, kind: Kind, call: Ast.full.Call) ?Made {
-    const arity = initArity(kind, tree.tokenSlice(tree.lastToken(call.ast.fn_expr))) orelse return null;
+fn onStream(t: Types, kind: Kind, call: Ast.full.Call) ?Made {
+    const arity = initArity(kind, t.tree.tokenSlice(t.tree.lastToken(call.ast.fn_expr))) orelse return null;
     const params = call.ast.params;
-    if (params.len != arity or failing(tree, node, params[1])) return null;
-    const stream = streamOf(tree, node, params[0]) orelse return null;
+    if (params.len != arity or failing(t, params[1])) return null;
+    const stream = streamOf(t, params[0]) orelse return null;
     if (!reportedOn(kind, stream)) return null;
     return .{ .kind = kind, .stream = stream, .fix = "initStreaming" };
 }
 
-/// Whether `io`, the io a reader or writer is made with in the call `node`,
-/// is `Io.failing`, which fails every read and write: `.failing`,
+/// Whether `io`, the io a reader or writer is made with, is `Io.failing`, which fails every read and write: `.failing`,
 /// `Io.failing`, `std.Io.failing`, or a `const` the function declares as
 /// one.
-fn failing(tree: *const Ast, node: Node.Index, io: Node.Index) bool {
-    const value = named(tree, node, io) orelse return false;
+fn failing(t: Types, io: Node.Index) bool {
+    const tree = t.tree;
+    const value = named(t, io) orelse return false;
     switch (tree.nodeTag(value)) {
         .enum_literal => return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(value)), "failing"),
         .field_access => {
@@ -203,22 +203,22 @@ fn failing(tree: *const Ast, node: Node.Index, io: Node.Index) bool {
     }
 }
 
-/// What `value`, written in the call `node`, is through parentheses: the
-/// initializer of the `const` the function declares, for a name, else
-/// `value` itself. One name is followed and no more, so a name made from
-/// itself (`const out = (out);`) ends here too.
-fn named(tree: *const Ast, node: Node.Index, value: Node.Index) ?Node.Index {
-    const bare = ints.unparen(tree, value);
-    if (tree.nodeTag(bare) != .identifier) return bare;
-    return ints.unparen(tree, freed.constInFn(tree, node, tree.tokenSlice(tree.nodeMainToken(bare))) orelse return null);
+/// What `value` is through parentheses: the initializer of the `const` the
+/// function declares, for a name, else `value` itself. One name is followed
+/// and no more, so a name made from itself (`const out = (out);`) ends here
+/// too.
+fn named(t: Types, value: Node.Index) ?Node.Index {
+    const bare = ints.unparen(t.tree, value);
+    if (t.tree.nodeTag(bare) != .identifier) return bare;
+    return ints.unparen(t.tree, t.localConst(bare) orelse return null);
 }
 
-/// `stdout`, `stderr` or `stdin`, when `file`, written in the call `node`,
-/// is one: `std.Io.File.stdout()` and the like, `.stdout()`, or a `const`
+/// `stdout`, `stderr` or `stdin`, when `file` is one: `std.Io.File.stdout()` and the like, `.stdout()`, or a `const`
 /// the function declares as one.
-fn streamOf(tree: *const Ast, node: Node.Index, file: Node.Index) ?[]const u8 {
+fn streamOf(t: Types, file: Node.Index) ?[]const u8 {
+    const tree = t.tree;
     var buffer: [1]Node.Index = undefined;
-    const call = tree.fullCall(&buffer, named(tree, node, file) orelse return null) orelse return null;
+    const call = tree.fullCall(&buffer, named(t, file) orelse return null) orelse return null;
     if (call.ast.params.len != 0) return null;
     const name = switch (tree.nodeTag(call.ast.fn_expr)) {
         .enum_literal => tree.tokenSlice(tree.nodeMainToken(call.ast.fn_expr)),
@@ -381,6 +381,12 @@ test "not reported: streaming, another file, a failing io, the other side, a fil
         \\fn declares(io: Io) void { const out = Io.File.stdout(); _ = out; _ = io; }
         \\fn handed(io: Io, out: File) void { var buf: [64]u8 = undefined; var w = out.writer(io, &buf); _ = &w; }
         \\fn handedRead(io: Io, in: File) void { var buf: [64]u8 = undefined; var r = in.reader(io, &buf); _ = &r; }
+        \\fn console(io: Io) void { var buf: [64]u8 = undefined; var w = std.Io.File.console().writer(io, &buf); _ = &w; }
+        \\fn ownStream(io: Io) void { var buf: [64]u8 = undefined; var w = Terminal.stdout().writer(io, &buf); _ = &w; }
+        \\fn numbered(io: Io) void { var buf: [64]u8 = undefined; var w = std.Io.File.stdout(1).writer(io, &buf); _ = &w; }
+        \\fn otherWriter(io: Io) void { var buf: [64]u8 = undefined; var w: Socket.Writer = .init(.stdout(), io, &buf); _ = &w; }
+        \\fn withoutIo() void { var buf: [64]u8 = undefined; var w = std.Io.File.stdout().writer(&buf); _ = &w; }
+        \\fn initShort(io: Io) void { var w = File.Writer.init(File.stdout(), io); _ = &w; }
         \\fn untyped(io: Io) void { var buf: [64]u8 = undefined; var t = .init(.stdout(), io, &buf); _ = &t; }
         \\fn untypedRead(io: Io) void { var buf: [64]u8 = undefined; var t = .init(.stdin(), io, &buf); _ = &t; }
         \\fn terminal(io: Io) void { var t: Io.Terminal = .init(.stdout(), io); _ = &t; }

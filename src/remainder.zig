@@ -66,7 +66,7 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         if (!isParameter(tree, function, wrap.rootName(tree, a) orelse continue)) continue;
         const declared = ints.declaredType(t, a, 0) orelse continue;
         if (!ints.isSignedInt(tree, declared) or widened(t, quotient, declared)) continue;
-        if (wrap.changedBetween(tree, t.parents, function, quotient.call, node, a, quotient.local)) continue;
+        if (wrap.changedBetween(t, function, quotient.call, node, a, quotient.local)) continue;
         if (wrap.calledBetween(t, function, quotient.call, tree.firstToken(quotient.call), node, a)) continue;
         const dividend = tree.getNodeSource(a);
         const divisor = tree.getNodeSource(quotient.divisor);

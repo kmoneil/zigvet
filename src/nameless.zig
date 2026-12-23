@@ -209,7 +209,7 @@ const Rule = struct {
             }
             const named = r.namedBy(parent, child, value) orelse continue;
             // The same value as was tested, with nothing assigned to it since.
-            if (!wrap.changedBetween(tree, r.types.parents, parent, named, at, value, null)) return true;
+            if (!wrap.changedBetween(r.types, parent, named, at, value, null)) return true;
         }
         return false;
     }

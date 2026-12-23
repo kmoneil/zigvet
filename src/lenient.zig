@@ -90,18 +90,19 @@ const Types = types.Types;
 /// allocated with `arena`.
 pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
     const tree = t.tree;
+    var tests: std.AutoHashMapUnmanaged(Node.Index, Tests) = .empty;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, node) orelse continue;
-        const name = syntax.lastName(tree, call.ast.fn_expr) orelse continue;
-        if (!std.mem.eql(u8, name, "parseInt") and !std.mem.eql(u8, name, "parseUnsigned")) continue;
-        if (call.ast.params.len != 3) continue;
+        if (parsedText(tree, node) == null) continue;
         const text = call.ast.params[1];
         const function = t.enclosingFn(node) orelse continue;
-        const signed = std.mem.eql(u8, name, "parseInt");
-        const field = try fieldOf(arena, t, node, text, call.ast.params[2], function, signed) orelse continue;
-        if (shownDigits(t, text, field, function, tree.firstToken(node))) continue;
+        const signed = std.mem.eql(u8, syntax.lastName(tree, call.ast.fn_expr).?, "parseInt");
+        const of = try tests.getOrPut(arena, function);
+        if (!of.found_existing) of.value_ptr.* = try .in(arena, t, function);
+        const field = try fieldOf(arena, t, node, text, call.ast.params[2], of.value_ptr, signed) orelse continue;
+        if (shownDigits(t, text, field, of.value_ptr, tree.firstToken(node))) continue;
         try findings.append(arena, .{
             .offset = tree.tokenStart(tree.firstToken(node)),
             .hint = try hint(arena, tree, text, field),
@@ -115,19 +116,96 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
     }
 }
 
-/// Whether `function` shows that `text`, read as `field` by the call that
-/// starts at the token `call`, is digits: a check of the same tokens
-/// before the call (`checked`), an escape's or a date's bytes checked one
-/// by one (`bytesChecked`), a date's whole text checked (`wholeChecked`),
-/// the text a time's fields are split from checked (`splitChecked`), or a
-/// slice up to an end found by scanning digits (`endScanned`).
-fn shownDigits(t: Types, text: Node.Index, field: Field, function: Node.Index, call: Ast.TokenIndex) bool {
+/// Whether `tests`, those of the function around it, show that `text`, read
+/// as `field` by the call that starts at the token `call`, is digits: a
+/// check of the same tokens before the call (`checked`), an escape's or a
+/// date's bytes checked one by one (`bytesChecked`), a date's whole text
+/// checked (`wholeChecked`), the text a time's fields are split from
+/// checked (`splitChecked`), or a slice up to an end found by scanning
+/// digits (`endScanned`).
+fn shownDigits(t: Types, text: Node.Index, field: Field, tests: *const Tests, call: Ast.TokenIndex) bool {
     const tree = t.tree;
-    if (checked(tree, tree.getNodeSource(text), function, call)) return true;
-    if (byBytes(field) and bytesChecked(tree, text, function, call)) return true;
-    if (dated(field) and wholeChecked(tree, text, function)) return true;
-    if (field == .split_time) return splitChecked(t, splitOnColon(t, text).?, function);
+    if (checked(tree, tree.getNodeSource(text), tests, call)) return true;
+    if (byBytes(field) and bytesChecked(tree, text, tests, call)) return true;
+    if (dated(field) and wholeChecked(tree, text, tests)) return true;
+    if (field == .split_time) return splitChecked(t, splitOnColon(t, text).?, tests);
     return endScanned(t, text);
+}
+
+/// What a function tests text with, read once for every number read in it:
+/// read again for each, a function that reads a few hundred took as long
+/// as a file of a megabyte (#504).
+const Tests = struct {
+    function: Node.Index,
+    /// The loops whose body tests for a digit, and the calls that say
+    /// digits (`saysDigits`), in source order.
+    checks: []const Node.Index,
+    /// The calls passed a character, as a search for one is.
+    searches: []const Node.Index,
+    /// The comparisons of a byte with a character, sorted.
+    bytes: []const Byte,
+    /// The calls that split a text on `':'`, for those a field of which is
+    /// read into a name that says time.
+    timed: std.AutoHashMapUnmanaged(Node.Index, void),
+
+    /// `s[i + 1] == '%'`, from the token `first` on.
+    const Byte = struct {
+        sliced: []const u8,
+        place: Place,
+        char: []const u8,
+        first: Ast.TokenIndex,
+
+        fn order(a: Byte, b: Byte) std.math.Order {
+            const by_text = orderNoSpace(a.sliced, b.sliced).differ() orelse orderNoSpace(a.place.base, b.place.base);
+            return by_text.differ() orelse std.math.order(a.place.offset, b.place.offset).differ() orelse std.mem.order(u8, a.char, b.char);
+        }
+
+        fn lessThan(_: void, a: Byte, b: Byte) bool {
+            return (a.order(b).differ() orelse std.math.order(a.first, b.first)) == .lt;
+        }
+    };
+
+    fn in(arena: Allocator, t: Types, function: Node.Index) Allocator.Error!Tests {
+        const tree = t.tree;
+        const body = tree.nodeData(function).node_and_node[1];
+        var checks: std.ArrayList(Node.Index) = .empty;
+        var searches: std.ArrayList(Node.Index) = .empty;
+        var bytes: std.ArrayList(Byte) = .empty;
+        var timed: std.AutoHashMapUnmanaged(Node.Index, void) = .empty;
+        var nodes = t.within(body, .everything);
+        while (nodes.next()) |node| {
+            if (byteCompared(tree, node)) |byte| try bytes.append(arena, byte);
+            if (loopBody(tree, node)) |looped| if (testsDigits(tree, looped)) try checks.append(arena, node);
+            var buffer: [1]Node.Index = undefined;
+            const call = tree.fullCall(&buffer, node) orelse continue;
+            if (saysDigits(tree, call)) try checks.append(arena, node);
+            for (call.ast.params) |param| if (tree.nodeTag(param) == .char_literal) break try searches.append(arena, node);
+            if (splitOnColon(t, parsedText(tree, node) orelse continue)) |split| {
+                if (timeNamed(t, node, function)) try timed.put(arena, split.made, {});
+            }
+        }
+        std.mem.sortUnstable(Byte, bytes.items, {}, Byte.lessThan);
+        return .{ .function = function, .checks = checks.items, .searches = searches.items, .bytes = bytes.items, .timed = timed };
+    }
+
+    /// Where the byte of `sliced` at `place` is first compared with one of
+    /// `chars`.
+    fn byteAt(tests: *const Tests, sliced: []const u8, place: Place, chars: []const []const u8) ?Ast.TokenIndex {
+        var first: ?Ast.TokenIndex = null;
+        for (chars) |char| {
+            const wanted: Byte = .{ .sliced = sliced, .place = place, .char = char, .first = 0 };
+            const at = std.sort.lowerBound(Byte, tests.bytes, wanted, Byte.order);
+            if (at == tests.bytes.len or wanted.order(tests.bytes[at]) != .eq) continue;
+            first = @min(first orelse tests.bytes[at].first, tests.bytes[at].first);
+        }
+        return first;
+    }
+};
+
+/// The body of `node` when it is a loop.
+fn loopBody(tree: *const Ast, node: Node.Index) ?Node.Index {
+    if (tree.fullFor(node)) |loop| return loop.ast.then_expr;
+    return if (tree.fullWhile(node)) |loop| loop.ast.then_expr else null;
 }
 
 /// The fix, written out: a digits check of the text, or of a local made
@@ -148,15 +226,15 @@ fn hint(arena: Allocator, tree: *const Ast, text: Node.Index, field: Field) Allo
     return arena.print("take it into a local, `v`, and check that it is {s} alone first: `for (v) |c| {s}`, with an empty one refused too", .{ digits, check_digits });
 }
 
-/// What the call `call`, in `function`, reads `text` as: by a name that
+/// What the call `call`, in the function of `tests`, reads `text` as: by a name that
 /// says so, a Content-Length, or a chunk size when `base` is 16; by the
 /// bytes tested before it, an escape's digits. Null for any other text.
 /// `signed` is whether the call takes a sign, as `parseInt` does and
 /// `parseUnsigned` does not.
-fn fieldOf(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, base: Node.Index, function: Node.Index, signed: bool) Allocator.Error!?Field {
-    if (try reads(arena, t, call, text, function, .content_length)) return .content_length;
-    if (base16(t.tree, base) and try reads(arena, t, call, text, function, .chunk_size)) return .chunk_size;
-    return escaped(arena, t, call, text, base, function, signed);
+fn fieldOf(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, base: Node.Index, tests: *const Tests, signed: bool) Allocator.Error!?Field {
+    if (try reads(arena, t, call, text, tests.function, .content_length)) return .content_length;
+    if (base16(t.tree, base) and try reads(arena, t, call, text, tests.function, .chunk_size)) return .chunk_size;
+    return escaped(arena, t, call, text, base, tests, signed);
 }
 
 /// Whether `field` is known by the bytes tested around it rather than by
@@ -177,23 +255,24 @@ fn dated(field: Field) bool {
 /// a date or a time, by the bytes tested on the way to the call `call`
 /// (`onTheWay`) around where it starts. In base 16, `hexEscaped`. In base
 /// 10, `dateTime`, or a character reference after `'#'` (`name[1..]`)
-/// where `function` also tests its first byte for `'x'`, as a reader of
+/// where the function also tests its first byte for `'x'`, as a reader of
 /// both forms does, since a `'#'` and digits alone are as often an id
 /// (`list#26`).
-fn escaped(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, base: Node.Index, function: Node.Index, signed: bool) Allocator.Error!?Field {
+fn escaped(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, base: Node.Index, tests: *const Tests, signed: bool) Allocator.Error!?Field {
     const tree = t.tree;
     const bare = ints.unparen(tree, base);
     if (tree.nodeTag(bare) != .number_literal) return null;
     const radix = tree.tokenSlice(tree.nodeMainToken(bare));
-    if (std.mem.eql(u8, radix, "16")) return hexEscaped(arena, t, call, text, function, signed);
+    if (std.mem.eql(u8, radix, "16")) return hexEscaped(arena, t, call, text, tests, signed);
     if (!std.mem.eql(u8, radix, "10")) return null;
-    if (splitOnColon(t, text)) |split| if (namedTime(t, split, function)) return .split_time;
-    if (try dateTime(arena, t, call, text, function, signed)) |field| return field;
+    if (splitOnColon(t, text)) |split| if (namedTime(t, split, tests)) return .split_time;
+    if (try dateTime(arena, t, call, text, tests, signed)) |field| return field;
     const start = sliceStart(tree, text) orelse return null;
     const s = start.sliced;
     const mark = start.place.before() orelse return null;
-    if (!marked(tree, function, tree.firstToken(call), s, start.place, &.{ "'x'", "'X'" })) return null;
-    if (try onTheWay(arena, t, call, function, s, mark, &.{"'#'"})) return .char_ref;
+    const x = tests.byteAt(s, start.place, &.{ "'x'", "'X'" }) orelse return null;
+    if (x >= tree.firstToken(call)) return null;
+    if (try onTheWay(arena, t, call, tests, s, mark, &.{"'#'"})) return .char_ref;
     return null;
 }
 
@@ -203,16 +282,16 @@ fn escaped(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, base:
 /// `s[i] == '%'`), or two bytes of a text searched for `'%'` before
 /// (`s[p + 1 ..][0..2]` after `std.mem.findScalarPos(u8, s, i, '%')`); or
 /// a character reference after `'#'` and `'x'` (`name[2..]`).
-fn hexEscaped(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, function: Node.Index, signed: bool) Allocator.Error!?Field {
+fn hexEscaped(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, tests: *const Tests, signed: bool) Allocator.Error!?Field {
     const tree = t.tree;
     const start = sliceStart(tree, text) orelse return null;
     const s = start.sliced;
-    if (signed and width(tree, text) == 2 and found(tree, function, tree.firstToken(call), s, "'%'")) return .percent_escape;
+    if (signed and width(tree, text) == 2 and found(tree, tests, tree.firstToken(call), s, "'%'")) return .percent_escape;
     const mark = start.place.before() orelse return null;
-    if (signed and try onTheWay(arena, t, call, function, s, mark, &.{"'%'"})) return .percent_escape;
+    if (signed and try onTheWay(arena, t, call, tests, s, mark, &.{"'%'"})) return .percent_escape;
     const hash = mark.before() orelse return null;
-    if (try onTheWay(arena, t, call, function, s, mark, &.{ "'x'", "'X'" }) and
-        try onTheWay(arena, t, call, function, s, hash, &.{"'#'"})) return .hex_char_ref;
+    if (try onTheWay(arena, t, call, tests, s, mark, &.{ "'x'", "'X'" }) and
+        try onTheWay(arena, t, call, tests, s, hash, &.{"'#'"})) return .hex_char_ref;
     return null;
 }
 
@@ -226,7 +305,7 @@ fn hexEscaped(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, fu
 /// between digits; four beside `'-'`, a year. Any other width is not a
 /// field of RFC 3339's (a file name's 13-digit time and 5-digit count
 /// between `'-'`s).
-fn dateTime(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, function: Node.Index, signed: bool) Allocator.Error!?Field {
+fn dateTime(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, tests: *const Tests, signed: bool) Allocator.Error!?Field {
     const tree = t.tree;
     const bytes = width(tree, text) orelse return null;
     const field: Field, const separators: []const []const u8 = switch (bytes) {
@@ -236,9 +315,9 @@ fn dateTime(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, func
     };
     const start = sliceStart(tree, text) orelse return null;
     const after = start.place.plus(bytes);
-    if (try onTheWay(arena, t, call, function, start.sliced, after, separators)) return field;
+    if (try onTheWay(arena, t, call, tests, start.sliced, after, separators)) return field;
     const before = start.place.before() orelse return null;
-    if (try onTheWay(arena, t, call, function, start.sliced, before, separators)) return field;
+    if (try onTheWay(arena, t, call, tests, start.sliced, before, separators)) return field;
     return null;
 }
 
@@ -304,36 +383,28 @@ fn colonSplit(tree: *const Ast, node: Node.Index) bool {
 /// Whether a name says `split` is of a time, since a split on `':'` is as
 /// often a position (`file:line:col`), an id or a spec: the function's
 /// (`fn clock`), the iterator's (`hms`), the split text's, or a field's
-/// (`fieldNamedTime`).
-fn namedTime(t: Types, split: Split, function: Node.Index) bool {
+/// (`timeNamed`): then every field of the split is one of a time,
+/// `t.second` with `t.hour`.
+fn namedTime(t: Types, split: Split, tests: *const Tests) bool {
     const tree = t.tree;
     var buffer: [1]Node.Index = undefined;
-    const proto = tree.fullFnProto(&buffer, tree.nodeData(function).node_and_node[0]).?;
+    const proto = tree.fullFnProto(&buffer, tree.nodeData(tests.function).node_and_node[0]).?;
     if (proto.name_token) |token| if (saysTime(tree.tokenSlice(token))) return true;
     if (saysTime(split.iterator)) return true;
     var made_buffer: [1]Node.Index = undefined;
     const made = tree.fullCall(&made_buffer, split.made).?;
     if (syntax.lastName(tree, ints.unparen(tree, made.ast.params[1]))) |name| if (saysTime(name)) return true;
-    return fieldNamedTime(t, split, function);
+    return tests.timed.contains(split.made);
 }
 
-/// Whether, for any call in `function` that reads a field of `split`, the
-/// field's local or the name its result is stored in says time
-/// (`const hours = it.next().?`, `t.hour = ...`): then every field of the
-/// split is one of a time, `t.second` with `t.hour`.
-fn fieldNamedTime(t: Types, split: Split, function: Node.Index) bool {
+/// Whether the call `call`, in `function`, of `parseInt` or
+/// `parseUnsigned`, reads a local whose name says time, or its result is
+/// stored in one (`const hours = it.next().?`, `t.hour = ...`).
+fn timeNamed(t: Types, call: Node.Index, function: Node.Index) bool {
     const tree = t.tree;
-    const body = tree.nodeData(function).node_and_node[1];
-    for (0..tree.nodes.len) |n| {
-        const node: Node.Index = @fromBackingInt(@intCast(n));
-        if (!within(tree, node, body)) continue;
-        const field = parsedText(tree, node) orelse continue;
-        const of = splitOnColon(t, field) orelse continue;
-        if (of.made != split.made) continue;
-        if (tree.nodeTag(field) == .identifier and saysTime(tree.tokenSlice(tree.nodeMainToken(field)))) return true;
-        if (storedAsTime(t, node, function)) return true;
-    }
-    return false;
+    const field = parsedText(tree, call) orelse return false;
+    if (tree.nodeTag(field) == .identifier and saysTime(tree.tokenSlice(tree.nodeMainToken(field)))) return true;
+    return storedAsTime(t, call, function);
 }
 
 /// The text `node` reads, unparenthesized, when it is a call of
@@ -380,19 +451,15 @@ fn saysTime(name: []const u8) bool {
     return false;
 }
 
-/// Whether `function`, anywhere, checks that the text split in `split` is
+/// Whether the function of `tests`, anywhere, checks that the text split in `split` is
 /// digits: a `for` over it whose body calls `isDigit` (`if (c != ':' and
 /// !std.ascii.isDigit(c))`), or a call passed it whose name says digits.
 /// A field of it is then digits too.
-fn splitChecked(t: Types, split: Split, function: Node.Index) bool {
+fn splitChecked(t: Types, split: Split, tests: *const Tests) bool {
     const tree = t.tree;
     var buffer: [1]Node.Index = undefined;
     const text = tree.getNodeSource(tree.fullCall(&buffer, split.made).?.ast.params[1]);
-    const body = tree.nodeData(function).node_and_node[1];
-    for (0..tree.nodes.len) |n| {
-        const node: Node.Index = @fromBackingInt(@intCast(n));
-        if (within(tree, node, body) and checksDigits(tree, node, text)) return true;
-    }
+    for (tests.checks) |check_node| if (checksDigits(tree, check_node, text)) return true;
     return false;
 }
 
@@ -422,32 +489,22 @@ fn captured(t: Types, use: Node.Index) ?Node.Index {
     return null;
 }
 
-/// Whether `function`, anywhere, checks that the text `text` is a slice
+/// Whether the function of `tests`, anywhere, checks that the text `text` is a slice
 /// of is digits: a `for` over the whole of it that leaves the separators
 /// out (`for (text, 0..) |c, i| if (i != 4 and !std.ascii.isDigit(c))`),
 /// or over a slice of it that spans `text` (`for (text[0..19], 0..)`), or
 /// a call passed it whose name says digits. A reader of a date checks it
 /// whole as often after reading its fields as before, and either refuses
 /// the same text.
-fn wholeChecked(tree: *const Ast, text: Node.Index, function: Node.Index) bool {
+fn wholeChecked(tree: *const Ast, text: Node.Index, tests: *const Tests) bool {
     const start = sliceStart(tree, text) orelse return false;
     const end = start.place.plus(width(tree, text) orelse return false);
-    const body = tree.nodeData(function).node_and_node[1];
-    for (0..tree.nodes.len) |n| {
-        const node: Node.Index = @fromBackingInt(@intCast(n));
-        if (!within(tree, node, body)) continue;
+    for (tests.checks) |node| {
         if (checksDigits(tree, node, start.sliced)) return true;
         const loop = tree.fullFor(node) orelse continue;
-        for (loop.ast.inputs) |input| {
-            if (spans(tree, input, start.sliced, start.place, end) and testsDigits(tree, loop.ast.then_expr)) return true;
-        }
+        for (loop.ast.inputs) |input| if (spans(tree, input, start.sliced, start.place, end)) return true;
     }
     return false;
-}
-
-/// Whether `node` is in `body`, a function's.
-fn within(tree: *const Ast, node: Node.Index, body: Node.Index) bool {
-    return tree.firstToken(node) >= tree.firstToken(body) and tree.lastToken(node) <= tree.lastToken(body);
 }
 
 /// Whether `input`, a `for`'s, is a slice of `sliced` from `from` or
@@ -464,32 +521,34 @@ fn spans(tree: *const Ast, input: Node.Index, sliced: []const u8, from: Place, t
 }
 
 /// Whether the byte of `sliced` at `place` is tested against one of
-/// `chars` on the way to the call `call` in `function`: with `==` in the
-/// condition of an `if` whose `then` holds the call (`if (s[i] == '%')`),
-/// or in a local that condition is (`const hex = name[1] == 'x';`); with
-/// `!=` in the condition of an `if` whose `else` holds it, or of an `if`
+/// `chars` on the way to the call `call` in the function of `tests`: with
+/// `==` in the condition of an `if` whose `then` holds the call
+/// (`if (s[i] == '%')`), or in a local that condition is
+/// (`const hex = name[1] == 'x';`); with `!=` in the condition of an `if` whose `else` holds it, or of an `if`
 /// statement before it in a block around it
 /// (`if (name[0] != '#') return null;`); or by a `switch` on the byte, in
 /// whose prong for the character the call is
 /// (`switch (s[i]) { '%' => ... }`).
-fn onTheWay(arena: Allocator, t: Types, call: Node.Index, function: Node.Index, sliced: []const u8, place: Place, chars: []const []const u8) Allocator.Error!bool {
+fn onTheWay(arena: Allocator, t: Types, call: Node.Index, tests: *const Tests, sliced: []const u8, place: Place, chars: []const []const u8) Allocator.Error!bool {
+    const compared = tests.byteAt(sliced, place, chars) != null;
     var child = call;
     var up = t.parents[@backingInt(call)].unwrap();
     while (up) |parent| : ({
         child = parent;
         up = t.parents[@backingInt(parent)].unwrap();
     }) {
-        if (parent == function) return false;
-        if (try testedAround(arena, t, parent, child, sliced, place, chars)) return true;
+        if (parent == tests.function) return false;
+        if (t.tree.fullSwitchCase(parent)) |case| {
+            if (prongFor(t, parent, case, sliced, place, chars)) return true;
+        } else if (compared and try testedAround(arena, t, parent, child, sliced, place, chars)) return true;
     }
     return false;
 }
 
 /// Whether `parent`, around `child` on the way to a call, tests the byte
 /// of `sliced` at `place` against one of `chars`: an `if` with `child` its
-/// `then` and `==` in its condition, or its `else` and `!=`; a prong of a
-/// `switch` on that byte, for one of `chars` (`prongFor`); or a block with
-/// an `if` statement before `child` and `!=` in its condition.
+/// `then` and `==` in its condition, or its `else` and `!=`; or a block
+/// with an `if` statement before `child` and `!=` in its condition.
 fn testedAround(arena: Allocator, t: Types, parent: Node.Index, child: Node.Index, sliced: []const u8, place: Place, chars: []const []const u8) Allocator.Error!bool {
     const tree = t.tree;
     if (tree.fullIf(parent)) |full| {
@@ -497,7 +556,6 @@ fn testedAround(arena: Allocator, t: Types, parent: Node.Index, child: Node.Inde
         const otherwise = full.ast.else_expr.unwrap() orelse return false;
         return child == otherwise and try testedIn(arena, t, full.ast.cond_expr, .bang_equal, sliced, place, chars);
     }
-    if (tree.fullSwitchCase(parent)) |case| return prongFor(t, parent, case, sliced, place, chars);
     var buffer: [2]Node.Index = undefined;
     const statements = tree.blockStatements(&buffer, parent) orelse return false;
     for (statements) |statement| {
@@ -554,15 +612,26 @@ fn holds(arena: Allocator, tree: *const Ast, node: Node.Index, op: Node.Tag, sli
 /// Whether `node`, a `==` or a `!=`, compares the byte of `sliced` at
 /// `place` with one of `chars` (`s[i] == '%'`, `name[0] != '#'`).
 fn compares(tree: *const Ast, node: Node.Index, sliced: []const u8, place: Place, chars: []const []const u8) bool {
-    const lhs, const rhs = tree.nodeData(node).node_and_node;
-    for ([_][2]Node.Index{ .{ lhs, rhs }, .{ rhs, lhs } }) |pair| {
-        const byte, const char = pair;
-        if (tree.nodeTag(char) != .char_literal or tree.nodeTag(byte) != .array_access) continue;
-        const of, const index = tree.nodeData(byte).node_and_node;
-        if (!eqlNoSpace(tree.getNodeSource(of), sliced) or !placeOf(tree, index).eql(place)) continue;
-        for (chars) |c| if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(char)), c)) return true;
-    }
+    const byte = byteCompared(tree, node) orelse return false;
+    if (!eqlNoSpace(byte.sliced, sliced) or !byte.place.eql(place)) return false;
+    for (chars) |char| if (std.mem.eql(u8, byte.char, char)) return true;
     return false;
+}
+
+/// The byte `node`, a `==` or a `!=`, compares with a character, on either
+/// side.
+fn byteCompared(tree: *const Ast, node: Node.Index) ?Tests.Byte {
+    if (tree.nodeTag(node) != .equal_equal and tree.nodeTag(node) != .bang_equal) return null;
+    const lhs, const rhs = tree.nodeData(node).node_and_node;
+    const byte, const char = if (tree.nodeTag(rhs) == .char_literal) .{ lhs, rhs } else .{ rhs, lhs };
+    if (tree.nodeTag(char) != .char_literal or tree.nodeTag(byte) != .array_access) return null;
+    const of, const index = tree.nodeData(byte).node_and_node;
+    return .{
+        .sliced = tree.getNodeSource(of),
+        .place = placeOf(tree, index),
+        .char = tree.tokenSlice(tree.nodeMainToken(char)),
+        .first = tree.firstToken(node),
+    };
 }
 
 /// A place in a text, as written: `base + offset`, `base` empty for a
@@ -638,16 +707,14 @@ fn width(tree: *const Ast, text: Node.Index) ?u64 {
     return to.offset - from.offset;
 }
 
-/// Whether `function`, before the token `before`, passes `sliced` and the
-/// character `char` to one call: a search for it
+/// Whether the function of `tests`, before the token `before`, passes
+/// `sliced` and the character `char` to one call: a search for it
 /// (`std.mem.findScalarPos(u8, s, i, '%')`).
-fn found(tree: *const Ast, function: Node.Index, before: Ast.TokenIndex, sliced: []const u8, char: []const u8) bool {
-    const body = tree.nodeData(function).node_and_node[1];
-    for (0..tree.nodes.len) |n| {
-        const node: Node.Index = @fromBackingInt(@intCast(n));
-        if (!inBefore(tree, node, body, before)) continue;
+fn found(tree: *const Ast, tests: *const Tests, before: Ast.TokenIndex, sliced: []const u8, char: []const u8) bool {
+    for (tests.searches) |node| {
+        if (tree.firstToken(node) >= before) return false;
         var buffer: [1]Node.Index = undefined;
-        const call = tree.fullCall(&buffer, node) orelse continue;
+        const call = tree.fullCall(&buffer, node).?;
         var text = false;
         var searched = false;
         for (call.ast.params) |param| {
@@ -659,48 +726,32 @@ fn found(tree: *const Ast, function: Node.Index, before: Ast.TokenIndex, sliced:
     return false;
 }
 
-/// Whether `function`, anywhere before the token `before`, compares the
-/// byte of `sliced` at `place` with one of `chars`.
-fn marked(tree: *const Ast, function: Node.Index, before: Ast.TokenIndex, sliced: []const u8, place: Place, chars: []const []const u8) bool {
-    const body = tree.nodeData(function).node_and_node[1];
-    for (0..tree.nodes.len) |n| {
-        const node: Node.Index = @fromBackingInt(@intCast(n));
-        if (!inBefore(tree, node, body, before)) continue;
-        if (tree.nodeTag(node) != .equal_equal and tree.nodeTag(node) != .bang_equal) continue;
-        if (compares(tree, node, sliced, place, chars)) return true;
-    }
-    return false;
-}
-
-/// Whether `node` is in `body`, a function's, and starts before the token
-/// `before`.
-fn inBefore(tree: *const Ast, node: Node.Index, body: Node.Index, before: Ast.TokenIndex) bool {
-    return tree.firstToken(node) >= tree.firstToken(body) and tree.firstToken(node) < before;
-}
-
 /// Whether `a` and `b` are the same leaving out spaces: `i+1` and `i + 1`.
 fn eqlNoSpace(a: []const u8, b: []const u8) bool {
+    return orderNoSpace(a, b) == .eq;
+}
+
+/// How `a` sorts against `b`, both without their spaces.
+fn orderNoSpace(a: []const u8, b: []const u8) std.math.Order {
     var i: usize = 0;
     var j: usize = 0;
     while (true) {
         while (i < a.len and std.ascii.isWhitespace(a[i])) i += 1;
         while (j < b.len and std.ascii.isWhitespace(b[j])) j += 1;
-        if (i == a.len or j == b.len) return i == a.len and j == b.len;
-        if (a[i] != b[j]) return false;
+        if (i == a.len or j == b.len) return std.math.order(@intFromBool(i < a.len), @intFromBool(j < b.len));
+        if (a[i] != b[j]) return std.math.order(a[i], b[j]);
         i += 1;
         j += 1;
     }
 }
 
-/// Whether `function`, before the token `before`, checks a byte of the
+/// Whether the function of `tests`, before the token `before`, checks a byte of the
 /// text `text` is a slice of with `isHex` or `isDigit`
 /// (`std.ascii.isHex(s[i + 1])`): an escape's digits checked one by one.
-fn bytesChecked(tree: *const Ast, text: Node.Index, function: Node.Index, before: Ast.TokenIndex) bool {
+fn bytesChecked(tree: *const Ast, text: Node.Index, tests: *const Tests, before: Ast.TokenIndex) bool {
     const start = sliceStart(tree, text) orelse return false;
-    const body = tree.nodeData(function).node_and_node[1];
-    for (0..tree.nodes.len) |n| {
-        const node: Node.Index = @fromBackingInt(@intCast(n));
-        if (!inBefore(tree, node, body, before)) continue;
+    for (tests.checks) |node| {
+        if (tree.firstToken(node) >= before) return false;
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, node) orelse continue;
         const name = syntax.lastName(tree, call.ast.fn_expr) orelse continue;
@@ -899,26 +950,22 @@ fn headerLiteral(literal: []const u8, name: []const u8) bool {
     return rest[0] == ':' and std.mem.trimEnd(u8, rest[1..], " ").len == 0;
 }
 
-/// Whether `function`, before the token `before`, checks that `text` (its
+/// Whether the function of `tests`, before the token `before`, checks that `text` (its
 /// source) is digits: a `for` over it whose body calls `isDigit` or
 /// `isHex`, or compares with `'0'` or `'9'`, or a call with it as an
 /// argument whose name says digits or hex or that is also passed a set of
 /// digits.
-fn checked(tree: *const Ast, text: []const u8, function: Node.Index, before: Ast.TokenIndex) bool {
-    const body = tree.nodeData(function).node_and_node[1];
-    for (0..tree.nodes.len) |n| {
-        const node: Node.Index = @fromBackingInt(@intCast(n));
-        if (!inBefore(tree, node, body, before)) continue;
+fn checked(tree: *const Ast, text: []const u8, tests: *const Tests, before: Ast.TokenIndex) bool {
+    for (tests.checks) |node| {
+        if (tree.firstToken(node) >= before) return false;
         if (checksDigits(tree, node, text)) return true;
     }
     return false;
 }
 
-/// Whether `node` checks that `text` (its source) is digits: a loop over
-/// it, or over its indexes, whose body calls `isDigit` or `isHex`, or compares with `'0'` or
-/// `'9'`, or a call with it as an argument whose name says digits or hex
-/// or that is also passed a set of digits (`"0123456789"`,
-/// `"0123456789abcdefABCDEF"`).
+/// Whether `node`, one of `Tests.checks`, checks that `text` (its source)
+/// is digits: a loop over it, or over its indexes, or a call with it as an
+/// argument.
 fn checksDigits(tree: *const Ast, node: Node.Index, text: []const u8) bool {
     if (tree.fullFor(node)) |loop| {
         for (loop.ast.inputs) |input| if (walks(tree, input, loop.ast.then_expr, text)) return true;
@@ -927,21 +974,25 @@ fn checksDigits(tree: *const Ast, node: Node.Index, text: []const u8) bool {
     if (tree.fullWhile(node)) |loop| return walks(tree, loop.ast.cond_expr, loop.ast.then_expr, text);
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, node) orelse return false;
-    var passed = false;
-    var digits = if (syntax.lastName(tree, call.ast.fn_expr)) |name| saysDigit(name) else false;
-    for (call.ast.params) |param| {
-        const source = tree.getNodeSource(param);
-        if (std.mem.eql(u8, source, text)) passed = true;
-        if (tree.nodeTag(param) == .string_literal and digitSet(source)) digits = true;
-    }
-    return passed and digits;
+    for (call.ast.params) |param| if (std.mem.eql(u8, tree.getNodeSource(param), text)) return true;
+    return false;
 }
 
-/// Whether a loop over `input`, or while it holds, tests each byte of
-/// `text` for a digit in `body`: `input` is `text` itself, or goes up to
+/// Whether the name of what `call` calls says digits or hex (`isDigit`,
+/// `allDigits`), or it is passed a set of digits (`"0123456789"`,
+/// `"0123456789abcdefABCDEF"`).
+fn saysDigits(tree: *const Ast, call: Ast.full.Call) bool {
+    if (syntax.lastName(tree, call.ast.fn_expr)) |name| if (saysDigit(name)) return true;
+    for (call.ast.params) |param| {
+        if (tree.nodeTag(param) == .string_literal and digitSet(tree.getNodeSource(param))) return true;
+    }
+    return false;
+}
+
+/// Whether a loop over `input`, or while it holds, reads each byte of
+/// `text` in `body`, which tests for a digit: `input` is `text` itself, or goes up to
 /// its length, and `body` reads `text` by index (#472).
 fn walks(tree: *const Ast, input: Node.Index, body: Node.Index, text: []const u8) bool {
-    if (!testsDigits(tree, body)) return false;
     if (std.mem.eql(u8, tree.getNodeSource(input), text)) return true;
     return endsAt(tree, input, text) and indexes(tree, body, text);
 }
@@ -1178,6 +1229,10 @@ test "not a lenient escape: checked digits, another marker or place, a number's 
         \\fn searchedLonger(s: []const u8, at: usize) !u16 { const p = std.mem.findScalarPos(u8, s, at, '%') orelse return 0; return std.fmt.parseInt(u16, s[p + 1 .. p + 5], 16); }
         \\fn searchedOther(s: []const u8, t: []const u8, at: usize) !u8 { const p = std.mem.findScalarPos(u8, t, at, '%') orelse return 0; return std.fmt.parseInt(u8, s[p + 1 .. p + 3], 16); }
         \\fn searchedAmp(s: []const u8, at: usize) !u8 { const p = std.mem.findScalarPos(u8, s, at, '&') orelse return 0; return std.fmt.parseInt(u8, s[p + 1 .. p + 3], 16); }
+        \\fn otherWay(s: []const u8, i: usize) u8 { if (s[i] == '+') return std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch 0; return if (s[i] == '%') 1 else 2; }
+        \\fn otherTextWay(s: []const u8, t: []const u8, i: usize) u8 { if (t[i] == '%') return std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch 0; return if (s[i] == '%') 1 else 2; }
+        \\fn otherPlaceWay(s: []const u8, i: usize) u8 { if (s[i + 1] == '%') return std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch 0; return if (s[i] == '%') 1 else 2; }
+        \\fn xAfter(s: []const u8) u8 { if (s[0] != '#') return 0; const n = std.fmt.parseInt(u8, s[1..], 10) catch 0; return if (s[1] == 'x') 0 else n; }
         \\fn searchedUnsigned(s: []const u8, at: usize) !u8 { const p = std.mem.findScalarPos(u8, s, at, '%') orelse return 0; return std.fmt.parseUnsigned(u8, s[p + 1 .. p + 3], 16); }
     ,
         \\10:117 std.fmt.parseInt(s[i + 1 .. i + 3])
@@ -1202,6 +1257,7 @@ test "a field of a date or a time read with parseInt (#362)" {
         \\fn dayOnly(text: []const u8) ?u8 { if (text[4] != '-') return null; for (text[8..10]) |c| if (!std.ascii.isDigit(c)) return null; return std.fmt.parseInt(u8, text[5..7], 10) catch null; }
         \\fn otherSlice(s: []const u8, t: []const u8) ?u8 { if (s[4] != '-') return null; for (t[0..10]) |c| if (!std.ascii.isDigit(c)) return null; return std.fmt.parseInt(u8, s[5..7], 10) catch null; }
         \\fn loopOnly(text: []const u8) ?u8 { if (text[4] != '-') return null; var sum: u32 = 0; for (text[0..10]) |c| sum += c; _ = sum; return std.fmt.parseInt(u8, text[5..7], 10) catch null; }
+        \\fn backwards(s: []const u8) ?u8 { if (s[10] != 'T' or s[7] != '-' or s[4] != '-') return null; return std.fmt.parseInt(u8, s[5..7], 10) catch null; }
     ,
         \\1:173 std.fmt.parseInt(text[0..4])
         \\1:245 std.fmt.parseInt(text[17..19])
@@ -1218,6 +1274,7 @@ test "a field of a date or a time read with parseInt (#362)" {
         \\13:138 std.fmt.parseInt(text[5..7])
         \\14:147 std.fmt.parseInt(s[5..7])
         \\15:136 std.fmt.parseInt(text[5..7])
+        \\16:103 std.fmt.parseInt(s[5..7])
         \\
     );
 }

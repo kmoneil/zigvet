@@ -16,8 +16,8 @@ file src/hollow.zig
 +            return .generic;
 
 == a generic payload the function asks @typeInfo about
--    if (kind == .generic and asksTypeInfo(tree, body, given.payload)) return;
-+    if (false and kind == .generic and asksTypeInfo(tree, body, given.payload)) return;
+-    if (kind == .generic and asksTypeInfo(t, body, given.payload)) return;
++    if (false and kind == .generic and asksTypeInfo(t, body, given.payload)) return;
 
 == deferred stores and unwraps run when the block is left
 -    var nodes = t.withinEach(statements, .no_defers);

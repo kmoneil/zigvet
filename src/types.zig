@@ -26,11 +26,13 @@ pub const Types = struct {
     written: Written = .{},
     /// Every name the file writes, for `mentions`. Null where `names` is.
     words: ?*Words = null,
+    /// What the file changes, for `changes`. Null where `names` is.
+    changing: ?*Changing = null,
 
     pub fn init(arena: Allocator, tree: *const Ast) Allocator.Error!Types {
         const parents = try arena.alloc(Node.OptionalIndex, tree.nodes.len);
         const written: Written = try .read(arena, tree, parents);
-        return .{ .tree = tree, .parents = parents, .names = try .create(arena, tree), .written = written, .words = try .create(arena, tree) };
+        return .{ .tree = tree, .parents = parents, .names = try .create(arena, tree), .written = written, .words = try .create(arena, tree), .changing = try .create(arena, tree) };
     }
 
     /// Whether `node` writes the name `name` anywhere, as a use, a
@@ -42,6 +44,12 @@ pub const Types = struct {
     /// Where `node` writes the name `name`, in source order.
     pub fn mentionsIn(t: Types, node: Node.Index, name: []const u8) []const Word {
         return t.words.?.between(t.tree, name, t.tree.firstToken(node), t.tree.lastToken(node));
+    }
+
+    /// What assigns to a place or takes the address of one with its
+    /// operator between the tokens `first` and `last`, in source order.
+    pub fn changes(t: Types, first: Ast.TokenIndex, last: Ast.TokenIndex) []const Node.Index {
+        return t.changing.?.between(t.tree, first, last);
     }
 
     /// Those of `statements`, which follow each other in a block, that
@@ -399,6 +407,13 @@ pub const Types = struct {
     pub fn localInit(t: Types, use: Node.Index) ?Node.Index {
         const decl = t.localDecl(use, t.tree.tokenSlice(t.tree.nodeMainToken(use))) orelse return null;
         return decl.ast.init_node.unwrap();
+    }
+
+    /// What the `const` local that `use`, an identifier, names is given.
+    /// Null for a `var`, whose value may be another by then.
+    pub fn localConst(t: Types, use: Node.Index) ?Node.Index {
+        const decl = t.localDecl(use, t.tree.tokenSlice(t.tree.nodeMainToken(use))) orelse return null;
+        return if (t.tree.tokenTag(decl.ast.mut_token) == .keyword_const) decl.ast.init_node.unwrap() else null;
     }
 
     /// The local `name` declared before `use` in a block around it.
@@ -896,6 +911,53 @@ const Words = struct {
         if (by_length != .eq) return by_length;
         const by_name = std.mem.order(u8, tree.source[word.start..][0..word.length], name);
         return if (by_name != .eq) by_name else std.math.order(word.token, token);
+    }
+};
+
+/// Every node of a file that assigns to a place or takes the address of
+/// one, sorted at the first question by its operator, its main token. A
+/// rule asks what changes between two tokens for each sum or quotient of a
+/// file: read from the file's nodes each time, thousands took minutes.
+const Changing = struct {
+    found: []Node.Index,
+    ready: bool = false,
+
+    fn create(arena: Allocator, tree: *const Ast) Allocator.Error!*Changing {
+        var count: usize = 0;
+        for (tree.nodes.items(.tag)) |tag| count += @intFromBool(isChange(tag));
+        const changing = try arena.create(Changing);
+        changing.* = .{ .found = try arena.alloc(Node.Index, count) };
+        return changing;
+    }
+
+    fn isChange(tag: Node.Tag) bool {
+        return tag == .address_of or std.mem.startsWith(u8, @tagName(tag), "assign");
+    }
+
+    fn between(c: *Changing, tree: *const Ast, first: Ast.TokenIndex, last: Ast.TokenIndex) []const Node.Index {
+        if (!c.ready) c.gather(tree);
+        const from = std.sort.partitionPoint(Node.Index, c.found, .{ tree, first }, isBefore);
+        const to = std.sort.partitionPoint(Node.Index, c.found, .{ tree, last +| 1 }, isBefore);
+        return c.found[from..@max(from, to)];
+    }
+
+    fn isBefore(at: struct { *const Ast, Ast.TokenIndex }, node: Node.Index) bool {
+        return at[0].nodeMainToken(node) < at[1];
+    }
+
+    fn gather(c: *Changing, tree: *const Ast) void {
+        var len: usize = 0;
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            if (!isChange(tag)) continue;
+            c.found[len] = @fromBackingInt(@intCast(i));
+            len += 1;
+        }
+        std.mem.sortUnstable(Node.Index, c.found, tree, struct {
+            fn less(source: *const Ast, a: Node.Index, b: Node.Index) bool {
+                return source.nodeMainToken(a) < source.nodeMainToken(b);
+            }
+        }.less);
+        c.ready = true;
     }
 };
 
