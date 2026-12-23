@@ -85,6 +85,9 @@ const Rule = struct {
     tree: *const Ast,
     findings: *std.ArrayList(Finding),
     types: types.Types,
+    /// What `settling` found in each block, by where it first mentions the
+    /// name.
+    settled: std.AutoHashMapUnmanaged(struct { Node.Index, Ast.TokenIndex }, []const usize) = .empty,
 
     /// Reports `errdefer_node`, which frees `name`, if a statement after it
     /// in its block hands `name` to a value that an errdefer after that
@@ -97,7 +100,9 @@ const Rule = struct {
         var buffer: [2]Node.Index = undefined;
         const statements = tree.blockStatements(&buffer, block) orelse return;
         const at = std.mem.findScalar(Node.Index, statements, errdefer_node) orelse return;
-        for (statements[at + 1 ..], at + 1..) |statement, index| {
+        for (try r.settling(block, statements, name)) |index| {
+            if (index <= at) continue;
+            const statement = statements[index];
             if (syntax.assigns(tree, statement, name)) return;
             const handover = try r.handedOver(statement, name) orelse continue;
             for (statements[index + 1 ..], index + 1..) |later, later_index| {
@@ -118,6 +123,23 @@ const Rule = struct {
             }
             return;
         }
+    }
+
+    /// The places among `statements`, those of `block`, of what settles
+    /// where the memory `name` holds goes: a store to the name, or a
+    /// declaration that names it.
+    fn settling(r: *Rule, block: Node.Index, statements: []const Node.Index, name: []const u8) Allocator.Error![]const usize {
+        const tree = r.tree;
+        var naming = r.types.mentioning(statements, name);
+        if (naming.words.len == 0) return &.{};
+        const entry = try r.settled.getOrPut(r.arena, .{ block, naming.words[0].token });
+        if (entry.found_existing) return entry.value_ptr.*;
+        var found: std.ArrayList(usize) = .empty;
+        while (naming.next()) |at| {
+            if (tree.fullVarDecl(statements[at]) != null or syntax.assigns(tree, statements[at], name)) try found.append(r.arena, at);
+        }
+        entry.value_ptr.* = found.items;
+        return found.items;
     }
 
     /// `statement` as a declaration made by a call of the file's own that
