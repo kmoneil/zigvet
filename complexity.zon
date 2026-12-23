@@ -20,10 +20,10 @@
         "src/children.zig",
         "src/types.zig",
     },
-    // What runs no check: the build, the case corpus's runner and the rule
-    // tests' expectations. Held to the critical limits alone, as a test
+    // What no run of zigvet goes through: the build, the case corpus's
+    // runner, the fuzzer and the rule tests' expectations. Held to the critical limits alone, as a test
     // block is.
-    .cold = .{ "build.zig", "src/cases.zig", "src/expect.zig" },
+    .cold = .{ "build.zig", "src/cases.zig", "src/expect.zig", "src/fuzz.zig" },
     // The case corpus: code wrong on purpose, read by the tests as data.
     .exclude = .{"test/cases"},
 }
