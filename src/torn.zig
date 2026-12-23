@@ -65,7 +65,7 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
         if (resetOnError(t, node, tree.getNodeSource(place))) continue;
         try findings.append(arena, .{
             .offset = tree.tokenStart(tree.firstToken(place)),
-            .hint = hint,
+            .hint = try hintFor(arena, t, place),
             .detail = .{ .torn = .{
                 .place = tree.getNodeSource(place),
                 .fails = what(tree, point),
@@ -74,7 +74,19 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
     }
 }
 
-const hint = "write the initializer's type (`T{ ... }`), which makes it whole before it is stored, or make what can fail first (`const v = try ...;`), so a failure leaves the place as it was";
+/// What to do about `place`, stored in as it is made. Its type is named
+/// where the file shows it; one with no name cannot be written again.
+fn hintFor(arena: Allocator, t: types.Types, place: Node.Index) Allocator.Error![]const u8 {
+    const first = "make what can fail first (`const v = try ...;`), so a failure leaves the place as it was";
+    var name: []const u8 = "T";
+    if (t.typeOf(place, 0)) |of| {
+        const held = types.payload(t.tree, of) orelse of;
+        var buffer: [2]Node.Index = undefined;
+        if (t.tree.fullContainerDecl(&buffer, held) != null) return first;
+        name = t.tree.getNodeSource(held);
+    }
+    return arena.print("write the initializer's type (`{s}{{ ... }}`), which makes it whole before it is stored, or " ++ first, .{name});
+}
 
 /// The struct or array initializer `node` is, through parentheses, with no
 /// type written: `.{ ... }`. One with its type written, `T{ ... }` or
@@ -266,6 +278,32 @@ test "only an initializer with no type written is built in place (#480)" {
         \\11:47 self.pair <- self.gpa.alloc
         \\
     );
+}
+
+test "the hint names the type, when it has a name" {
+    const code =
+        \\const Pending = struct { start: usize, buf: []u8 };
+        \\const Editor = struct {
+        \\    gpa: Allocator,
+        \\    named: ?Pending = null,
+        \\    unnamed: ?struct {
+        \\        start: usize,
+        \\        buf: []u8,
+        \\    } = null,
+        \\    fn deinit(self: *Editor) void { if (self.named) |p| self.gpa.free(p.buf); if (self.unnamed) |p| self.gpa.free(p.buf); }
+        \\    fn one(self: *Editor, n: usize) !void { self.named = .{ .start = n, .buf = try self.gpa.alloc(u8, n) }; }
+        \\    fn two(self: *Editor, n: usize) !void { self.unnamed = .{ .start = n, .buf = try self.gpa.alloc(u8, n) }; }
+        \\};
+    ;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tree: Ast = try .parse(arena, code, .{});
+    var findings: std.ArrayList(Finding) = .empty;
+    try check(arena, try .init(arena, &tree), &findings);
+    try std.testing.expectEqual(2, findings.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, findings.items[0].hint, "write the initializer's type (`Pending{ ... }`)"));
+    try std.testing.expect(std.mem.startsWith(u8, findings.items[1].hint, "make what can fail first"));
 }
 
 test "not reported: half-written, a type not shown, no deinit, a local, made here, reset, init, a fallback" {

@@ -67,8 +67,14 @@ Not reported:
 
 ```
 path:line:col: shallow: `gpa.destroy(t)` frees the box `t` points to, not what `Tree.build` put in `t.*`: when check fails here, that leaks
-    hint: release what it holds in an `errdefer` right after the fill (`errdefer t.deinit();`), which runs before `gpa.destroy(t)`
+    hint: release what `t` holds in an `errdefer` right after the fill (`errdefer t.deinit();`), which runs before `gpa.destroy(t)`
 ```
+
+The release in the hint is the one the file shows: `deinit` with the
+arguments the type of the file's own declares, `gpa.free(t.name)` for a
+slice, `gpa.destroy(t.node)` for a pointer. Where the type is another
+file's, the hint gives none
+([#471](https://github.com/kmoneil/zigvet/issues/471)).
 
 ## Found in real code
 

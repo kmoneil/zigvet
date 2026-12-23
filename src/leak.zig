@@ -90,6 +90,7 @@ const refill = @import("refill.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const syntax = @import("syntax.zig");
+const torn = @import("torn.zig");
 const types = @import("types.zig");
 const unlock = @import("unlock.zig");
 
@@ -124,13 +125,27 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
     }
 }
 
+/// `call`, a release, as a `defer` can run it: with the `_ =` or the
+/// `catch` it is written with, which a result needs there too, and a
+/// `catch {}` for the `try` that a `defer` cannot hold (#471).
+fn deferrable(arena: Allocator, t: types.Types, call: Node.Index) Allocator.Error![]const u8 {
+    const tree = t.tree;
+    const text = tree.getNodeSource(call);
+    const parent = t.parents[@backingInt(call)].unwrap() orelse return text;
+    return switch (tree.nodeTag(parent)) {
+        .assign => if (syntax.isName(tree, tree.nodeData(parent).node_and_node[0], "_")) tree.getNodeSource(parent) else text,
+        .@"catch" => if (tree.nodeData(parent).node_and_node[0] != call) text else if (torn.returns(tree, parent)) try arena.print("{s} catch {{}}", .{text}) else tree.getNodeSource(parent),
+        .@"try" => try arena.print("{s} catch {{}}", .{text}),
+        else => text,
+    };
+}
+
 /// What to do about a local left unreleased by its `release`, with
 /// `later` the statements after it is made: move a `defer` or `errdefer`
 /// written too late up, or release it in a `defer` written right after it
 /// is made, an `errdefer` when the function hands it out or stores it.
 fn hintFor(arena: Allocator, t: types.Types, later: []const Node.Index, name: []const u8, release: Release) Allocator.Error![]const u8 {
-    const tree = t.tree;
-    const release_source = tree.getNodeSource(release.call);
+    const release_source = try deferrable(arena, t, release.call);
     if (release.deferred) |keyword| {
         return arena.print("move the `{s}` up to right after it is made (`{s} {s};`), so a failure cannot skip it", .{ keyword, keyword, release_source });
     }
@@ -297,20 +312,9 @@ const Rule = struct {
     fn leakedAt(r: *Rule, statements: []const Node.Index, name: []const u8, empty: bool, release: Release) Allocator.Error!?Node.Index {
         const tree = r.tree;
         const end = statements[statements.len - 1];
-        var between = statements[0 .. statements.len - 1];
+        const between = statements[0 .. statements.len - 1];
         // How many of them come before it holds anything.
         var held: usize = 0;
-        // A release that is the statement itself has no way to it.
-        var on_the_way = release.branched;
-        // A `defer` or `errdefer` that names it covers what follows.
-        var naming = r.types.mentioning(between, name);
-        while (naming.next()) |k| {
-            if (isDeferred(tree, between[k])) {
-                between = between[0..k];
-                on_the_way = false;
-                break;
-            }
-        }
         if (assigns(r.types, between, name)) return null;
         // Made empty, it holds nothing until the first statement that uses
         // it, so a failure there leaks nothing.
@@ -323,12 +327,14 @@ const Rule = struct {
             // way leaves what it had put in (#437).
             held = if (try r.filledBy(between[first], name)) first else first + 1;
         }
-        // One that settles it settles it for all that follow (#470).
+        // One that settles it, a `defer` or `errdefer` that names it among
+        // them, settles it for all that follow (#470).
         for (between, 0..) |statement, k| {
             if (k >= held) if (try r.failureIn(statement, statement, name)) |point| return point;
             if (r.types.mentions(statement, name) and try r.settles(statement, name)) return null;
         }
-        return if (on_the_way) try r.failureIn(end, end, name) else null;
+        // A release that is the statement itself has no way to it.
+        return if (release.branched) try r.failureIn(end, end, name) else null;
     }
 
     /// Whether `statement` hands the address of the local `name` to a call

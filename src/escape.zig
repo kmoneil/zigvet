@@ -2443,6 +2443,11 @@ const Rule = struct {
         if (binding.type_expr == .none or (sink != .outer_local and r.walksOwnArray(input))) {
             return if (sink == .outer_local) hint_turn else otherwise;
         }
+        // A pointer capture needs what the loop walks to be a pointer or a
+        // slice, which an array written alone is not (#471).
+        if (r.walksOwnArray(input) and isPlace(r.tree, ints.unparen(r.tree, input))) {
+            return r.arena.print("walk the array by its address, `&{s}`, and capture by pointer, `|*{s}|`, to point into it rather than a copy made for one turn", .{ r.tree.getNodeSource(input), binding.name });
+        }
         return r.arena.print("capture it by pointer, `|*{s}|`, to point into what the loop walks rather than a copy made for one turn", .{binding.name});
     }
 

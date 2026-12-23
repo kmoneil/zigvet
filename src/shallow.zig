@@ -71,7 +71,7 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
             const point, const failing = failsAfter(t, after, box) orelse continue;
             try findings.append(arena, .{
                 .offset = tree.tokenStart(tree.firstToken(point)),
-                .hint = try hintFor(arena, tree, after[failing + 1 ..], box, fill),
+                .hint = try hintFor(arena, t, after[failing + 1 ..], box, fill),
                 .detail = .{ .shallow = .{
                     .box = box.name,
                     .release = tree.getNodeSource(box.call),
@@ -179,13 +179,36 @@ fn empties(tree: *const Ast, statement: Node.Index, name: []const u8) bool {
 /// What to do about `box`, with `later` the statements after the one that
 /// fails: move up a `defer` or `errdefer` written there that names it, or
 /// write one right after the fill.
-fn hintFor(arena: Allocator, tree: *const Ast, later: []const Node.Index, box: Box, fill: Fill) Allocator.Error![]const u8 {
+fn hintFor(arena: Allocator, t: Types, later: []const Node.Index, box: Box, fill: Fill) Allocator.Error![]const u8 {
+    const tree = t.tree;
     for (later) |statement| {
         if (!releases(tree, statement, box.name)) continue;
         return arena.print("move `{s};` up to right after the fill, so a failure before it cannot skip it", .{tree.getNodeSource(statement)});
     }
     const holder = if (tree.nodeTag(fill.place) == .deref) box.name else tree.getNodeSource(fill.place);
-    return arena.print("release what it holds in an `errdefer` right after the fill (`errdefer {s}.deinit();`), which runs before `{s}`", .{ holder, tree.getNodeSource(box.call) });
+    const how = if (try releaseOf(arena, t, box, fill, holder)) |release| try arena.print(" (`errdefer {s};`)", .{release}) else "";
+    return arena.print("release what `{s}` holds in an `errdefer` right after the fill{s}, which runs before `{s}`", .{ holder, how, tree.getNodeSource(box.call) });
+}
+
+/// How `holder`, what was filled, is released, when its type shows it: a
+/// slice or a pointer goes back to the allocator, and a type of the file's
+/// is `deinit`ed as it declares that (#471).
+fn releaseOf(arena: Allocator, t: Types, box: Box, fill: Fill, holder: []const u8) Allocator.Error!?[]const u8 {
+    const tree = t.tree;
+    const made = if (t.callee(fill.function)) |found| if (types.returned(tree, found[0])) |of| types.payload(tree, of) orelse of else null else null;
+    const type_expr = t.aliased(t.typeOf(fill.place, 0) orelse made orelse return null);
+    const allocator = tree.getNodeSource(box.allocator);
+    if (tree.fullPtrType(type_expr)) |pointer| {
+        return try arena.print("{s}.{s}({s})", .{ allocator, if (pointer.size == .slice) "free" else "destroy", holder });
+    }
+    const container = t.containerOf(type_expr, 0) orelse return null;
+    const fn_decl = t.member(container, .function, "deinit") orelse return null;
+    var buffer: [1]Node.Index = undefined;
+    return switch (tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?.ast.params.len) {
+        1 => try arena.print("{s}.deinit()", .{holder}),
+        2 => try arena.print("{s}.deinit({s})", .{ holder, allocator }),
+        else => null,
+    };
 }
 
 /// Whether `statement` is a `defer` or `errdefer` whose expression names

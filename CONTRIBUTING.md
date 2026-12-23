@@ -45,7 +45,8 @@ lowercase word for what it catches.
 
 A rule lives in three places: its code and unit tests in `src/<rule>.zig`,
 its cases in `test/cases/<rule>/`, and its page in `docs/rules/<rule>.md`,
-with `title` and `parent: Rules` front matter at its top. A new rule also
+with `title` and `parent: Rules` front matter at its top. Its hint is tried
+in `test/hints/` (below). A new rule also
 gets a row in the tables in the README and in `docs/rules/index.md`, and a
 link in the list on the site's home page, `docs/index.md`.
 
@@ -72,6 +73,19 @@ for the host and for each system CI tests on that the host is not
 rejects fails on a Mac too, not first in CI
 ([#210](https://github.com/kmoneil/zigvet/issues/210)). The compiles run
 at once, as many as there are CPUs.
+
+### The hints
+
+Each rule's hint is tried, in `test/hints/<rule>.zig` or
+`<rule>_<what>.zig`: a sample the rule reports, and under `// hint` the
+edit that does what its hint says, whole lines with `-` for what is there
+and `+` for what replaces it. `src/hints.zig` checks that the sample is
+reported by that rule alone, that the lines added hold code the hint
+quotes, that nothing is reported after the edit, and that the Zig compiler
+takes both ([#471](https://github.com/kmoneil/zigvet/issues/471),
+[#472](https://github.com/kmoneil/zigvet/issues/472)). An edit that does
+what the hint says in code of its own is headed `// hint, in other words`.
+A new rule needs a file there, and so does a hint that takes a new form.
 
 ### When findings move
 
