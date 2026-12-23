@@ -40,6 +40,23 @@ fn small(n: u32) usize {
     return (std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable).len;
 }
 
+// Nor a number something bounds: a container's constant, a mask, a shift,
+// or the prong of a switch it is printed in (#485).
+const port: u16 = 80;
+fn bounded(x: u32) usize {
+    var buf: [3]u8 = undefined;
+    const low: u32 = x & 0xff;
+    const high: u32 = x >> 24;
+    var n = (std.fmt.bufPrint(&buf, "{d}", .{port}) catch unreachable).len;
+    n += (std.fmt.bufPrint(&buf, "{d}", .{low}) catch unreachable).len;
+    n += (std.fmt.bufPrint(&buf, "{d}", .{high}) catch unreachable).len;
+    switch (x) {
+        0...99 => n += (std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable).len,
+        else => {},
+    }
+    return n;
+}
+
 const User = struct { id: u128 };
 const Ctx = struct { current_user: ?User };
 
@@ -52,6 +69,7 @@ comptime {
     _ = &wide;
     _ = &writeCount;
     _ = &small;
+    _ = &bounded;
 }
 
 // error
