@@ -31,6 +31,7 @@ const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
 const expect = @import("expect.zig");
+const paths = @import("paths.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const types = @import("types.zig");
@@ -121,7 +122,7 @@ fn failure(t: types.Types, statements: []const Node.Index, holder: []const u8, m
         while (nodes.next()) |node| {
             const fails = switch (tree.nodeTag(node)) {
                 .@"try" => true,
-                .@"return" => returnsError(tree, t.parents, node),
+                .@"return" => paths.returnsError(t, node),
                 else => false,
             };
             if (!fails or unlockedBefore(tree, t.parents, node, statement, holder, method)) continue;
@@ -149,42 +150,6 @@ fn unlockedBefore(tree: *const Ast, parents: []const Node.OptionalIndex, node: N
             }
         }
         if (parent == statement) return false;
-    }
-    return false;
-}
-
-/// Whether `node`, a `return`, returns an error: `error.X`, or what a
-/// capture around it caught, a `catch |err|`'s, or the `else |err|` of an
-/// `if` or a `while` on an error union, when `node` is in that `else`.
-/// Every rule that asks this asks it here.
-pub fn returnsError(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.Index) bool {
-    const value = tree.nodeData(node).opt_node.unwrap() orelse return false;
-    if (tree.nodeTag(value) == .error_value) return true;
-    if (tree.nodeTag(value) != .identifier) return false;
-    const name = tree.tokenSlice(tree.nodeMainToken(value));
-    var child = node;
-    var up = parents[@backingInt(node)].unwrap();
-    while (up) |parent| : ({
-        child = parent;
-        up = parents[@backingInt(parent)].unwrap();
-    }) {
-        const caught = switch (tree.nodeTag(parent)) {
-            .fn_decl, .test_decl => return false,
-            .@"catch" => caught: {
-                const token = tree.nodeMainToken(parent);
-                break :caught if (tree.tokenTag(token + 1) == .pipe) token + 2 else null;
-            },
-            .@"if" => caught: {
-                const full = tree.fullIf(parent).?;
-                break :caught if ((full.ast.else_expr.unwrap() orelse break :caught null) == child) full.error_token else null;
-            },
-            .@"while" => caught: {
-                const full = tree.fullWhile(parent).?;
-                break :caught if ((full.ast.else_expr.unwrap() orelse break :caught null) == child) full.error_token else null;
-            },
-            else => null,
-        };
-        if (caught) |token| if (std.mem.eql(u8, tree.tokenSlice(token), name)) return true;
     }
     return false;
 }
@@ -261,6 +226,15 @@ test "a lock left held by an error an else capture returns (#118)" {
     ,
         \\1:35 log.mutex <- err
         \\2:28 self.mutex <- err
+        \\
+    );
+}
+
+test "a lock left held by an error a switch prong captured (#468)" {
+    try expectUnlock(
+        \\fn prong(self: *S) !void { self.mutex.lock(); self.flush() catch |err| switch (err) { error.Two => {}, else => |e| return e }; self.mutex.unlock(); }
+    ,
+        \\1:28 self.mutex <- e
         \\
     );
 }

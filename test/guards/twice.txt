@@ -16,8 +16,8 @@ file src/twice.zig
 +        if (false and !plain and t.inTest(defer_node)) continue;
 
 == a release safe to run twice
--        if (try safeTwice(arena, t, call.ast.fn_expr, elsewhere)) continue;
-+        if (false and try safeTwice(arena, t, call.ast.fn_expr, elsewhere)) continue;
+-        if (try safeTwice(arena, t, call.ast.fn_expr, &clearing, elsewhere)) continue;
++        if (false and try safeTwice(arena, t, call.ast.fn_expr, &clearing, elsewhere)) continue;
 
 == a queue's close
 -    if (closesQueue(t, fn_expr)) return true;
@@ -64,8 +64,8 @@ file src/twice.zig
 +            if (false and reassigns(t, next, handed)) return null;
 
 == under an errdefer, a path that leaves without failing
--                .@"return", .@"break", .@"continue" => return null,
-+                .@"return", .@"break", .@"continue" => {},
+-            if (paths.ends(t, next)) return null;
++            if (false and paths.ends(t, next)) return null;
 
 == under a defer, a name assigned again on the way out
 -        if (reassigns(t, statement, handed)) return .spared;
@@ -80,24 +80,8 @@ file src/twice.zig
 +        const of = argument;
 
 == under a defer, a statement that never returns
--        if (neverReturns(t, statement)) return .spared;
-+        if (false and neverReturns(t, statement)) return .spared;
-
-== unreachable
--        .unreachable_literal => return true,
-+        .unreachable_literal => return false,
-
-== @panic
--        .builtin_call_two, .builtin_call_two_comma => return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(statement)), "@panic"),
-+        .builtin_call_two, .builtin_call_two_comma => return false,
-
-== a call of an exit by its name
--        if (std.mem.eql(u8, name, word)) return true;
-+        if (false and std.mem.eql(u8, name, word)) return true;
-
-== a function of the file declared noreturn
--    return std.mem.eql(u8, tree.getNodeSource(return_type), "noreturn");
-+    return false and std.mem.eql(u8, tree.getNodeSource(return_type), "noreturn");
+-        if (paths.neverReturns(t, statement)) return .spared;
++        if (false and paths.neverReturns(t, statement)) return .spared;
 
 == a continue of a labeled switch, not followed
 -            .@"break", .@"continue" => return if (grow.jumpTarget(tree, t.parents, statement)) |target| .{ .jumps = target } else .spared,
@@ -131,3 +115,50 @@ file src/twice.zig
 == under an errdefer, a returned call of the file whose body never fails
 -    if (!types.canFail(tree, fn_decl) or !mayFail(t, fn_decl)) return null;
 +    if (!types.canFail(tree, fn_decl) or (false and !mayFail(t, fn_decl))) return null;
+
+== a block that releases and resets, inside the body (#473)
+-    return clearedIn(t, body, &found) and found;
++    return false and clearedIn(t, body, &found) and found;
+
+== each block that releases, not one of them (#473)
+-        if (!stores and !clearedIn(t, node, found)) return false;
++        if (false and !stores and !clearedIn(t, node, found)) return false;
+
+== a release outside the block that resets (#473)
+-        found.* = found.* or stores and releasesIn(t, node);
++        found.* = found.* or stores;
+
+== a store to a local of the function resets nothing (#473)
+-        if (!syntax.isName(tree, root, "_") and !t.isLocal(root)) return true;
++        if (!syntax.isName(tree, root, "_")) return true;
+
+== only what the release goes through, not another field (#474)
+-        if (kept.rootOf(tree, of) != null and syntax.overlaps(tree, place, of)) return true;
++        if (kept.rootOf(tree, of)) |root| if (syntax.isName(tree, kept.rootOf(tree, place) orelse continue, tree.tokenSlice(tree.nodeMainToken(root)))) return true;
+
+# How a path ends, which twice shares with the other rules (#468, #475).
+file src/paths.zig
+
+== unreachable
+-        .unreachable_literal => return true,
++        .unreachable_literal => return false,
+
+== @panic
+-        .builtin_call_two, .builtin_call_two_comma => return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(statement)), "@panic"),
++        .builtin_call_two, .builtin_call_two_comma => return false,
+
+== a call of an exit by its name
+-        if (std.mem.eql(u8, name, word)) return true;
++        if (false and std.mem.eql(u8, name, word)) return true;
+
+== a function of the file declared noreturn
+-    return std.mem.eql(u8, tree.getNodeSource(return_type), "noreturn");
++    return false and std.mem.eql(u8, tree.getNodeSource(return_type), "noreturn");
+
+== an error a switch prong captured, when the switch is on one caught (#468)
+-            .@"switch", .switch_comma => syntax.stripped(tree, tree.fullSwitch(by).?.ast.condition),
++            .@"switch", .switch_comma => return true,
+
+== what a prong captures at all (#468)
+-            .switch_case_one, .switch_case, .switch_case_inline_one, .switch_case_inline => tree.fullSwitchCase(parent).?.payload_token,
++            .switch_case_one, .switch_case, .switch_case_inline_one, .switch_case_inline => null,

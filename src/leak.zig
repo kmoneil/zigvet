@@ -85,6 +85,7 @@ const Allocator = std.mem.Allocator;
 
 const expect = @import("expect.zig");
 const kept = @import("kept.zig");
+const paths = @import("paths.zig");
 const refill = @import("refill.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
@@ -297,6 +298,8 @@ const Rule = struct {
         const tree = r.tree;
         const end = statements[statements.len - 1];
         var between = statements[0 .. statements.len - 1];
+        // How many of them come before it holds anything.
+        var held: usize = 0;
         // A release that is the statement itself has no way to it.
         var on_the_way = release.branched;
         // A `defer` or `errdefer` that names it covers what follows.
@@ -318,10 +321,13 @@ const Rule = struct {
             } else return null;
             // A call handed its address fills it, and one that fails part
             // way leaves what it had put in (#437).
-            between = between[if (try r.filledBy(between[first], name)) first else first + 1..];
+            held = if (try r.filledBy(between[first], name)) first else first + 1;
         }
-        if (between.len == 0 and !on_the_way) return null;
-        if (try r.failure(between, name)) |point| return point;
+        // One that settles it settles it for all that follow (#470).
+        for (between, 0..) |statement, k| {
+            if (k >= held) if (try r.failureIn(statement, statement, name)) |point| return point;
+            if (r.types.mentions(statement, name) and try r.settles(statement, name)) return null;
+        }
         return if (on_the_way) try r.failureIn(end, end, name) else null;
     }
 
@@ -449,19 +455,10 @@ const Rule = struct {
         return r.namespaces.?.contains(name);
     }
 
-    /// The first error exit in `statements`, on a path that does not
-    /// release the local `name` first: a `try`, a `return error.X`, or a
-    /// `return` of what a capture caught. A failed `expect` ends the test
-    /// it is in, and is not one.
-    fn failure(r: *Rule, statements: []const Node.Index, name: []const u8) Allocator.Error!?Node.Index {
-        for (statements) |statement| {
-            if (try r.failureIn(statement, statement, name)) |point| return point;
-        }
-        return null;
-    }
-
     /// The first error exit in `root`, which is `statement` or a part of
-    /// it, as `failure` finds them.
+    /// it, on a path that does not release the local `name` first: a
+    /// `try`, a `return error.X`, or a `return` of what a capture caught.
+    /// A failed `expect` ends the test it is in, and is not one.
     fn failureIn(r: *Rule, root: Node.Index, statement: Node.Index, name: []const u8) Allocator.Error!?Node.Index {
         const tree = r.tree;
         var nodes = r.types.within(root, .no_defers);
@@ -470,7 +467,7 @@ const Rule = struct {
             const fails = switch (tree.nodeTag(node)) {
                 .@"try" => !std.mem.startsWith(u8, unlock.what(tree, node), "expect") and
                     std.mem.find(u8, unlock.what(tree, node), ".expect") == null,
-                .@"return" => unlock.returnsError(tree, r.types.parents, node),
+                .@"return" => paths.returnsError(r.types, node),
                 else => false,
             };
             if (!fails or try r.handledBefore(node, statement, name)) continue;
@@ -498,13 +495,10 @@ const Rule = struct {
     /// settles the local `name` before `node` is reached (`settledBy`).
     fn handledBefore(r: *Rule, node: Node.Index, statement: Node.Index, name: []const u8) Allocator.Error!bool {
         var child = node;
-        var up = r.types.parents[@backingInt(node)].unwrap();
-        while (up) |parent| : ({
-            child = parent;
-            up = r.types.parents[@backingInt(parent)].unwrap();
-        }) {
+        while (child != statement) {
+            const parent = r.types.parents[@backingInt(child)].unwrap() orelse return false;
             if (try r.settledBy(parent, child, name)) return true;
-            if (parent == statement) return false;
+            child = parent;
         }
         return false;
     }
@@ -526,11 +520,18 @@ const Rule = struct {
         const inner = tree.blockStatements(&buffer, parent) orelse return false;
         for (inner) |s| {
             if (s == child) return false;
-            if (try r.releaseIn(s, name) != null or stores(r.types, s, name)) return true;
-            if (isDeferred(tree, s) and r.types.mentions(s, name)) return true;
-            if (!exits(tree, s) and try r.releasedWithin(s, name) != null) return true;
+            if (try r.settles(s, name)) return true;
         }
         return false;
+    }
+
+    /// Whether `statement` settles the local `name` for what follows it in
+    /// its block, as `settledBy` says.
+    fn settles(r: *Rule, statement: Node.Index, name: []const u8) Allocator.Error!bool {
+        const tree = r.tree;
+        if (try r.releaseIn(statement, name) != null or stores(r.types, statement, name)) return true;
+        if (isDeferred(tree, statement) and r.types.mentions(statement, name)) return true;
+        return !exits(tree, statement) and try r.releasedWithin(statement, name) != null;
     }
 };
 
@@ -995,4 +996,22 @@ test "not reported: a defer right after, a step that cannot fail, nothing in it 
         \\fn none(gpa: Allocator, it: *Iterator) ![]const u8 { const versions = try collect(gpa, it); if (versions.len == 0) return error.NotFound; defer gpa.free(versions); return pick(versions); }
         \\fn settled(gpa: Allocator, ui: *Ui) !void { const work = try gpa.create(Work); ui.post(work) catch { if (!work.begun) gpa.destroy(work); return error.Stopped; }; defer gpa.destroy(work); try wait(work); }
     , "");
+}
+
+test "not reported: stored before the failure, whose result is kept (#470)" {
+    try expectLeaks(
+        \\fn fill(h: *H) !void { const buf = try h.gpa.alloc(u8, 10); h.buf = buf; const n = try h.read(); if (n < 4) { h.buf = &.{}; h.gpa.free(buf); return error.Short; } }
+        \\fn bare(h: *H) !void { const buf = try h.gpa.alloc(u8, 10); h.buf = buf; try h.read(); if (h.n < 4) { h.buf = &.{}; h.gpa.free(buf); return error.Short; } }
+    , "");
+}
+
+test "a failure before the store, and one a switch prong's capture returns (#470, #468)" {
+    try expectLeaks(
+        \\fn before(h: *H) !void { const buf = try h.gpa.alloc(u8, 10); const n = try h.read(); h.buf = buf; if (n < 4) { h.buf = &.{}; h.gpa.free(buf); return error.Short; } }
+        \\fn prong(gpa: Allocator) !void { const buf = try gpa.alloc(u8, 10); step() catch |err| switch (err) { error.Two => {}, else => |e| return e }; gpa.free(buf); }
+    ,
+        \\1:73 buf <- h.read, h.gpa.free(buf) errdefer
+        \\2:132 buf <- e, gpa.free(buf)
+        \\
+    );
 }

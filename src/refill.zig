@@ -22,10 +22,13 @@
 //! of the same block stores to the place, or to what holds it written whole
 //! (`history.* = .{ ... }`), and something can fail first: a `try`, or a
 //! `catch` or `orelse` that returns (`orelse return error.OutOfMemory`), in
-//! the stored value or a statement between.
+//! the stored value or a statement between. Each path on from the release
+//! is followed by itself (#476): a store in one branch is not one in the
+//! others, and a branch that returns does not come to what follows.
 //!
 //! The place is a field or what a pointer points at (`self.items`, `a.*`),
-//! which the caller still holds when the function fails; or a local the
+//! which the caller still holds when the function fails; a `var` of the
+//! file or of a type, which outlives the failure; or a local the
 //! failing function throws away, a bare one (`name`) or a field of a `var`
 //! holding a struct by value (`sample.items[j].line`), when the function's
 //! own `defer` frees it on the way out, or its `errdefer` when the failure
@@ -39,7 +42,8 @@
 //! (`self.clear()`), when nothing has failed before that call; a place
 //! released by a method of its own, one of the file's, that stores to what
 //! it frees (`r.rgb = null` after the free), so a second `deinit` finds
-//! nothing; a local declared empty (`&.{}`, `""`, `&[_]u8{}` or a dupe of
+//! nothing, or by a function of the file that gives what it frees of its
+//! parameter a new value; a local declared empty (`&.{}`, `""`, `&[_]u8{}` or a dupe of
 //! one) and freed before anything fills it, when no loop comes round to
 //! the release after the refill; and a local no defer frees again, since
 //! nothing reads it after the failure (Zig rejects a `var` that is never
@@ -52,12 +56,14 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
+const children = @import("children.zig");
 const expect = @import("expect.zig");
+const paths = @import("paths.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const twice = @import("twice.zig");
 const types = @import("types.zig");
-const unlock = @import("unlock.zig");
 
 /// Appends a finding for every place freed and then refilled by something
 /// that can fail first. Everything is allocated with `arena`.
@@ -68,9 +74,12 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
         const node: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [2]Node.Index = undefined;
         const statements = tree.blockStatements(&buffer, node) orelse continue;
+        rule.stored = null;
         for (statements, 0..) |statement, at| {
             const freed = try rule.release(statement) orelse continue;
-            try rule.after(freed, statements[at + 1 ..]);
+            if (!try rule.refilledIn(statements, freed)) continue;
+            var walk: Walk = .{ .rule = &rule, .freed = freed };
+            _ = try walk.each(statements[at + 1 ..], .{}, null);
         }
     }
 }
@@ -134,6 +143,185 @@ const Release = struct {
     /// The place, as written.
     place: Node.Index,
     path: Path,
+    /// Whether the function called stores to what it frees of it
+    /// (`free(node.text); node.text = &.{};`, #476).
+    reset: bool = false,
+};
+
+/// What has happened to a place on one way on from its release.
+const Way = struct {
+    /// The first thing that can fail while the place holds what was freed.
+    fails: ?Node.Index = null,
+    /// Whether it still does.
+    holds: bool = true,
+    /// Whether this way has left what is being read: nothing after it in
+    /// there runs.
+    left: bool = false,
+
+    /// Either way has been taken. One that has left does not come to what
+    /// follows, but what failed on it has failed.
+    fn either(a: Way, b: Way) Way {
+        const fails = a.fails orelse b.fails;
+        if (a.left) return .{ .fails = fails, .holds = b.holds, .left = b.left };
+        if (b.left) return .{ .fails = fails, .holds = a.holds };
+        return .{ .fails = fails, .holds = a.holds or b.holds };
+    }
+};
+
+/// The ways on from a release, each followed in the order it runs: a
+/// store counts for the way it is on (#476). Ends at the first store to
+/// the place that something can fail before.
+const Walk = struct {
+    rule: *Rule,
+    freed: Release,
+    /// What follows the statement being read in its block.
+    later: []const Node.Index = &.{},
+    done: bool = false,
+
+    /// Statements that follow one another. `handler` is the `catch` or
+    /// `orelse` they handle the failure of, out of which a `return` is
+    /// that failure's.
+    fn each(w: *Walk, statements: []const Node.Index, before: Way, handler: ?Node.Index) Allocator.Error!Way {
+        const outer = w.later;
+        defer w.later = outer;
+        var way = before;
+        for (statements, 0..) |statement, i| {
+            w.later = statements[i + 1 ..];
+            way = try w.on(statement, way, handler);
+            if (w.over(way)) break;
+        }
+        return way;
+    }
+
+    /// Whether nothing more of `way` can matter.
+    fn over(w: *const Walk, way: Way) bool {
+        return w.done or way.left or !way.holds;
+    }
+
+    /// `before` as running `node` leaves it.
+    fn on(w: *Walk, node: Node.Index, before: Way, handler: ?Node.Index) Allocator.Error!Way {
+        const t = w.rule.tree;
+        const tag = t.nodeTag(node);
+        // What an `errdefer` stores is looked for when something fails.
+        if (w.over(before) or children.isNested(tag) or tag == .@"errdefer") return before;
+        var buffer: [2]Node.Index = undefined;
+        if (t.blockStatements(&buffer, node)) |statements| {
+            var way = try w.each(statements, before, handler);
+            // Left by a `break` to its label, it goes on after it.
+            if (t.tokenTag(t.firstToken(node)) == .identifier) way.left = false;
+            return way;
+        }
+        return switch (tag) {
+            .assign, .assign_destructure => w.store(node, before, handler),
+            .@"catch", .@"orelse" => {
+                const tried, const handling = t.nodeData(node).node_and_node;
+                const way = try w.on(tried, before, handler);
+                return way.either(try w.on(handling, way, node));
+            },
+            .if_simple, .@"if" => {
+                const full = t.fullIf(node).?;
+                return w.branches(full.ast.cond_expr, &.{full.ast.then_expr}, full.ast.else_expr, before, handler);
+            },
+            .@"switch", .switch_comma => {
+                const full = t.fullSwitch(node).?;
+                return w.branches(full.ast.condition, full.ast.cases, .none, before, handler);
+            },
+            .while_simple, .while_cont, .@"while", .for_simple, .@"for" => {
+                // Its body may not run, and one that stores is taken to
+                // have.
+                var way = try w.parts(node, before, handler);
+                way.left = false;
+                return way;
+            },
+            else => w.simple(node, before, handler),
+        };
+    }
+
+    /// `on`, for a node whose parts all run: them, then what it does.
+    fn simple(w: *Walk, node: Node.Index, before: Way, handler: ?Node.Index) Allocator.Error!Way {
+        var way = try w.parts(node, before, handler);
+        if (w.over(way)) return way;
+        if (paths.neverReturns(w.rule.types, node)) way.left = true;
+        switch (w.rule.tree.nodeTag(node)) {
+            .@"return" => {
+                way.left = true;
+                way.fails = way.fails orelse handler;
+            },
+            .@"break", .@"continue" => way.left = true,
+            .@"try" => way.fails = way.fails orelse node,
+            // One that could reset the place excuses only what fails after
+            // it: what fails before it leaves the place holding what was
+            // freed.
+            .call_one, .call_one_comma, .call, .call_comma => {
+                if (way.fails == null and try w.rule.handsOver(node, w.freed.path)) way.holds = false;
+            },
+            else => {},
+        }
+        return way;
+    }
+
+    /// The parts of `node`, one after the other.
+    fn parts(w: *Walk, node: Node.Index, before: Way, handler: ?Node.Index) Allocator.Error!Way {
+        const arena = w.rule.arena;
+        var nodes: std.ArrayList(Node.Index) = .empty;
+        defer nodes.deinit(arena);
+        try children.append(arena, w.rule.tree, node, &nodes);
+        var way = before;
+        for (nodes.items) |child| way = try w.on(child, way, handler);
+        return way;
+    }
+
+    /// `condition`, then one of `arms` or `otherwise`; for an `if` with no
+    /// `else`, or neither.
+    fn branches(w: *Walk, condition: Node.Index, arms: []const Node.Index, otherwise: Node.OptionalIndex, before: Way, handler: ?Node.Index) Allocator.Error!Way {
+        const way = try w.on(condition, before, handler);
+        // Nothing has gone on yet.
+        var all: Way = .{ .left = true };
+        for (arms) |arm| all = all.either(try w.on(arm, way, handler));
+        if (otherwise.unwrap()) |arm| return all.either(try w.on(arm, way, handler));
+        const all_taken = arms.len != 1 or w.rule.tree.fullSwitchCase(arms[0]) != null;
+        return if (all_taken) all else all.either(way);
+    }
+
+    /// An assignment: its value, then the store.
+    fn store(w: *Walk, node: Node.Index, before: Way, handler: ?Node.Index) Allocator.Error!Way {
+        const r = w.rule;
+        const t = r.tree;
+        var to: Store = .none;
+        var stores = syntax.stores(t, node);
+        while (stores.next()) |s| {
+            const p = try r.path(s.place) orelse continue;
+            const of: Store = .of(p, w.freed.path);
+            if (of == .refill or to == .none) to = of;
+        }
+        var way = before;
+        if (to == .refill) {
+            // What makes the new value is what can fail, whatever it is
+            // handed.
+            const value = if (t.nodeTag(node) == .assign) t.nodeData(node).node_and_node[1] else t.assignDestructure(node).ast.value_expr;
+            var nodes = r.types.within(value, .and_defers);
+            way.fails = way.fails orelse try r.failing(&nodes, w.freed.path);
+            if (way.fails) |point| try w.refilled(point);
+        } else way = try w.parts(node, before, handler);
+        if (to != .none) way.holds = false;
+        return way;
+    }
+
+    /// Reports the release, unless it is excused: the place is refilled
+    /// after `point`, which can fail first.
+    fn refilled(w: *Walk, point: Node.Index) Allocator.Error!void {
+        const r = w.rule;
+        w.done = true;
+        if (try r.excused(w.freed, point, w.later)) return;
+        try r.findings.append(r.arena, .{
+            .offset = r.tree.tokenStart(r.tree.firstToken(w.freed.call)),
+            .hint = hint,
+            .detail = .{ .refill = .{
+                .place = r.tree.getNodeSource(w.freed.place),
+                .fails = what(r.tree, point),
+            } },
+        });
+    }
 };
 
 const Rule = struct {
@@ -146,14 +334,51 @@ const Rule = struct {
     /// The file's functions that free one of their parameters, found at
     /// the first call that frees nothing itself.
     freeing: ?Freeing = null,
+    /// The stores in the block being read, in it and in what it holds,
+    /// found at its first release.
+    stored: ?[]const Stored = null,
+    /// The methods asked about, whether each resets what it frees.
+    clearing: twice.Clearing = .{},
+    /// The nodes read as places, by `path`.
+    known: std.AutoHashMapUnmanaged(Node.Index, ?Path) = .empty,
+
+    const Stored = struct {
+        at: Ast.TokenIndex,
+        path: Path,
+
+        fn before(_: void, a: Stored, b: Stored) bool {
+            return a.at < b.at;
+        }
+    };
+
+    /// Whether something in `statements`, a block's, stores to the place
+    /// after `freed` frees it: most that is freed is not refilled, and is
+    /// followed no further.
+    fn refilledIn(r: *Rule, statements: []const Node.Index, freed: Release) Allocator.Error!bool {
+        const t = r.tree;
+        if (r.stored == null) {
+            var found: std.ArrayList(Stored) = .empty;
+            var nodes = r.types.withinEach(statements, .and_defers);
+            while (nodes.next()) |node| {
+                var stores = syntax.stores(t, node);
+                while (stores.next()) |s| try found.append(r.arena, .{ .at = t.nodeMainToken(node), .path = try r.path(s.place) orelse continue });
+            }
+            std.mem.sortUnstable(Stored, found.items, {}, Stored.before);
+            r.stored = found.items;
+        }
+        // The next release comes after this one, so what is before it is
+        // passed for good.
+        while (r.stored.?.len > 0 and r.stored.?[0].at <= t.nodeMainToken(freed.call)) r.stored = r.stored.?[1..];
+        for (r.stored.?) |s| if (Store.of(s.path, freed.path) == .refill) return true;
+        return false;
+    }
 
     /// The place `statement` frees, as `releaseOf` finds it, alone or as
     /// the body of an `if` with no `else`, or `if (place) |old| x.free(old)`.
     fn release(r: *Rule, statement: Node.Index) Allocator.Error!?Release {
         const t = r.tree;
         const full = t.fullIf(statement) orelse {
-            const call, const operand = try r.releaseOf(statement) orelse return null;
-            return r.placed(call, operand);
+            return r.placed(try r.releaseOf(statement) orelse return null, null);
         };
         if (full.ast.else_expr != .none) return null;
         var body = full.ast.then_expr;
@@ -162,21 +387,25 @@ const Rule = struct {
             if (statements.len != 1) return null;
             body = statements[0];
         }
-        const call, const operand = try r.releaseOf(body) orelse return null;
-        const token = full.payload_token orelse return r.placed(call, operand);
+        const found = try r.releaseOf(body) orelse return null;
+        const operand = found.operand;
+        const token = full.payload_token orelse return r.placed(found, null);
         // `if (place) |old| x.free(old)` frees the place.
         const name = if (t.tokenTag(token) == .asterisk) token + 1 else token;
         if (t.nodeTag(operand) != .identifier) return null;
         if (!std.mem.eql(u8, t.tokenSlice(t.nodeMainToken(operand)), t.tokenSlice(name))) return null;
-        return r.placed(call, full.ast.cond_expr);
+        return r.placed(found, full.ast.cond_expr);
     }
 
+    /// A call that frees something: what it is handed, and whether it
+    /// stores to what it frees of that.
+    const Found = struct { call: Node.Index, operand: Node.Index, reset: bool };
+
     /// `releaseCall`, or a call to one of the file's own functions that
-    /// frees the parameter its argument is passed to: the call and the
-    /// argument.
-    fn releaseOf(r: *Rule, node: Node.Index) Allocator.Error!?struct { Node.Index, Node.Index } {
+    /// frees the parameter its argument is passed to.
+    fn releaseOf(r: *Rule, node: Node.Index) Allocator.Error!?Found {
         const t = r.tree;
-        if (releaseCall(t, node)) |found| return .{ found[0], found[1] };
+        if (releaseCall(t, node)) |found| return .{ .call = found[0], .operand = found[1], .reset = false };
         var buffer: [1]Node.Index = undefined;
         const call = t.fullCall(&buffer, node) orelse return null;
         if (call.ast.params.len == 0) return null;
@@ -190,61 +419,19 @@ const Rule = struct {
         const fn_decl, const receiver = r.types.callee(call.ast.fn_expr) orelse return null;
         for (r.freeing.?.params.get(fn_decl) orelse return null) |param| {
             // A method's receiver is its first parameter.
-            if (param < receiver) continue;
-            const at = param - receiver;
-            if (at < call.ast.params.len) return .{ node, call.ast.params[at] };
+            if (param.index < receiver) continue;
+            const at = param.index - receiver;
+            if (at < call.ast.params.len) return .{ .call = node, .operand = call.ast.params[at], .reset = param.reset };
         }
         return null;
     }
 
-    /// A release of `place` by `call`, if `place` is named from a variable.
-    fn placed(r: *Rule, call: Node.Index, place: Node.Index) Allocator.Error!?Release {
+    /// The release `found` makes of its operand, or of `other`, when that
+    /// is named from a variable.
+    fn placed(r: *Rule, found: Found, other: ?Node.Index) Allocator.Error!?Release {
+        const place = other orelse found.operand;
         const p = try r.path(place) orelse return null;
-        return .{ .call = call, .place = place, .path = p };
-    }
-
-    /// Reports `freed` if one of `rest`, the statements after it in its
-    /// block, refills it and something can fail before the store.
-    fn after(r: *Rule, freed: Release, rest: []const Node.Index) Allocator.Error!void {
-        const t = r.tree;
-        // The first thing that can fail in a statement between.
-        var fails: ?Node.Index = null;
-        for (rest, 0..) |statement, i| {
-            const nodes = r.types.within(statement, .and_defers);
-            var refill: ?Node.Index = null;
-            var other = false;
-            var stores = nodes;
-            while (stores.next()) |node| {
-                if (t.nodeTag(node) != .assign) continue;
-                const store = try r.path(t.nodeData(node).node_and_node[0]) orelse continue;
-                switch (Store.of(store, freed.path)) {
-                    .none => {},
-                    .refill => refill = node,
-                    .other => other = true,
-                }
-            }
-            if (refill) |store| {
-                const end = t.lastToken(store);
-                const point = fails orelse try r.failing(nodes, end, freed.path) orelse return;
-                if (try r.excused(freed, point, rest[i + 1 ..])) return;
-                return r.findings.append(r.arena, .{
-                    .offset = t.tokenStart(t.firstToken(freed.call)),
-                    .hint = hint,
-                    .detail = .{ .refill = .{
-                        .place = t.getNodeSource(freed.place),
-                        .fails = what(t, point),
-                    } },
-                });
-            }
-            if (other) return;
-            // A call that could reset the place excuses only what fails
-            // after it: what fails before it leaves the place holding what
-            // was freed.
-            if (fails == null) {
-                if (try r.handsOver(nodes, freed.path)) return;
-                fails = try r.failing(nodes, std.math.maxInt(Ast.TokenIndex), freed.path);
-            }
-        }
+        return .{ .call = found.call, .place = place, .path = p, .reset = found.reset };
     }
 
     /// Whether an `errdefer` armed before `point`, in the function around
@@ -255,14 +442,19 @@ const Rule = struct {
         var nodes = r.types.within(body, .and_defers);
         while (nodes.next()) |node| {
             if (t.nodeTag(node) != .@"errdefer" or t.nodeMainToken(node) > t.nodeMainToken(point)) continue;
-            const deferred = r.types.within(t.nodeData(node).node, .and_defers);
-            var stores = deferred;
-            while (stores.next()) |d| {
-                if (t.nodeTag(d) != .assign) continue;
-                const store = try r.path(t.nodeData(d).node_and_node[0]) orelse continue;
-                if (Store.of(store, freed.path) == .refill) return true;
+            var deferred = r.types.within(t.nodeData(node).node, .and_defers);
+            while (deferred.next()) |d| {
+                if (try r.refills(d, freed.path) or try r.handsOver(d, freed.path)) return true;
             }
-            if (try r.handsOver(deferred, freed.path)) return true;
+        }
+        return false;
+    }
+
+    /// Whether `node` stores a new value to `place`.
+    fn refills(r: *Rule, node: Node.Index, place: Path) Allocator.Error!bool {
+        var stores = syntax.stores(r.tree, node);
+        while (stores.next()) |s| {
+            if (Store.of(try r.path(s.place) orelse continue, place) == .refill) return true;
         }
         return false;
     }
@@ -324,39 +516,45 @@ const Rule = struct {
         const t = r.tree;
         var nodes = r.types.within(block, .and_defers);
         while (nodes.next()) |node| {
-            const target = switch (t.nodeTag(node)) {
-                .assign => t.nodeData(node).node_and_node[0],
-                .address_of => t.nodeData(node).node,
-                else => continue,
-            };
             const main = t.nodeMainToken(node);
             if (main <= from or main >= to) continue;
-            const store = try r.path(target) orelse continue;
-            if (std.mem.eql(u8, store.root, name)) return true;
+            const taken = switch (t.nodeTag(node)) {
+                .address_of => t.nodeData(node).node,
+                else => {
+                    var stores = syntax.stores(t, node);
+                    while (stores.next()) |s| if (std.mem.eql(u8, rootName(t, s.place) orelse continue, name)) return true;
+                    continue;
+                },
+            };
+            if (std.mem.eql(u8, rootName(t, taken) orelse continue, name)) return true;
         }
         return false;
     }
 
-    /// Whether the release is the place's own method, one of the file's,
-    /// that stores to what it frees, as `twice.clears` reads one
-    /// (`r.rgb = null` after `gpa.free(p)`), so the place holds nothing
-    /// freed after it. What `x.free(place)` stores to is `x`'s.
+    /// Whether the release stores to what it frees, so the place holds
+    /// nothing freed after it: a function of the file that resets what it
+    /// frees of its parameter, or the place's own method, as
+    /// `twice.clears` reads one (`r.rgb = null` after `gpa.free(p)`). What
+    /// `x.free(place)` stores to is `x`'s.
     fn resets(r: *Rule, freed: Release) Allocator.Error!bool {
+        if (freed.reset) return true;
         const t = r.tree;
         var buffer: [1]Node.Index = undefined;
         const call = t.fullCall(&buffer, freed.call) orelse return false;
         if (t.nodeTag(call.ast.fn_expr) != .field_access) return false;
         if (t.nodeData(call.ast.fn_expr).node_and_token[0] != freed.place) return false;
         const fn_decl, _ = r.types.callee(call.ast.fn_expr) orelse return false;
-        return twice.clears(t, fn_decl);
+        return r.clearing.of(r.arena, r.types, fn_decl);
     }
 
     /// Whether the place is a local the function throws away when it fails
     /// at `point`, a bare one or a field of a `var` held by value, that no
-    /// defer of its own frees again on the way out.
+    /// defer of its own frees again on the way out. A `var` of the file or
+    /// of a type outlives the failure.
     fn thrownAway(r: *Rule, freed: Release, point: Node.Index) Allocator.Error!bool {
         const bare = freed.path.parts.len == 0 and !freed.path.deref;
         if (!bare and !r.heldByValue(freed.call, freed.path.root)) return false;
+        if (bare and r.types.declaredVariable(freed.call, freed.path.root) != null) return false;
         return !try r.freedOnExit(freed, point);
     }
 
@@ -399,7 +597,7 @@ const Rule = struct {
         if (t.nodeTag(point) == .@"try") return true;
         var nodes = r.types.within(t.nodeData(point).node_and_node[1], .and_defers);
         while (nodes.next()) |node| {
-            if (t.nodeTag(node) == .@"return" and unlock.returnsError(t, r.parents, node)) return true;
+            if (t.nodeTag(node) == .@"return" and paths.returnsError(r.types, node)) return true;
         }
         return false;
     }
@@ -409,9 +607,9 @@ const Rule = struct {
     fn frees(r: *Rule, body: Node.Index, place: Path) Allocator.Error!bool {
         var nodes = r.types.within(body, .and_defers);
         while (nodes.next()) |node| {
-            _, const operand = try r.releaseOf(node) orelse continue;
-            const p = try r.path(operand) orelse continue;
-            const released = try r.uncaptured(operand, p, body) orelse continue;
+            const found = try r.releaseOf(node) orelse continue;
+            const p = try r.path(found.operand) orelse continue;
+            const released = try r.uncaptured(found.operand, p, body) orelse continue;
             if (released.matches(place)) return true;
         }
         return false;
@@ -447,27 +645,24 @@ const Rule = struct {
         return out;
     }
 
-    /// Whether one of the nodes `within` is a call that could reset
-    /// `place`: a method called on it or on what holds it (`self.clear()`),
-    /// or a call handed what holds it or the address of it.
-    fn handsOver(r: *Rule, within: types.Within, place: Path) Allocator.Error!bool {
+    /// Whether `node` is a call that could reset `place`: a method called
+    /// on it or on what holds it (`self.clear()`), or a call handed what
+    /// holds it or the address of it.
+    fn handsOver(r: *Rule, node: Node.Index, place: Path) Allocator.Error!bool {
         const t = r.tree;
-        var nodes = within;
-        while (nodes.next()) |node| {
-            var buffer: [1]Node.Index = undefined;
-            const call = t.fullCall(&buffer, node) orelse continue;
-            if (t.nodeTag(call.ast.fn_expr) == .field_access) {
-                if (try r.path(t.nodeData(call.ast.fn_expr).node_and_token[0])) |receiver| {
-                    if (receiver.reaches(place)) return true;
-                }
+        var buffer: [1]Node.Index = undefined;
+        const call = t.fullCall(&buffer, node) orelse return false;
+        if (t.nodeTag(call.ast.fn_expr) == .field_access) {
+            if (try r.path(t.nodeData(call.ast.fn_expr).node_and_token[0])) |receiver| {
+                if (receiver.reaches(place)) return true;
             }
-            for (call.ast.params) |param| {
-                if (t.nodeTag(param) == .address_of) {
-                    const p = try r.path(t.nodeData(param).node) orelse continue;
-                    if (p.reaches(place) or Store.of(p, place) != .none) return true;
-                } else if (try r.path(param)) |p| {
-                    if (p.parts.len < place.parts.len and p.reaches(place)) return true;
-                }
+        }
+        for (call.ast.params) |param| {
+            if (t.nodeTag(param) == .address_of) {
+                const p = try r.path(t.nodeData(param).node) orelse continue;
+                if (p.reaches(place) or Store.of(p, place) != .none) return true;
+            } else if (try r.path(param)) |p| {
+                if (p.parts.len < place.parts.len and p.reaches(place)) return true;
             }
         }
         return false;
@@ -504,28 +699,22 @@ const Rule = struct {
         return false;
     }
 
-    /// The first of the nodes `within`, before token `end`, that can make
-    /// the function fail while `place` still holds what was freed: a `try`,
-    /// or a `catch` or `orelse` whose handler returns without storing to
-    /// the place first (`catch |err| { place = null; return err; }` leaves
-    /// nothing freed).
-    fn failing(r: *Rule, within: types.Within, end: Ast.TokenIndex, place: Path) Allocator.Error!?Node.Index {
+    /// The first of `nodes`, what makes the new value of `place`, that can
+    /// make the function fail while it still holds what was freed: a
+    /// `try`, or a `catch` or `orelse` whose handler returns without
+    /// storing to the place first (`catch |err| { place = null; return
+    /// err; }` leaves nothing freed).
+    fn failing(r: *Rule, nodes: *types.Within, place: Path) Allocator.Error!?Node.Index {
         const t = r.tree;
         var first: ?Node.Index = null;
-        var nodes = within;
         while (nodes.next()) |node| {
-            if (t.nodeMainToken(node) >= end) continue;
             const fails = switch (t.nodeTag(node)) {
                 .@"try" => true,
                 .@"catch", .@"orelse" => fails: {
                     const handler = t.nodeData(node).node_and_node[1];
                     if (!returns(t, handler)) break :fails false;
                     var handled = r.types.within(handler, .and_defers);
-                    while (handled.next()) |h| {
-                        if (t.nodeTag(h) != .assign) continue;
-                        const store = try r.path(t.nodeData(h).node_and_node[0]) orelse continue;
-                        if (Store.of(store, place) == .refill) break :fails false;
-                    }
+                    while (handled.next()) |h| if (try r.refills(h, place)) break :fails false;
                     break :fails true;
                 },
                 else => false,
@@ -537,7 +726,15 @@ const Rule = struct {
     }
 
     /// `node` as a place named from a variable, or null if it is not one.
+    /// Each is read once: every release before a call asks what it is
+    /// handed.
     fn path(r: *Rule, node: Node.Index) Allocator.Error!?Path {
+        const entry = try r.known.getOrPut(r.arena, node);
+        if (!entry.found_existing) entry.value_ptr.* = try r.pathOf(node);
+        return entry.value_ptr.*;
+    }
+
+    fn pathOf(r: *Rule, node: Node.Index) Allocator.Error!?Path {
         const t = r.tree;
         var parts: std.ArrayList([]const u8) = .empty;
         // Set by the outermost access: whether the path ends in `.*`.
@@ -589,7 +786,11 @@ pub fn releaseCall(t: *const Ast, node: Node.Index) ?struct { Node.Index, Node.I
 /// first check on a call's, and which parameters each frees.
 const Freeing = struct {
     names: std.StringHashMapUnmanaged(void) = .empty,
-    params: std.AutoHashMapUnmanaged(Node.Index, []const usize) = .empty,
+    params: std.AutoHashMapUnmanaged(Node.Index, []const Param) = .empty,
+
+    /// A parameter a function frees, or a field of it, by its place, and
+    /// whether a store after puts something else there.
+    const Param = struct { index: usize, reset: bool };
 
     fn of(arena: Allocator, t: *const Ast) Allocator.Error!Freeing {
         var freeing: Freeing = .{};
@@ -607,27 +808,71 @@ const Freeing = struct {
     }
 };
 
-/// The parameters `fn_decl` frees, by index: each one a statement of its
-/// body releases, or a field of it, alone or as the body of an `if` with no
-/// `else` (`self.gpa.free(local.bytes)` frees `local`).
-fn freedParams(arena: Allocator, t: *const Ast, fn_decl: Node.Index) Allocator.Error![]const usize {
+/// The parameters `fn_decl` frees: each one a statement of its body
+/// releases, or a field of it, alone or as the body of an `if` with no
+/// `else` (`self.gpa.free(local.bytes)` frees `local`). It is reset when
+/// each thing freed of it is given a value by a later statement
+/// (`local.bytes = &.{};`, `local.* = .{};`).
+fn freedParams(arena: Allocator, t: *const Ast, fn_decl: Node.Index) Allocator.Error![]const Freeing.Param {
     var block: [2]Node.Index = undefined;
     const statements = t.blockStatements(&block, t.nodeData(fn_decl).node_and_node[1]) orelse return &.{};
-    var freed: std.StringHashMapUnmanaged(void) = .empty;
-    for (statements) |statement| {
-        _, const operand = releaseCall(t, alwaysOrIf(t, statement) orelse continue) orelse continue;
-        try freed.put(arena, rootName(t, operand) orelse continue, {});
-    }
+    const freed = try freedNames(arena, t, statements);
     if (freed.count() == 0) return &.{};
-    var found: std.ArrayList(usize) = .empty;
+    var found: std.ArrayList(Freeing.Param) = .empty;
     var buffer: [1]Node.Index = undefined;
     var params = t.fullFnProto(&buffer, t.nodeData(fn_decl).node_and_node[0]).?.iterate(t);
     var index: usize = 0;
     while (params.next()) |param| : (index += 1) {
-        if (freed.contains(t.tokenSlice(param.name_token orelse continue))) try found.append(arena, index);
+        const reset = freed.get(t.tokenSlice(param.name_token orelse continue)) orelse continue;
+        try found.append(arena, .{ .index = index, .reset = reset });
     }
     return found.items;
 }
+
+/// The names `statements` free, or free something reached from, and
+/// whether each thing freed of it is given a value by a later one.
+fn freedNames(arena: Allocator, t: *const Ast, statements: []const Node.Index) Allocator.Error!std.StringHashMapUnmanaged(bool) {
+    var freed: std.StringHashMapUnmanaged(bool) = .empty;
+    var resets: ?Resets = null;
+    for (statements, 0..) |statement, at| {
+        _, const operand = releaseCall(t, alwaysOrIf(t, statement) orelse continue) orelse continue;
+        const name = rootName(t, operand) orelse continue;
+        if (resets == null) resets = try .of(arena, t, statements);
+        const entry = try freed.getOrPutValue(arena, name, true);
+        entry.value_ptr.* = entry.value_ptr.* and resets.?.after(t, at, operand, name);
+    }
+    return freed;
+}
+
+/// The last statement that gives each place a value, `undefined` left out:
+/// by the place as written, and by the name for all of what it points at
+/// (`node` of `node.* = .{};`).
+const Resets = struct {
+    places: std.StringHashMapUnmanaged(usize) = .empty,
+    wholes: std.StringHashMapUnmanaged(usize) = .empty,
+
+    fn of(arena: Allocator, t: *const Ast, statements: []const Node.Index) Allocator.Error!Resets {
+        var resets: Resets = .{};
+        for (statements, 0..) |statement, at| {
+            var stores = syntax.stores(t, statement);
+            while (stores.next()) |s| {
+                if (s.value) |value| if (syntax.isName(t, value, "undefined")) continue;
+                if (t.nodeTag(s.place) == .deref) {
+                    try resets.wholes.put(arena, t.getNodeSource(t.nodeData(s.place).node), at);
+                } else try resets.places.put(arena, t.getNodeSource(s.place), at);
+            }
+        }
+        return resets;
+    }
+
+    /// Whether what the statement at `at` frees, a field of something
+    /// named `name`, is given a value after it.
+    fn after(r: Resets, t: *const Ast, at: usize, freed: Node.Index, name: []const u8) bool {
+        if (t.nodeTag(freed) == .identifier) return false;
+        const last = @max(r.places.get(t.getNodeSource(freed)) orelse 0, r.wholes.get(name) orelse 0);
+        return last > at;
+    }
+};
 
 /// What `statement` runs: itself, or all of a plain `if`, `free(a)` of
 /// `if (owned) free(a);`. Null for an `if` with an `else` or a capture, or
@@ -962,6 +1207,63 @@ test "a place freed through the file's own function (#64)" {
         \\6:112 e.value_ptr.* <- self.gpa.rawAlloc
         \\9:40 t.node <- gpa.create
         \\11:41 t.one <- gpa.alloc
+        \\
+    );
+}
+
+test "a store counts for the way it is on: a branch that leaves, a file's own var (#476)" {
+    try expectRefills(
+        \\const T = struct { items: []u8,
+        \\    fn early(t: *T, gpa: Allocator, n: usize) !void { gpa.free(t.items); if (n == 0) { t.items = &.{}; return; } t.items = try gpa.alloc(u8, n); }
+        \\    fn half(t: *T, gpa: Allocator, n: usize) !void { gpa.free(t.items); if (n == 0) t.items = &.{}; t.items = try gpa.alloc(u8, n); }
+        \\    fn failed(t: *T, gpa: Allocator, n: usize) !void { gpa.free(t.items); check(n) catch |err| { t.items = &.{}; return err; }; t.items = try gpa.alloc(u8, n); }
+        \\    fn prong(t: *T, gpa: Allocator, n: usize) !void { gpa.free(t.items); switch (n) { 0 => t.items = &.{}, else => t.items = try gpa.alloc(u8, n) } }
+        \\    fn pair(t: *T, gpa: Allocator, n: usize) !void { gpa.free(t.items); t.items, t.n = try both(gpa, n); }
+        \\};
+        \\var buf: []u8 = &.{};
+        \\fn global(gpa: Allocator, n: usize) !void { gpa.free(buf); buf = try gpa.alloc(u8, n); }
+    ,
+        \\2:55 t.items <- gpa.alloc
+        \\3:54 t.items <- gpa.alloc
+        \\4:56 t.items <- gpa.alloc
+        \\5:55 t.items <- gpa.alloc
+        \\6:54 t.items <- both
+        \\9:45 buf <- gpa.alloc
+        \\
+    );
+}
+
+test "not reported: reset on the way to what fails, by a function handed it, by a destructuring (#476, #490)" {
+    try expectRefills(
+        \\const T = struct { items: []u8,
+        \\    fn inside(t: *T, gpa: Allocator, n: usize) !void { gpa.free(t.items); if (n > 0) { t.items = &.{}; t.items = try gpa.alloc(u8, n); } else t.items = &.{}; }
+        \\    fn both(t: *T, gpa: Allocator, n: usize) !void { gpa.free(t.items); if (n == 0) { t.items = &.{}; } else { t.items = ""; } t.items = try gpa.alloc(u8, n); }
+        \\    fn stops(t: *T, gpa: Allocator, n: usize) !void { gpa.free(t.items); if (n == 0) std.process.exit(1) else t.items = &.{}; t.items = try gpa.alloc(u8, n); }
+        \\    fn clearNode(t: *T, node: *Node) void { t.gpa.free(node.text); node.text = &.{}; }
+        \\    fn next(t: *T) !void { t.clearNode(t.cur); t.cur = try t.advance(); }
+        \\    fn pair(t: *T, gpa: Allocator, n: usize) !void { gpa.free(t.items); t.items, t.cap = .{ &.{}, 0 }; t.items = try gpa.alloc(u8, n); }
+        \\    fn close(t: *T) void { if (t.map) |m| { unmap(m); t.map = null; } }
+        \\    fn deinit(t: *T) void { if (t.map) |m| { t.gpa.free(m); t.map = null; } }
+        \\    fn again(o: *Owner) !void { o.t.deinit(); o.t = try open(); }
+        \\};
+        \\const Owner = struct { t: T };
+    , "");
+}
+
+test "a function handed a place that frees all of it, or resets only some of what it frees (#476)" {
+    try expectRefills(
+        \\const T = struct {
+        \\    fn freeNode(t: *T, node: *Node) void { t.gpa.free(node.text); node.text = &.{}; t.gpa.destroy(node); }
+        \\    fn some(t: *T, node: *Node) void { t.gpa.free(node.text); t.gpa.free(node.name); node.text = &.{}; }
+        \\    fn early(t: *T, node: *Node) void { node.text = &.{}; t.gpa.free(node.text); }
+        \\    fn a(t: *T) !void { t.freeNode(t.cur); t.cur = try t.advance(); }
+        \\    fn b(t: *T) !void { t.some(t.cur); t.cur = try t.advance(); }
+        \\    fn c(t: *T) !void { t.early(t.cur); t.cur = try t.advance(); }
+        \\};
+    ,
+        \\5:25 t.cur <- t.advance
+        \\6:25 t.cur <- t.advance
+        \\7:25 t.cur <- t.advance
         \\
     );
 }

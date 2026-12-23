@@ -43,6 +43,7 @@ const Allocator = std.mem.Allocator;
 const expect = @import("expect.zig");
 const kept = @import("kept.zig");
 const refill = @import("refill.zig");
+const paths = @import("paths.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const syntax = @import("syntax.zig");
@@ -211,10 +212,7 @@ const Rule = struct {
         for (statements) |statement| {
             if (assigns(tree, statement, name)) return null;
             if (kept.failure(r.types, statement, armed)) |point| return point;
-            switch (tree.nodeTag(statement)) {
-                .@"return", .@"break", .@"continue" => return null,
-                else => {},
-            }
+            if (paths.ends(r.types, statement)) return null;
         }
         return null;
     }

@@ -47,8 +47,25 @@ stores to the place, or to what holds it written whole
 a `catch` or `orelse` that returns (`orelse return error.OutOfMemory`), in
 the stored value or in a statement between.
 
+Each path on from the release is followed by itself
+([#476](https://github.com/kmoneil/zigvet/issues/476)): a store in one
+branch of an `if` or a `switch` is not one in the others, and a branch
+that returns does not come to what follows.
+
+```zig
+gpa.free(t.items);
+if (n == 0) {
+    t.items = &.{};
+    return;
+}
+t.items = try gpa.alloc(u8, n); // fails: t.items is still what was freed
+```
+
+A loop's body that stores is taken to have run.
+
 The place is a field or what a pointer points at (`self.items`, `a.*`),
-which the caller still holds when the function fails. A local the failing
+or a `var` of the file or of a type, which is still there when the
+function fails. A local the failing
 function throws away, a bare one or a field of a `var` not declared as a
 pointer, is reported when the function's own `defer` frees it on the way
 out, or its `errdefer` when the failure returns an error, armed before the
@@ -73,7 +90,9 @@ call between that is handed what holds it (`self.clear()`), when nothing
 that can fail comes before that call; a place released by a method of
 its own, one of the file's, that stores to what it frees
 (`if (r.rgb) |p| gpa.free(p); r.rgb = null;`), so a second `deinit` finds
-nothing; a local declared empty (`&.{}`, `""`, an array of length 0 such
+nothing, or by a function of the file that gives what it frees of its
+parameter a new value (`self.gpa.free(node.text); node.text = &.{};`);
+a local declared empty (`&.{}`, `""`, an array of length 0 such
 as `&[_]u8{}`, or a `dupe` of one, which allocates nothing) and freed
 before anything fills it, when no loop comes round to the release after
 the refill (a `break` or `return` follows it); and a local no defer frees

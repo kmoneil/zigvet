@@ -80,13 +80,13 @@ const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
 const expect = @import("expect.zig");
+const paths = @import("paths.zig");
 const refill = @import("refill.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const syntax = @import("syntax.zig");
 const torn = @import("torn.zig");
 const types = @import("types.zig");
-const unlock = @import("unlock.zig");
 
 /// Appends a finding for every errdefer that frees what its function has
 /// stored where the caller keeps it before something fails. Everything is
@@ -349,10 +349,7 @@ const Rule = struct {
                     if (tree.nodeTag(statement) == .assign and names(tree, tree.nodeData(statement).node_and_node[0], freed)) return null;
                 }
                 if (r.failing(statement, armed)) |point| return point;
-                switch (tree.nodeTag(statement)) {
-                    .@"return", .@"break", .@"continue" => return null,
-                    else => {},
-                }
+                if (paths.ends(r.types, statement)) return null;
             }
             if (parent == block) return null;
         }
@@ -397,7 +394,7 @@ const Rule = struct {
             if (tree.nodeMainToken(node) <= armed) continue;
             const fails = switch (tree.nodeTag(node)) {
                 .@"try" => true,
-                .@"return" => unlock.returnsError(r.tree, r.types.parents, node) or r.returnedCall(node) != null,
+                .@"return" => paths.returnsError(r.types, node) or r.returnedCall(node) != null,
                 else => false,
             };
             if (!fails) continue;
@@ -780,4 +777,14 @@ test "not reported: the optional reset, not set here, not deinit'd, made by an i
         \\};
         \\fn local(gpa: Allocator) !void { var job: ?Job = try .init(gpa); errdefer job.?.deinit(gpa); try job.?.run(); }
     , "");
+}
+
+test "a failure after a store: an error a switch prong captured (#468), not past a path that never returns (#475)" {
+    try expectKept(
+        \\fn prong(self: *S, gpa: Allocator) !?*Conn { const c = try gpa.create(Conn); errdefer gpa.destroy(c); try self.list.append(gpa, c); step() catch |err| switch (err) { error.Two => return null, else => |e| return e }; return c; }
+        \\fn exits(self: *S, gpa: Allocator, bad: bool) !void { const c = try gpa.create(Conn); errdefer gpa.destroy(c); if (bad) { self.conn = c; self.run(); std.process.exit(0); } try work(); }
+    ,
+        \\1:78 c self.list <- it returns e
+        \\
+    );
 }

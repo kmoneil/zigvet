@@ -34,8 +34,9 @@ later: a call on `fw.interface`, or on a local made with `&fw.interface`,
 other than `flush`. It is reported at the declaration when nothing after
 it in its block flushes it (`fw.interface.flush()`, `w.flush()` through
 such a local, or the writer's own `fw.flush()` or `fw.end()`, in a `defer`
-or not) or hands it on: `&fw`, `&fw.interface` or such a local passed to a
-call, stored, or returned.
+or not) or hands it on: `fw` itself, `&fw`, `&fw.interface` or such a
+local passed to a call, stored, or returned (`return .{ .fw = fw };`,
+[#484](https://github.com/kmoneil/zigvet/issues/484)).
 
 A writer the function does flush, on one way out and not on another, is
 reported at the `return` that leaves without it
@@ -71,7 +72,8 @@ A block's writers are read together, in one pass over the block however
 many it declares ([#443](https://github.com/kmoneil/zigvet/issues/443)),
 and a name is the writer it was last made to point at: `const w =
 &a.interface;` in one inner block and `const w = &b.interface;` in the
-next are two names, and a flush through the second is not one of `a`. In
+next are two names, and a flush through the second is not one of `a`; nor
+is a write through a `w` that points at some other writer there. In
 a block with more than sixteen writers flushed by hand, the first sixteen
 are the ones followed to each `return`.
 

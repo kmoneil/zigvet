@@ -24,8 +24,8 @@ file src/refill.zig
 +                    .@"errdefer" => if (false and !errors) continue,
 
 == a release of its receiver that stores to what it frees
--        return twice.clears(t, fn_decl);
-+        return false and twice.clears(t, fn_decl);
+-        return r.clearing.of(r.arena, r.types, fn_decl);
++        return false and r.clearing.of(r.arena, r.types, fn_decl);
 
 == only the receiver's own method: what x.free(place) stores to is x's
 -        if (t.nodeData(call.ast.fn_expr).node_and_token[0] != freed.place) return false;
@@ -58,3 +58,31 @@ file src/refill.zig
 == an array of length 0 with a sentinel
 -    return t.nodeTag(type_expr) == .array_type or t.nodeTag(type_expr) == .array_type_sentinel;
 +    return t.nodeTag(type_expr) == .array_type;
+
+== a var of the file outlives the failure (#476)
+-        if (bare and r.types.declaredVariable(freed.call, freed.path.root) != null) return false;
++        if (false and bare and r.types.declaredVariable(freed.call, freed.path.root) != null) return false;
+
+== a function that resets what it frees of its parameter (#476)
+-        if (freed.reset) return true;
++        if (false and freed.reset) return true;
+
+== all of what it frees of its parameter, not some (#476)
+-        entry.value_ptr.* = entry.value_ptr.* and resets.?.after(t, at, operand, name);
++        entry.value_ptr.* = entry.value_ptr.* or resets.?.after(t, at, operand, name);
+
+== a parameter freed itself, which no store resets (#476)
+-        if (t.nodeTag(freed) == .identifier) return false;
++        if (t.nodeTag(freed) == .identifier) return true;
+
+== a way that has left does not come to what follows (#476)
+-        if (a.left) return .{ .fails = fails, .holds = b.holds, .left = b.left };
++        if (a.left) return .{ .fails = fails, .holds = a.holds and b.holds, .left = b.left };
+
+== an if with no else goes on with nothing stored (#476)
+-        return if (all_taken) all else all.either(way);
++        return if (all_taken or true) all else all.either(way);
+
+== a statement that never returns ends its way (#476)
+-        if (paths.neverReturns(w.rule.types, node)) way.left = true;
++        if (false and paths.neverReturns(w.rule.types, node)) way.left = true;

@@ -48,6 +48,82 @@ pub fn stripped(tree: *const Ast, node: Node.Index) Node.Index {
     };
 }
 
+/// A place a statement stores to, and the value it is given: null when
+/// none is written for it alone (`a, b = pair();`).
+pub const Store = struct { place: Node.Index, value: ?Node.Index };
+
+/// What `node` stores to: `a` of `a = v`, and each of `a, b.c = v`, with
+/// its own element for a value when `v` is a literal. Not a `const x` or
+/// `var x` among them, which declares; nothing when `node` is no
+/// assignment. Every rule that looks for a store asks it here, so that
+/// both forms are read (#490).
+pub fn stores(tree: *const Ast, node: Node.Index) Stores {
+    return .{ .tree = tree, .node = node };
+}
+
+pub const Stores = struct {
+    tree: *const Ast,
+    node: Node.Index,
+    at: usize = 0,
+
+    pub fn next(s: *Stores) ?Store {
+        const tree = s.tree;
+        switch (tree.nodeTag(s.node)) {
+            .assign => {
+                if (s.at > 0) return null;
+                s.at = 1;
+                const place, const value = tree.nodeData(s.node).node_and_node;
+                return .{ .place = place, .value = value };
+            },
+            .assign_destructure => {
+                const full = tree.assignDestructure(s.node);
+                while (s.at < full.ast.variables.len) {
+                    const place = full.ast.variables[s.at];
+                    defer s.at += 1;
+                    if (tree.fullVarDecl(place) != null) continue;
+                    var buffer: [2]Node.Index = undefined;
+                    const values: []const Node.Index = if (tree.fullArrayInit(&buffer, full.ast.value_expr)) |init| init.ast.elements else &.{};
+                    return .{ .place = place, .value = if (s.at < values.len) values[s.at] else null };
+                }
+                return null;
+            },
+            else => return null,
+        }
+    }
+};
+
+/// Whether `node` gives the name `name` a new value whole.
+pub fn assigns(tree: *const Ast, node: Node.Index, name: []const u8) bool {
+    var places = stores(tree, node);
+    while (places.next()) |store| if (isName(tree, store.place, name)) return true;
+    return false;
+}
+
+/// Whether the places `a` and `b` are the same, or one holds the other:
+/// `self` or `self.*` and `self.list`, `list` and `list[0]`.
+pub fn overlaps(tree: *const Ast, a: Node.Index, b: Node.Index) bool {
+    const short, const long = if (tokenCount(tree, whole(tree, a)) <= tokenCount(tree, whole(tree, b))) .{ whole(tree, a), whole(tree, b) } else .{ whole(tree, b), whole(tree, a) };
+    const count = tokenCount(tree, short);
+    for (0..count) |i| {
+        const at: Ast.TokenIndex = @intCast(i);
+        if (!std.mem.eql(u8, tree.tokenSlice(tree.firstToken(short) + at), tree.tokenSlice(tree.firstToken(long) + at))) return false;
+    }
+    if (count == tokenCount(tree, long)) return true;
+    return switch (tree.tokenTag(tree.firstToken(long) + count)) {
+        .period, .period_asterisk, .l_bracket => true,
+        else => false,
+    };
+}
+
+/// The place `node` points at all of: `self` of `self.*`.
+fn whole(tree: *const Ast, node: Node.Index) Node.Index {
+    return if (tree.nodeTag(node) == .deref) tree.nodeData(node).node else node;
+}
+
+fn tokenCount(tree: *const Ast, node: Node.Index) Ast.TokenIndex {
+    return tree.lastToken(node) + 1 - tree.firstToken(node);
+}
+
 /// The value of `node` when it is an integer literal.
 pub fn number(tree: *const Ast, node: Node.Index) ?u64 {
     if (tree.nodeTag(node) != .number_literal) return null;
