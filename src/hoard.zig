@@ -116,7 +116,8 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
 /// The wrappers around a fuzz call that `tree` declares, each named by
 /// its own copy: what the run knows of a file before any is checked.
 pub fn wrappers(arena: Allocator, tree: *const Ast) Allocator.Error![]const Wrapper {
-    if (std.mem.find(u8, tree.source, ".fuzz(") == null) return &.{};
+    // What a parse that failed leaves is not a whole tree.
+    if (tree.errors.len > 0 or std.mem.find(u8, tree.source, ".fuzz(") == null) return &.{};
     var none: std.ArrayList(Finding) = .empty;
     const rule: Rule = .{ .arena = arena, .tree = tree, .findings = &none, .types = try .init(arena, tree) };
     return rule.wrappersHere();
@@ -687,6 +688,30 @@ test "a function handed to a wrapper around the fuzz call, in the same file (#13
         \\5:91 list.append from ctx.gpa in withGpa
         \\
     );
+}
+
+test "a file that does not parse declares no wrapper" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const whole =
+        \\pub fn run(context: anytype, comptime one: fn (@TypeOf(context), *Smith) anyerror!void) !void {
+        \\    try std.testing.fuzz(context, struct { fn all(c: @TypeOf(context), s: *Smith) !void { try one(c, s); } }.all, .{});
+        \\}
+    ;
+    // `@TypeOf(` is not closed.
+    const broken =
+        \\pub fn run(context: anytype, comptime one: fn (@TypeOf(context std.testing.Smith) anyerror!void,
+        \\) ) anyerror!void {
+        \\    try std.testing.fuzz(context, struct { fn all(c: @TypeOf(context), s: *Smith) !void { try one(c, s); } }.all, .{});
+        \\}
+    ;
+    for ([_][:0]const u8{ whole, broken }, [_]usize{ 1, 0 }) |source, expected| {
+        var tree: Ast = try .parse(gpa, source, .{});
+        defer tree.deinit(gpa);
+        try std.testing.expectEqual(expected == 0, tree.errors.len > 0);
+        try std.testing.expectEqual(expected, (try wrappers(arena.allocator(), &tree)).len);
+    }
 }
 
 test "given back, checked by the runner, or not a fuzz target: not reported" {
