@@ -472,7 +472,7 @@ const Rule = struct {
             if (tree.nodeTag(node) != .fn_decl) continue;
             const field = try r.returnedField(node);
             try r.returns_into.put(r.arena, node, field);
-            if (field != null) try names.put(r.arena, fnName(tree, node), {});
+            if (field != null) try names.put(r.arena, types.fnName(tree, node), {});
         }
         return names;
     }
@@ -658,7 +658,7 @@ const Rule = struct {
                 const field = r.handsOut(members, member, value, 1) orelse continue;
                 if (!r.isListField(container, tree.tokenSlice(field))) continue;
                 const grows = try r.grower(members, field) orelse continue;
-                if (honest(doc, fnName(tree, grows.method))) continue;
+                if (honest(doc, types.fnName(tree, grows.method))) continue;
                 if (!try r.isOpen(container, member, grows.method)) continue;
                 try r.addPromise(member, value, field, grows);
                 break;
@@ -737,7 +737,7 @@ const Rule = struct {
         const parents = (try r.lazyTypes()).parents;
         for (0..tree.nodes.len) |i| {
             const node: Node.Index = @fromBackingInt(@intCast(i));
-            if (!try r.callsOn(node, fnName(tree, grower_fn), container) or inside(parents, node, container)) continue;
+            if (!try r.callsOn(node, types.fnName(tree, grower_fn), container) or inside(parents, node, container)) continue;
             const caller = enclosingFn(tree, parents, node) orelse continue;
             var nodes: std.ArrayList(Node.Index) = .empty;
             const body = switch (tree.nodeTag(caller)) {
@@ -745,7 +745,7 @@ const Rule = struct {
                 else => tree.nodeData(caller).node_and_node[1],
             };
             try within(r.arena, tree, body, &nodes);
-            for (nodes.items) |n| if (try r.callsOn(n, fnName(tree, getter), container)) return true;
+            for (nodes.items) |n| if (try r.callsOn(n, types.fnName(tree, getter), container)) return true;
         }
         return false;
     }
@@ -767,7 +767,7 @@ const Rule = struct {
 
     fn addPromise(r: *Rule, method: Node.Index, value: Node.Index, field: Ast.TokenIndex, grows: Grower) Allocator.Error!void {
         const tree = r.tree;
-        const grower_name = fnName(tree, grows.method);
+        const grower_name = types.fnName(tree, grows.method);
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, grows.call).?;
         try r.findings.append(r.arena, .{
@@ -776,7 +776,7 @@ const Rule = struct {
             .detail = .{ .grow = .{
                 .call = tree.getNodeSource(call.ast.fn_expr),
                 .moved = try r.arena.print("`{s}.{s}.items`", .{ receiver(tree, method).?, tree.tokenSlice(field) }),
-                .pointer = fnName(tree, method),
+                .pointer = types.fnName(tree, method),
                 .grower = grower_name,
             } },
         });
@@ -968,7 +968,7 @@ fn fieldOf(tree: *const Ast, node: Node.Index, self: []const u8) ?Ast.TokenIndex
 /// The function `name` among `members`.
 fn memberFnIn(tree: *const Ast, members: []const Node.Index, name: []const u8) ?Node.Index {
     for (members) |member| {
-        if (tree.nodeTag(member) == .fn_decl and std.mem.eql(u8, fnName(tree, member), name)) return member;
+        if (tree.nodeTag(member) == .fn_decl and std.mem.eql(u8, types.fnName(tree, member), name)) return member;
     }
     return null;
 }
@@ -983,12 +983,6 @@ fn enclosingFn(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node
         }
     }
     return null;
-}
-
-fn fnName(tree: *const Ast, fn_decl: Node.Index) []const u8 {
-    var buffer: [1]Node.Index = undefined;
-    const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
-    return if (proto.name_token) |token| tree.tokenSlice(token) else "";
 }
 
 fn isNamed(tree: *const Ast, node: Node.Index, name: []const u8) bool {

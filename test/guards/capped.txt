@@ -34,7 +34,7 @@ file src/capped.zig
 +                    if (false and comptimeKnown(t, param)) return false;
 
 == a constant the narrow type cannot hold, which Zig rejects
--        if (k > (@as(u64, 1) << @intCast(m.bits())) - 1 or (tag == .shl and k >= m.bits())) return null;
+-        if (k > m.top() or (tag == .shl and k >= m.bits())) return null;
 +        if (tag == .shl and k >= m.bits()) return null;
 
 == a constant with a type written takes the arithmetic to its type
@@ -46,7 +46,7 @@ file src/capped.zig
 +        if (false and tag == .shl and lhs != child) return null;
 
 == room left in the type
--            if (apply(steps[0..count], m.largest) > top) {
+-            if (apply(steps[0..count], m.largest) > most) {
 +            if (true) {
 
 # A local set to the call with no type written (#350).

@@ -258,7 +258,7 @@ fn ownerNames(arena: Allocator, tree: *const Ast) Allocator.Error!std.StringHash
         if (function.caught == null) function.caught = try caughtTokens(arena, tree, function.*);
         if (!failsLater(tree, tree.lastToken(node), function.*)) continue;
         function.taken = true;
-        try names.put(arena, fnName(tree, function.node), {});
+        try names.put(arena, types.fnName(tree, function.node), {});
     }
     return names;
 }
@@ -473,7 +473,7 @@ const Rule = struct {
             else
                 continue;
             const name = r.carried(node, argument, taken.path, 0) orelse continue;
-            const function = fnName(tree, fn_decl);
+            const function = types.fnName(tree, fn_decl);
             return r.findings.append(r.arena, .{
                 .offset = tree.tokenStart(tree.firstToken(operand)),
                 .hint = try r.arena.print("free it in one place: drop the errdefer here, or have {s} leave '{s}' to its caller when it fails", .{ function, name }),
@@ -676,12 +676,6 @@ fn frees(tree: *const Ast, deferred: Node.Index, name: []const u8) bool {
     return false;
 }
 
-fn fnName(tree: *const Ast, fn_decl: Node.Index) []const u8 {
-    var buffer: [1]Node.Index = undefined;
-    const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
-    return tree.tokenSlice(proto.name_token.?);
-}
-
 /// Runs the rule over `source` and compares one line per finding,
 /// `line:col callee argument`, in source order.
 fn expectOwners(source: [:0]const u8, expected: []const u8) !void {
@@ -725,6 +719,22 @@ test "an allocation freed by the caller's errdefer and the callee's (#40)" {
         \\12:156 adoptRaw buf
         \\
     );
+}
+
+test "a function with no name, which parses (#454)" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\fn (gpa: Allocator, node: *Node) !void { errdefer gpa.destroy(node); try check(); }
+        \\fn adopt(gpa: Allocator, node: *Node) !void { errdefer gpa.destroy(node); try check(); }
+        \\fn make(gpa: Allocator) !void { const node = try gpa.create(Node); errdefer gpa.destroy(node); try adopt(gpa, node); }
+    ;
+    try expectOwners(source, "3:100 adopt node\n");
+    var tree = try Ast.parse(gpa, source, .{});
+    defer tree.deinit(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const names = try ownerNames(arena_state.allocator(), &tree);
+    try std.testing.expect(names.contains("adopt"));
 }
 
 test "not reported: one errdefer, a handled error, an errdefer after the call, nothing to fail" {

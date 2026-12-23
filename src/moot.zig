@@ -264,7 +264,7 @@ fn bounds(tree: *const Ast, rel: Rel, bound: Node.Index, sat: Saturating) bool {
         const m = number(tree, bound) orelse return !sat.signed and wrap.sameTokens(tree, bound, sat.amount) and (rel == .ge or rel == .gt);
         return switch (rel) {
             .ne => !sat.signed and m == 0 and k == 1,
-            .gt => m + 1 >= k,
+            .gt => m >= k -| 1,
             .ge => m >= k,
             else => false,
         };
@@ -370,6 +370,8 @@ test "a saturating operation after an assert that rules out its saturating case 
         \\fn room(n: u32, k: u32) u32 { assert(n <= std.math.maxInt(u32) - k); return n +| k; }
         \\fn compt(comptime n: usize) usize { comptime assert(n > 0); return n -| 1; }
         \\fn signedAbove(n: i32) i32 { assert(n > 0); return n -| 1; }
+        \\fn high(n: u128) u128 { assert(n > 0xffff_ffff_ffff_ffff); return n -| 1; }
+        \\fn highest(n: u128) u128 { assert(n > 0xffff_ffff_ffff_fffe); return n -| 0xffff_ffff_ffff_ffff; }
     ,
         \\2:81 found -| 1 (found != 0, line 2)
         \\3:54 n -| 1 (n > 0, line 3)
@@ -389,6 +391,8 @@ test "a saturating operation after an assert that rules out its saturating case 
         \\17:79 n +| k (n <= std.math.maxInt(u32) - k, line 17)
         \\18:70 n -| 1 (n > 0, line 18)
         \\19:54 n -| 1 (n > 0, line 19)
+        \\20:69 n -| 1 (n > 0xffff_ffff_ffff_ffff, line 20)
+        \\21:72 n -| 0xffff_ffff_ffff_ffff (n > 0xffff_ffff_ffff_fffe, line 21)
         \\
     );
 }
