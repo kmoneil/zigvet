@@ -13,7 +13,7 @@ file src/fit.zig
 
 == a private function every call to which passes a type the file picks
 -                    if (proto.visib_token != null or proto.name_token == null) try callers.anyone.put(arena, node, {});
-+                    try callers.anyone.put(arena, node, {});
++                    if (proto.visib_token != null or proto.name_token == null or true) try callers.anyone.put(arena, node, {});
 
 == a method of any type of that name, which is not a use of this one
 -        if (tree.nodeTag(node) != .identifier) return;

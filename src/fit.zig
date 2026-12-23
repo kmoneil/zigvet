@@ -1179,6 +1179,8 @@ test "who picks an anytype's type: asked once for each parameter, however they c
         \\fn shown(x: anytype) void { var buf: [8]u8 = undefined; _ = std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable; }
         \\const S = struct { fn show(s: S, x: anytype) void { _ = s; shown(x); } };
         \\pub fn method(s: S, x: anytype) void { s.show(x); }
+        \\fn named(x: anytype) void { var buf: [3]u8 = undefined; _ = std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable; }
+        \\pub fn byte(x: u8, s: S) void { named(x); _ = s.named; }
     ,
         \\15:90 {d} of anytype x: 40 > 8
         \\16:93 {d} of anytype x: 40 > 8
