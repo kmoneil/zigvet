@@ -44,5 +44,5 @@ file src/hoard.zig
 +            if (child != branch) continue;
 
 == a branch that fills the global, not one that stores elsewhere
--                if (tree.nodeTag(n) == .assign and std.mem.eql(u8, tree.getNodeSource(tree.nodeData(n).node_and_node[0]), name)) return true;
-+                if (tree.nodeTag(n) == .assign and name.len == name.len) return true;
+-            while (stores.next()) |store| if (std.mem.eql(u8, r.tree.getNodeSource(store.place), place)) return true;
++            while (stores.next()) |store| if (store.place != node and place.len > 0) return true;

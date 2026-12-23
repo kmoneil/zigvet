@@ -164,6 +164,9 @@ Not reported: an array with a value (`= @splat(...)`); one named before
 the call, which may have filled it; a use in the handler that assigns to
 it, `@memset`s it, or takes its address, which may fill it again; a read
 after the handler, which may have left; a function that fills with no
-way out of its loop but the end; a method, or a function of a file that
+way out of its loop but the end, or that `@memset`s the array before the
+loop or the rest of it on each way out
+([#483](https://github.com/kmoneil/zigvet/issues/483)); a method, or a
+function of a file that
 is not checked; and a declaration more than a few hundred tokens above
 the call.

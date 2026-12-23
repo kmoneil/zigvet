@@ -48,8 +48,9 @@
 //! where a failure ends the test.
 //!
 //! A callee takes its parameter when it frees it on failing, with an
-//! `errdefer` naming it or a `defer` guarded by a flag it sets once it has
-//! kept it (`defer if (!kept) gpa.free(url);`), or when it keeps it, or the
+//! `errdefer` naming it, a `defer` guarded by a flag it sets once it has
+//! kept it (`defer if (!kept) gpa.free(url);`) or a plain `defer` that
+//! releases it (`defer gpa.free(s);`, #491), or when it keeps it, or the
 //! field of it the allocation is in, in a place reached from another
 //! parameter (`img.current = req;`) before anything in it can fail: a
 //! statement of its body with no `try`, `catch` or `return` before it. Its
@@ -77,6 +78,7 @@ const ints = @import("ints.zig");
 const refill = @import("refill.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const Types = types.Types;
 const unrun = @import("unrun.zig");
@@ -359,14 +361,28 @@ fn releasedOnFailure(t: Types, body: Node.Index, name: []const u8) bool {
 }
 
 /// What `node` runs when the function it is in fails, when it is a
-/// release armed for that: all an `errdefer` runs, or what a `defer`
-/// guarded by a flag runs once the flag says so (`if (!kept) ...`).
+/// release armed for that: all an `errdefer` runs, what a `defer` guarded
+/// by a flag runs once the flag says so (`if (!kept) ...`), or the
+/// releases a plain `defer` makes however the function leaves
+/// (`defer gpa.free(s);`, #491).
 fn armed(tree: *const Ast, node: Node.Index) ?Node.Index {
-    return switch (tree.nodeTag(node)) {
-        .@"errdefer" => node,
-        .@"defer" => (tree.fullIf(tree.nodeData(node).node) orelse return null).ast.then_expr,
-        else => null,
-    };
+    switch (tree.nodeTag(node)) {
+        .@"errdefer" => return node,
+        .@"defer" => {
+            const runs = tree.nodeData(node).node;
+            if (tree.fullIf(runs)) |full| return full.ast.then_expr;
+            return if (onlyReleases(tree, runs)) runs else null;
+        },
+        else => return null,
+    }
+}
+
+/// Whether `node` is a call that releases something, or a block of them.
+fn onlyReleases(tree: *const Ast, node: Node.Index) bool {
+    var buffer: [2]Node.Index = undefined;
+    const statements = tree.blockStatements(&buffer, node) orelse return refill.releaseCall(tree, node) != null;
+    for (statements) |statement| if (refill.releaseCall(tree, statement) == null) return false;
+    return true;
 }
 
 /// Whether `body` keeps the parameter `name`, or its `field`, in a place
@@ -381,9 +397,11 @@ fn keptFirst(tree: *const Ast, proto: Ast.full.FnProto, body: Node.Index, name: 
 /// `keptFirst`, over the statements before anything can fail.
 fn keptIn(tree: *const Ast, proto: Ast.full.FnProto, statements: []const Node.Index, name: []const u8, field: ?[]const u8) bool {
     for (statements) |statement| {
-        if (tree.nodeTag(statement) != .assign) continue;
-        const place, const value = tree.nodeData(statement).node_and_node;
-        if (holdsParam(tree, value, name, field) and outlives(tree, proto, place, name)) return true;
+        var stores = syntax.stores(tree, statement);
+        while (stores.next()) |store| {
+            const value = store.value orelse continue;
+            if (holdsParam(tree, value, name, field) and outlives(tree, proto, store.place, name)) return true;
+        }
     }
     return false;
 }
@@ -559,12 +577,14 @@ const Reader = struct {
         }
         var buffer: [2]Node.Index = undefined;
         for (beforeFailure(tree, &buffer, body)) |statement| {
-            if (tree.nodeTag(statement) != .assign) continue;
-            var value = ints.unparen(tree, tree.nodeData(statement).node_and_node[1]);
-            if (tree.nodeTag(value) == .field_access) value = ints.unparen(tree, tree.nodeData(value).node_and_token[0]);
-            if (tree.nodeTag(value) != .identifier) continue;
-            const entry = try f.kept.getOrPutValue(scratch, tree.tokenSlice(tree.nodeMainToken(value)), .empty);
-            try entry.value_ptr.append(scratch, statement);
+            var stores = syntax.stores(tree, statement);
+            while (stores.next()) |store| {
+                var value = ints.unparen(tree, store.value orelse continue);
+                if (tree.nodeTag(value) == .field_access) value = ints.unparen(tree, tree.nodeData(value).node_and_token[0]);
+                if (tree.nodeTag(value) != .identifier) continue;
+                const entry = try f.kept.getOrPutValue(scratch, tree.tokenSlice(tree.nodeMainToken(value)), .empty);
+                try entry.value_ptr.append(scratch, statement);
+            }
         }
         return f;
     }
@@ -584,12 +604,14 @@ const Reader = struct {
         const statements = (f.kept.get(name) orelse return).items;
         if (keptIn(tree, f.proto, statements, name, null)) return r.append(taker);
         for (statements) |statement| {
-            const place, const value = tree.nodeData(statement).node_and_node;
-            const field = paramField(tree, value, name) orelse continue;
-            if (!outlives(tree, f.proto, place, name)) continue;
-            var kept = taker;
-            kept.field = field;
-            try r.append(kept);
+            var stores = syntax.stores(tree, statement);
+            while (stores.next()) |store| {
+                const field = paramField(tree, store.value orelse continue, name) orelse continue;
+                if (!outlives(tree, f.proto, store.place, name)) continue;
+                var kept = taker;
+                kept.field = field;
+                try r.append(kept);
+            }
         }
     }
 
@@ -863,6 +885,7 @@ test "a callee another file checked declares is read there, and one a file not c
             \\    pub fn add(self: *Book, gpa: Allocator, entry: Entry) !void { errdefer gpa.free(entry.name); try self.entries.append(gpa, entry); }
             \\    pub fn put(self: *Book, s: []u8, gpa: Allocator) !void { errdefer gpa.free(s); try self.list.append(gpa, s); }
             \\    pub fn open(self: *Book, gpa: Allocator, req: Req) !void { self.url = req.url; try self.load(gpa); }
+            \\    pub fn both(self: *Book, gpa: Allocator, req: Req) !void { self.url, self.n = .{ req.url, 1 }; try self.load(gpa); }
             \\    pub fn peek(self: *Book, gpa: Allocator, req: Req) !void { var url: []u8 = undefined; url = req.url; try self.load(gpa, url); }
             \\};
             \\
@@ -891,6 +914,7 @@ test "a callee another file checked declares is read there, and one a file not c
             \\fn typed(gpa: Allocator, book: *Book, s: []const u8) !void { try Book.add(book, gpa, .{ .name = try gpa.dupe(u8, s) }); }
             \\fn method(gpa: Allocator, book: *Book, s: []const u8) !void { try book.put(try gpa.dupe(u8, s), gpa); }
             \\fn field(gpa: Allocator, book: *Book, s: []const u8) !void { try book.open(gpa, .{ .url = try gpa.dupe(u8, s), .n = 1 }); }
+            \\fn fields(gpa: Allocator, book: *Book, s: []const u8) !void { try book.both(gpa, .{ .url = try gpa.dupe(u8, s), .n = 1 }); }
             \\fn conn(gpa: Allocator, c: *Conn, s: []const u8) !void { try c.push(try gpa.dupe(u8, s), gpa); }
             \\const App = struct { book: Book, fn add(self: *App, gpa: Allocator, s: []const u8) !void { try self.book.put(try gpa.dupe(u8, s), gpa); } };
             \\fn unread(gpa: Allocator, s: []const u8) ![]const u8 { return try gone.upper(gpa, try gpa.dupe(u8, s)); }
@@ -904,12 +928,30 @@ test "a callee another file checked declares is read there, and one a file not c
             \\
         },
     },
-        \\use.zig:20:78 gpa.dupe <- text.copies
-        \\use.zig:21:87 gpa.dupe <- text.late
-        \\use.zig:22:70 gpa.dupe <- text.second
-        \\use.zig:23:92 gpa.dupe <- book.open in an initializer
-        \\use.zig:24:101 gpa.dupe <- list.append
-        \\use.zig:25:91 gpa.dupe <- book.peek in an initializer
+        \\use.zig:21:78 gpa.dupe <- text.copies
+        \\use.zig:22:87 gpa.dupe <- text.late
+        \\use.zig:23:70 gpa.dupe <- text.second
+        \\use.zig:24:92 gpa.dupe <- book.open in an initializer
+        \\use.zig:25:101 gpa.dupe <- list.append
+        \\use.zig:26:91 gpa.dupe <- book.peek in an initializer
+        \\
+    );
+}
+
+test "not reported: a callee whose plain defer releases it (#491)" {
+    try expectOrphans(
+        \\fn lend(gpa: Allocator, list: *List, s: []u8) !void { defer gpa.free(s); try list.appendSlice(gpa, s); }
+        \\fn both(gpa: Allocator, list: *List, s: []u8) !void { defer { list.deinit(gpa); gpa.free(s); } try list.appendSlice(gpa, s); }
+        \\fn lent(gpa: Allocator, list: *List, name: []const u8) !void { try lend(gpa, list, try gpa.dupe(u8, name)); try both(gpa, list, try gpa.dupe(u8, name)); }
+    , "");
+}
+
+test "a callee whose defer only reads it (#491)" {
+    try expectOrphans(
+        \\fn lend(gpa: Allocator, list: *List, s: []u8) !void { defer log(s); try list.appendSlice(gpa, s); }
+        \\fn lent(gpa: Allocator, list: *List, name: []const u8) !void { try lend(gpa, list, try gpa.dupe(u8, name)); }
+    ,
+        \\2:84 gpa.dupe <- lend
         \\
     );
 }

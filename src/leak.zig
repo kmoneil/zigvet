@@ -605,10 +605,12 @@ fn stores(t: types.Types, statement: Node.Index, name: []const u8) bool {
     const tree = t.tree;
     var nodes = t.within(statement, .no_defers);
     while (nodes.next()) |node| {
-        if (tree.nodeTag(node) != .assign) continue;
-        const lhs, const rhs = tree.nodeData(node).node_and_node;
-        const root = kept.rootOf(tree, lhs) orelse continue;
-        if (!syntax.isName(tree, root, name) and !syntax.isName(tree, root, "_") and t.mentions(rhs, name)) return true;
+        var places = syntax.stores(tree, node);
+        while (places.next()) |store| {
+            const root = kept.rootOf(tree, store.place) orelse continue;
+            if (syntax.isName(tree, root, name) or syntax.isName(tree, root, "_")) continue;
+            if (t.mentions(store.value orelse tree.assignDestructure(node).ast.value_expr, name)) return true;
+        }
     }
     return false;
 }
@@ -640,10 +642,12 @@ fn storedIn(t: types.Types, statements: []const Node.Index, name: []const u8) bo
     while (naming.next()) |k| {
         var nodes = t.within(statements[k], .no_defers);
         while (nodes.next()) |node| {
-            if (tree.nodeTag(node) != .assign) continue;
-            const lhs, const rhs = tree.nodeData(node).node_and_node;
-            const root = kept.rootOf(tree, lhs) orelse continue;
-            if (!syntax.isName(tree, root, name) and !syntax.isName(tree, root, "_") and isWhole(tree, rhs, name)) return true;
+            var places = syntax.stores(tree, node);
+            while (places.next()) |store| {
+                const root = kept.rootOf(tree, store.place) orelse continue;
+                if (syntax.isName(tree, root, name) or syntax.isName(tree, root, "_")) continue;
+                if (isWhole(tree, store.value orelse continue, name)) return true;
+            }
         }
     }
     return false;
@@ -718,7 +722,7 @@ fn assigns(t: types.Types, statements: []const Node.Index, name: []const u8) boo
     while (naming.next()) |k| {
         var nodes = t.within(statements[k], .no_defers);
         while (nodes.next()) |node| {
-            if (tree.nodeTag(node) == .assign and syntax.isName(tree, tree.nodeData(node).node_and_node[0], name)) return true;
+            if (syntax.assigns(tree, node, name)) return true;
         }
     }
     return false;

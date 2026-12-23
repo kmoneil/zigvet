@@ -202,7 +202,7 @@ const Local = struct {
     /// (`arena = .init(gpa);`), after which it is no longer what was
     /// copied.
     fn renews(l: *const Local, tree: *const Ast, statement: Node.Index) bool {
-        return tree.nodeTag(statement) == .assign and syntax.isName(tree, tree.nodeData(statement).node_and_node[0], l.name);
+        return syntax.assigns(tree, statement, l.name);
     }
 };
 
@@ -307,5 +307,11 @@ test "not reported: copied last or after the use, a defer, a new value, a branch
         \\fn discarded(gpa: Allocator) !void { var arena: std.heap.ArenaAllocator = .init(gpa); const a = arena.allocator(); _ = arena; _ = try a.alloc(u8, 1); }
         \\fn before(gpa: Allocator) !Records { var arena: std.heap.ArenaAllocator = .init(gpa); const a = arena.allocator(); return .{ .keys = try keysOf(a), .arena = arena }; }
         \\fn queried(gpa: Allocator) !Records { var arena: std.heap.ArenaAllocator = .init(gpa); var r: Records = undefined; r.arena = arena; std.debug.print("{d}", .{arena.queryCapacity()}); return r; }
+    , "");
+}
+
+test "not reported: the original given a new value by a destructuring (#490)" {
+    try expectStale(
+        \\fn anew(gpa: Allocator) !T { var arena: std.heap.ArenaAllocator = .init(gpa); const t: T = .{ .arena = arena }; arena, const n = .{ .init(gpa), 1 }; use(try arena.allocator().alloc(u8, n)); return t; }
     , "");
 }

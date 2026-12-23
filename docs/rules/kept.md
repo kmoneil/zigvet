@@ -99,7 +99,10 @@ after the errdefer. Setting it back in the same errdefer
 
 Not reported: a store into a local, which the failing function throws
 away; a value made from `name` (`name.toOwnedSlice(...)`, `name.len`),
-which is not what the errdefer frees; a local emptied after the store and
+which is not what the errdefer frees; a `put` that copies what it is
+given, a `std.BufMap`'s or a `std.process.Environ.Map`'s, or that is the
+file's own, which may ([#469](https://github.com/kmoneil/zigvet/issues/469));
+a local emptied after the store and
 before the failure (`procs = .empty;`), which leaves the errdefer freeing
 that, not what the holder keeps (#86); a store in a function that makes
 what holds it, one named `init...` or one that writes it whole

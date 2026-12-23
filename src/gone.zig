@@ -319,18 +319,11 @@ const namespaced_containers: std.StaticStringMap([]const u8) = .initComptime(.{
 fn useOf(t: types.Types, node: Node.Index, place: Node.Index) ?Use {
     const tree = t.tree;
     // `self.* = .{};` stores to all of it and reads nothing.
-    if (readsThrough(tree, node, place) and !(covers(tree, node, place) and isStoredTo(t, node))) return .{ .at = tree.firstToken(node), .node = node, .read = true };
+    if (readsThrough(tree, node, place) and !(syntax.covers(tree, node, place) and t.isStoredTo(node))) return .{ .at = tree.firstToken(node), .node = node, .read = true };
     if (!ends(tree, node, place)) return null;
     // A store comes after its value is read: `p = p.next.?` reads `p`.
     const stores = tree.nodeTag(node) == .assign or tree.nodeTag(node) == .assign_destructure;
     return .{ .at = if (stores) tree.lastToken(node) else tree.firstToken(node), .node = node, .read = false };
-}
-
-/// Whether `node` is a place the statement it is in stores to.
-fn isStoredTo(t: types.Types, node: Node.Index) bool {
-    var stores = syntax.stores(t.tree, t.parents[@backingInt(node)].unwrap() orelse return false);
-    while (stores.next()) |store| if (store.place == node) return true;
-    return false;
 }
 
 /// Whether `node` reads through `place`: `p.id`, a method called on it,
@@ -356,10 +349,10 @@ fn ends(tree: *const Ast, node: Node.Index, place: Node.Index) bool {
     return switch (tree.nodeTag(node)) {
         .assign, .assign_destructure => {
             var stores = syntax.stores(tree, node);
-            while (stores.next()) |store| if (covers(tree, store.place, place)) return true;
+            while (stores.next()) |store| if (syntax.covers(tree, store.place, place)) return true;
             return false;
         },
-        .address_of => covers(tree, tree.nodeData(node).node, place),
+        .address_of => syntax.covers(tree, tree.nodeData(node).node, place),
         .call_one, .call_one_comma, .call, .call_comma => {
             _, const operand = refill.releaseCall(tree, node) orelse return false;
             return same(tree, operand, place);
@@ -455,27 +448,6 @@ fn same(tree: *const Ast, a: Node.Index, place: Node.Index) bool {
         if (!std.mem.eql(u8, tree.tokenSlice(@intCast(first + k)), tree.tokenSlice(@intCast(place_first + k)))) return false;
     }
     return true;
-}
-
-/// Whether `target`, what a store writes or `&` takes, holds all of
-/// `place`: `place` itself or a name or field it is reached through, maybe
-/// through `.*` (`l.* = .empty` for `l`, `self.* = .{}` for `self.list`).
-fn covers(tree: *const Ast, target: Node.Index, place: Node.Index) bool {
-    var n = target;
-    while (true) switch (tree.nodeTag(n)) {
-        .grouped_expression => n = tree.nodeData(n).node_and_token[0],
-        .deref => n = tree.nodeData(n).node,
-        else => break,
-    };
-    const first = tree.firstToken(n);
-    const place_first = tree.firstToken(place);
-    const len = tree.lastToken(n) - first + 1;
-    const place_len = tree.lastToken(place) - place_first + 1;
-    if (len > place_len) return false;
-    for (0..len) |k| {
-        if (!std.mem.eql(u8, tree.tokenSlice(@intCast(first + k)), tree.tokenSlice(@intCast(place_first + k)))) return false;
-    }
-    return len == place_len or tree.tokenTag(@intCast(place_first + len)) == .period;
 }
 
 /// Runs the rule over `source` and compares one line per finding,

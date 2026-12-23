@@ -13,7 +13,9 @@
 //! and test loops. What the syntax can see is where a task starts: a
 //! function handed to `async` or `concurrent` (`io.concurrent(worker, ...)`,
 //! `group.async(io, handle, ...)`). So only such a function, or one it calls
-//! directly, in the same file, is looked in, and only its loops. That made
+//! directly, in the same file, is looked in, and only its loops: the one
+//! its path leads to (`Server.run`), and none where two have its name and
+//! nothing tells which (#482). That made
 //! two reports over the same code: a real bug, and a test task nothing
 //! cancels.
 //!
@@ -157,7 +159,7 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
     // Where tasks start: every function handed to `async` or `concurrent`.
     // And every name handed to any call, which may be a function something
     // else starts or calls back (`fx.spawn(poll, ...)`).
-    var tasks: std.StringHashMapUnmanaged(void) = .empty;
+    var started: std.ArrayList(Node.Index) = .empty;
     var handed: std.StringHashMapUnmanaged(void) = .empty;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
@@ -169,53 +171,42 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         for (call.ast.params) |param| {
             const name = syntax.lastName(tree, param) orelse continue;
             try handed.put(arena, name, {});
-            if (starts) try tasks.put(arena, name, {});
+            if (starts) try started.append(arena, param);
         }
     }
     try rule.mapped(&handed);
     try rule.waitsDropped();
-    if (tasks.count() == 0) return;
+    if (started.items.len == 0) return;
 
     // The file's functions by name, and the ones a task runs: a task's own,
     // and what it calls directly.
-    var functions: std.StringHashMapUnmanaged(Node.Index) = .empty;
-    for (0..tree.nodes.len) |i| {
-        const node: Node.Index = @fromBackingInt(@intCast(i));
-        if (tree.nodeTag(node) != .fn_decl) continue;
-        var buffer: [1]Node.Index = undefined;
-        const proto = tree.fullFnProto(&buffer, tree.nodeData(node).node_and_node[0]).?;
-        try functions.put(arena, tree.tokenSlice(proto.name_token orelse continue), node);
-    }
+    try rule.nameFunctions();
+    var tasks: std.array_hash_map.Auto(Node.Index, void) = .empty;
+    for (started.items) |param| if (rule.functionOf(param)) |task| try tasks.put(arena, task, {});
     var run: std.array_hash_map.Auto(Node.Index, void) = .empty;
-    var names = tasks.keyIterator();
-    while (names.next()) |name| {
-        const task = functions.get(name.*) orelse continue;
+    for (tasks.keys()) |task| {
         try run.put(arena, task, {});
-        var called: std.ArrayList([]const u8) = .empty;
+        var called: std.ArrayList(Node.Index) = .empty;
         try rule.calls(tree.nodeData(task).node_and_node[1], &called);
-        for (called.items) |callee| {
-            if (functions.get(callee)) |f| try run.put(arena, f, {});
-        }
+        for (called.items) |callee| try run.put(arena, callee, {});
     }
     for (run.keys()) |function| try rule.walk(tree.nodeData(function).node_and_node[1], false, false);
 
     // What a task calls inside one of its loops, and the first task found
     // to: a handler there that leaves on error.Canceled, or drops it with
     // `catch {}`, lets the loop go on.
-    var looped: std.array_hash_map.String([]const u8) = .empty;
-    names = tasks.keyIterator();
-    while (names.next()) |name| {
-        const task = functions.get(name.*) orelse continue;
-        var called: std.ArrayList([]const u8) = .empty;
+    var looped: std.array_hash_map.Auto(Node.Index, Node.Index) = .empty;
+    for (tasks.keys()) |task| {
+        var called: std.ArrayList(Node.Index) = .empty;
         try rule.loopCalls(tree.nodeData(task).node_and_node[1], false, &called);
         for (called.items) |callee| {
-            if (tasks.contains(callee) or !functions.contains(callee)) continue;
+            if (tasks.contains(callee)) continue;
             const gop = try looped.getOrPut(arena, callee);
-            if (!gop.found_existing) gop.value_ptr.* = name.*;
+            if (!gop.found_existing) gop.value_ptr.* = task;
         }
     }
     for (looped.keys(), looped.values()) |callee, task| {
-        try rule.spent(tree.nodeData(functions.get(callee).?).node_and_node[1], .{ .callee = callee, .task = task });
+        try rule.spent(tree.nodeData(callee).node_and_node[1], .{ .callee = types.fnName(tree, callee), .task = types.fnName(tree, task) });
     }
 }
 
@@ -246,6 +237,8 @@ const Rule = struct {
     findings: *std.ArrayList(Finding),
     /// The file's types, for the calls that need them: `fileTypes`.
     types: Types,
+    /// The file's functions by name: null for a name more than one has.
+    functions: std.StringHashMapUnmanaged(?Node.Index) = .empty,
     /// Whether the file writes `Cancel` anywhere: `returnsCanceled`.
     writes_cancel: ?bool = null,
     /// Each catch `waitsDropped` reported, which a task's walk may come to
@@ -540,14 +533,14 @@ const Rule = struct {
         for (nodes.items) |child| try r.walk(child, in_defer, in_loop);
     }
 
-    /// Appends the name of every function `node` calls inside a loop.
-    fn loopCalls(r: *Rule, node: Node.Index, looping: bool, out: *std.ArrayList([]const u8)) Allocator.Error!void {
+    /// Appends every function of the file `node` calls inside a loop.
+    fn loopCalls(r: *Rule, node: Node.Index, looping: bool, out: *std.ArrayList(Node.Index)) Allocator.Error!void {
         const tree = r.tree;
         if (children.isNested(tree.nodeTag(node))) return;
         const in_loop = looping or isLoop(tree.nodeTag(node));
         var buffer: [1]Node.Index = undefined;
         if (in_loop) if (tree.fullCall(&buffer, node)) |call| {
-            if (syntax.lastName(tree, call.ast.fn_expr)) |name| try out.append(r.arena, name);
+            if (r.functionOf(call.ast.fn_expr)) |callee| try out.append(r.arena, callee);
         };
         var nodes: std.ArrayList(Node.Index) = .empty;
         try children.append(r.arena, tree, node, &nodes);
@@ -610,12 +603,31 @@ const Rule = struct {
         });
     }
 
-    /// Appends the name of every function `node` calls.
-    fn calls(r: *Rule, node: Node.Index, out: *std.ArrayList([]const u8)) Allocator.Error!void {
+    /// Notes the file's functions by name.
+    fn nameFunctions(r: *Rule) Allocator.Error!void {
+        const tree = r.tree;
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            if (tag != .fn_decl) continue;
+            const node: Node.Index = @fromBackingInt(@intCast(i));
+            const named = try r.functions.getOrPut(r.arena, types.fnName(tree, node));
+            named.value_ptr.* = if (named.found_existing) null else node;
+        }
+    }
+
+    /// The function of the file `node` names: by its path, as a call of it
+    /// is (`Server.run`), or by its last name when that is one function's
+    /// alone. With two of a name and no telling which, neither (#482).
+    fn functionOf(r: *Rule, node: Node.Index) ?Node.Index {
+        if (r.types.callee(node)) |found| return found[0];
+        return r.functions.get(syntax.lastName(r.tree, node) orelse return null) orelse null;
+    }
+
+    /// Appends every function of the file `node` calls.
+    fn calls(r: *Rule, node: Node.Index, out: *std.ArrayList(Node.Index)) Allocator.Error!void {
         const tree = r.tree;
         var buffer: [1]Node.Index = undefined;
         if (tree.fullCall(&buffer, node)) |call| {
-            if (syntax.lastName(tree, call.ast.fn_expr)) |name| try out.append(r.arena, name);
+            if (r.functionOf(call.ast.fn_expr)) |callee| try out.append(r.arena, callee);
         }
         var nodes: std.ArrayList(Node.Index) = .empty;
         try children.append(r.arena, tree, node, &nodes);
@@ -1594,5 +1606,32 @@ test "not reported: outside tasks and their loops, cancel and await, defer, hand
         \\        _ = Inner;
         \\    }
         \\}
+    , "");
+}
+
+test "a task is looked up by its path, with two functions of its name (#482)" {
+    try expectDropped(
+        \\const Server = struct {
+        \\    fn run(io: Io, f: Io.File) void { while (true) f.writeStreamingAll(io, "x") catch {}; }
+        \\};
+        \\const Client = struct {
+        \\    fn run(c: *Client, io: Io, f: Io.File) void { _ = c; for (0..3) |_| f.writeStreamingAll(io, "y") catch {}; }
+        \\};
+        \\pub fn start(io: Io, f: Io.File, c: *Client) !void { var t = try io.concurrent(Server.run, .{ io, f }); defer t.cancel(io); c.run(io, f); }
+    ,
+        \\2:81 f.writeStreamingAll catch {}
+        \\
+    );
+}
+
+test "not reported: a task no telling which of two functions is (#482)" {
+    try expectDropped(
+        \\const Server = struct {
+        \\    fn run(io: Io, f: Io.File) void { while (true) f.writeStreamingAll(io, "x") catch {}; }
+        \\};
+        \\const Client = struct {
+        \\    fn run(io: Io, f: Io.File) void { while (true) f.writeStreamingAll(io, "x") catch {}; }
+        \\};
+        \\pub fn start(io: Io, f: Io.File) !void { _ = try io.concurrent(other.run, .{ io, f }); }
     , "");
 }

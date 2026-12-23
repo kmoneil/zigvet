@@ -782,6 +782,14 @@ pub fn releaseCall(t: *const Ast, node: Node.Index) ?struct { Node.Index, Node.I
     return null;
 }
 
+/// Whether `call`, which frees `operand`, is `operand.deinit(...)` rather
+/// than `a.free(operand)` and its kind.
+pub fn deinits(tree: *const Ast, call: Node.Index, operand: Node.Index) bool {
+    var buffer: [1]Node.Index = undefined;
+    const full = tree.fullCall(&buffer, call).?;
+    return tree.nodeData(full.ast.fn_expr).node_and_token[0] == operand;
+}
+
 /// The file's functions that free one of their parameters: their names, a
 /// first check on a call's, and which parameters each frees.
 const Freeing = struct {

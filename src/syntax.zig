@@ -124,6 +124,27 @@ fn tokenCount(tree: *const Ast, node: Node.Index) Ast.TokenIndex {
     return tree.lastToken(node) + 1 - tree.firstToken(node);
 }
 
+/// Whether `target`, what a store writes or `&` takes, holds all of
+/// `place`: `place` itself or a name or field it is reached through, maybe
+/// through `.*` (`l.* = .empty` for `l`, `self.* = .{}` for `self.list`).
+pub fn covers(tree: *const Ast, target: Node.Index, place: Node.Index) bool {
+    var n = target;
+    while (true) switch (tree.nodeTag(n)) {
+        .grouped_expression => n = tree.nodeData(n).node_and_token[0],
+        .deref => n = tree.nodeData(n).node,
+        else => break,
+    };
+    const first = tree.firstToken(n);
+    const place_first = tree.firstToken(place);
+    const len = tree.lastToken(n) - first + 1;
+    const place_len = tree.lastToken(place) - place_first + 1;
+    if (len > place_len) return false;
+    for (0..len) |k| {
+        if (!std.mem.eql(u8, tree.tokenSlice(@intCast(first + k)), tree.tokenSlice(@intCast(place_first + k)))) return false;
+    }
+    return len == place_len or tree.tokenTag(@intCast(place_first + len)) == .period;
+}
+
 /// The value of `node` when it is an integer literal.
 pub fn number(tree: *const Ast, node: Node.Index) ?u64 {
     if (tree.nodeTag(node) != .number_literal) return null;

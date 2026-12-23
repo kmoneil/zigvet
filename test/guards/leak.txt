@@ -143,8 +143,8 @@ file src/leak.zig
 +    if (handedOut(t, later, name)) {
 
 == stored whole, not read by an assignment (#294)
--            if (!syntax.isName(tree, root, name) and !syntax.isName(tree, root, "_") and isWhole(tree, rhs, name)) return true;
-+            if (!syntax.isName(tree, root, name) and !syntax.isName(tree, root, "_") and t.mentions(rhs, name)) return true;
+-                if (isWhole(tree, store.value orelse continue, name)) return true;
++                if (t.mentions(store.value orelse continue, name)) return true;
 
 == a literal that holds it as a field (#294)
 -        for (init.ast.fields) |field| if (isWhole(tree, field, name)) return true;

@@ -502,11 +502,17 @@ const Rule = struct {
                 else => continue,
             };
             if (child != branch or !r.global(empty)) continue;
-            var nodes = r.types.within(branch, .everything);
-            const name = tree.getNodeSource(empty);
-            while (nodes.next()) |n| {
-                if (tree.nodeTag(n) == .assign and std.mem.eql(u8, tree.getNodeSource(tree.nodeData(n).node_and_node[0]), name)) return true;
-            }
+            if (r.fills(branch, tree.getNodeSource(empty))) return true;
+        }
+        return false;
+    }
+
+    /// Whether something in `branch` stores to `place`, as written.
+    fn fills(r: *const Rule, branch: Node.Index, place: []const u8) bool {
+        var nodes = r.types.within(branch, .everything);
+        while (nodes.next()) |node| {
+            var stores = syntax.stores(r.tree, node);
+            while (stores.next()) |store| if (std.mem.eql(u8, r.tree.getNodeSource(store.place), place)) return true;
         }
         return false;
     }

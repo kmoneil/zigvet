@@ -12,16 +12,16 @@ file src/unset.zig
 +        _ = try callee.walk(arena, body);
 
 == the whole struct assigned
--                return if (isUndefined(tree, tree.nodeData(above).node_and_node[1])) .read else .other;
-+                return if (true or isUndefined(tree, tree.nodeData(above).node_and_node[1])) .read else .other;
+-                return if (isUndefined(tree, store.value orelse return .other)) .read else .other;
++                return if (true or isUndefined(tree, store.value orelse return .other)) .read else .other;
 
 == the local copied into another, by an assignment
 -                return if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "_")) .read else .other;
 +                return if (true or std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "_")) .read else .other;
 
 == the local copied into another, by a declaration
--            .simple_var_decl, .local_var_decl, .aligned_var_decl, .global_var_decl => return .other,
-+            .simple_var_decl, .local_var_decl, .aligned_var_decl, .global_var_decl => return .leaves,
+-            .assign_destructure, .simple_var_decl, .local_var_decl, .aligned_var_decl, .global_var_decl => return .other,
++            .assign_destructure, .simple_var_decl, .local_var_decl, .aligned_var_decl, .global_var_decl => return .leaves,
 
 == the local handed to a builtin
 -            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => return .other,
@@ -36,12 +36,14 @@ file src/unset.zig
 +        if (false and std.mem.find(u8, name, "Bytes") != null) return .other;
 
 == a field assigned, here or in a function of the file
--                if (is_field) try l.shared.set.put(arena, field, {});
-+                if (is_field and l.depth == 0) try l.shared.set.put(arena, field, {});
+-            if (is_field) try l.shared.set.put(arena, field, {});
+-            return .assigned;
++            if (is_field and l.depth == 0) try l.shared.set.put(arena, field, {});
++            return .assigned;
 
 == a field whose address is taken
--            .address_of => if (is_field) try l.shared.set.put(arena, field, {}),
-+            .address_of => {},
+-        if (tree.nodeTag(user) == .address_of and is_field) try l.shared.set.put(arena, field, {});
++        if (false and tree.nodeTag(user) == .address_of and is_field) try l.shared.set.put(arena, field, {});
 
 == a method called on a field
 -            if (reached.top != access) try l.shared.set.put(arena, field, {});
@@ -72,8 +74,8 @@ file src/unset.zig
 file src/unset.zig
 
 == a function that fills with no way out of its loop but the end
--        if (!leavesPartWay(tree, loop.ast.then_expr)) continue;
-+        if (false and !leavesPartWay(tree, loop.ast.then_expr)) continue;
+-            if (!leavesPartWay(tree, loop.ast.then_expr, filled)) continue;
++            if (false and !leavesPartWay(tree, loop.ast.then_expr, filled)) continue;
 
 == a pointer taken to read through fills nothing
 -            if (!by_pointer or !assignedThrough(tree, loop.ast.then_expr, tree.tokenSlice(capture))) continue;
@@ -130,3 +132,15 @@ file src/unset.zig
 == an assignment to it where the failure is handled
 -        if (!assigned(tree, token, last)) return token;
 +        if (!(false and assigned(tree, token, last))) return token;
+
+== an array set whole before the loop that fills it (#483)
+-            if (setAbove(tree, tree.firstToken(node), tree.firstToken(function), filled)) continue;
++            if (false and setAbove(tree, tree.firstToken(node), tree.firstToken(function), filled)) continue;
+
+== the rest of an array set on the way out (#483)
+-        if (leaves and !setAbove(tree, token, tree.firstToken(body), name)) return true;
++        if (leaves and (true or !setAbove(tree, token, tree.firstToken(body), name))) return true;
+
+== a `@memset` in a block that is over is not on the way out (#483)
+-            .r_brace => closed += 1,
++            .r_brace => {},

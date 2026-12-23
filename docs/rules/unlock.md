@@ -32,7 +32,9 @@ a `try`, a `return error.X`, or a `return` of what a `catch` or an
 `else |err|` caught, on a path that does not unlock first.
 
 Not reported: a lock a `defer` or `errdefer` unlocks before the failure,
-however it is written (`defer if (!unlocked) m.unlock();`); a plain
+in the lock's block or in one on the way to the failure
+([#491](https://github.com/kmoneil/zigvet/issues/491)), however it is
+written (`defer if (!unlocked) m.unlock();`); a plain
 `return` between, since a function may return holding the lock on
 purpose; the lock call's own `catch`; and code in a `test` block, where a
 failure ends the test.

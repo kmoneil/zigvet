@@ -232,8 +232,9 @@ condition's receiver of `next()`: a local made by `walk(gpa)` or
 `iterateAssumeFirstIteration()`, or a binding declared a `Dir.Iterator`.
 Not reported: a type or a function of the file's own by those names; a
 list or a map declared in the loop's body, gone with the turn; a
-`std.BufMap` or `std.BufSet`, which keeps a copy, by its written type or
-its initializer; a method of the file's own; and the name passed to any
+`std.BufMap`, a `std.BufSet` or a `std.process.Environ.Map`, which keeps a
+copy, by its written type or its initializer; a method of the file's own;
+and the name passed to any
 other call, such as a function of the file's own that stores it, which is
 wrong or right by what the callee keeps.
 
