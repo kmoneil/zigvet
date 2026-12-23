@@ -27,7 +27,8 @@
 //! `writer`; `Reader.Hashed` and the `Decompress` types, whose field is
 //! `reader`; and `tls.Client`, which has both. A local made by a call to a
 //! method named `writer`, `writerStreaming`, `reader` or `readerStreaming`
-//! (`file.writer(io, &buf)`) counts as a `File.Writer` or `File.Reader`.
+//! (`file.writer(io, &buf)`) counts as a `File.Writer` or `File.Reader`,
+//! unless the file declares the method, whose return type then says.
 //!
 //! Not reported: `&x.f`; a method called on it (`x.f.print(...)`), which
 //! takes its address; a field read out of it; a field that is itself a
@@ -144,6 +145,11 @@ fn holdsByValue(t: types.Types, place: Node.Index, field: []const u8) bool {
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, init) orelse return false;
     if (tree.nodeTag(call.ast.fn_expr) != .field_access) return false;
+    // A function of the file's own: what it returns says (#481).
+    if (t.callee(call.ast.fn_expr)) |callee| {
+        const made = types.returned(tree, callee[0]) orelse return false;
+        return isParent(tree.getNodeSource(types.pointee(tree, made) orelse made), field);
+    }
     const receiver, const method_token = tree.nodeData(call.ast.fn_expr).node_and_token;
     const method = tree.tokenSlice(method_token);
     // `file.writer(io, &buf)`: a `File.Writer`.
@@ -209,6 +215,23 @@ test "an interface copied out of the struct that finds itself from it (#56)" {
         \\6:54 fw.interface
         \\7:48 fw.interface
         \\9:62 h.writer
+        \\
+    );
+}
+
+test "what a method of the file's own named writer returns decides (#481)" {
+    try expectCopy(
+        \\const Mine = struct { interface: *std.Io.Writer };
+        \\const Conn = struct {
+        \\    w: *std.Io.Writer,
+        \\    f: std.Io.File,
+        \\    fn writer(c: *Conn) Mine { return .{ .interface = c.w }; }
+        \\    fn reader(c: *Conn, io: Io, buf: []u8) std.Io.File.Reader { return c.f.reader(io, buf); }
+        \\};
+        \\fn send(c: *Conn) !void { const w = c.writer(); const i = w.interface; try i.writeAll("x"); }
+        \\fn take(c: *Conn, io: Io, buf: []u8) !u8 { const r = c.reader(io, buf); var i = r.interface; return i.takeByte(); }
+    ,
+        \\9:81 r.interface
         \\
     );
 }

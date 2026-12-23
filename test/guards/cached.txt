@@ -261,3 +261,11 @@ file src/cached.zig
 == a run is not read past the end of its block
 -        if (!std.mem.eql(u8, run.name, name) or at > run.last) return null;
 +        if (!std.mem.eql(u8, run.name, name)) return null;
+
+== an if's else that stops the configure (#494)
+-        if (full.ast.else_expr.unwrap()) |otherwise| if (stops(tree, otherwise, capture)) return null;
++        if (full.ast.else_expr.unwrap()) |otherwise| if (false and stops(tree, otherwise, capture)) return null;
+
+== an else that hands on the error it caught stops it (#494)
+-        const capture = if (full.error_token) |token| tree.tokenSlice(token) else null;
++        const capture: ?[]const u8 = if (full.error_token) |_| null else null;

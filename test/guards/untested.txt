@@ -27,9 +27,33 @@ file src/untested.zig
 -            const declared = declaredAt(tree, statements[0..at], name) orelse continue;
 +            const declared = declaredAt(tree, statements[0..at], name) orelse if (at == 0) continue else at - 1;
 
-== something said of it first: passed to an expect, or tested against null
--            if (said(tree, statements[declared + 1 .. at], name)) continue;
-+            if (false and said(tree, statements[declared + 1 .. at], name)) continue;
+== something said of it: passed to an expect, or tested against null
+-            if (said(tree, statements[declared + 1 ..], name)) continue;
++            if (false and said(tree, statements[declared + 1 ..], name)) continue;
+
+== something said of it after the if (#493)
+-            if (said(tree, statements[declared + 1 ..], name)) continue;
++            if (said(tree, statements[declared + 1 .. at], name)) continue;
+
+== an if on it that only expects says nothing of a null (#493)
+-        if (unwrapped(tree, statement)) |of| if (std.mem.eql(u8, of, name)) continue;
++        if (unwrapped(tree, statement)) |of| if (false and std.mem.eql(u8, of, name)) continue;
+
+== an unwrap a null does not go by (#493)
+-        if (expected_until != null or againstNull(tree, token, last) or forced(tree, token, last)) return true;
++        if (expected_until != null or againstNull(tree, token, last)) return true;
+
+== a bare return lets a null by (#493)
+-            .keyword_return => token + 3 <= last and tree.tokenTag(token + 3) != .semicolon,
++            .keyword_return => true,
+
+== so do a break and a continue (#493)
+-            .keyword_break, .keyword_continue => false,
++            .keyword_break, .keyword_continue => true,
+
+== a null written out in the initializer is one the author knows of (#493)
+-            if (writesNull(tree, tree.fullVarDecl(statements[declared]).?.ast.init_node.unwrap(), 0)) continue;
++            if (false and writesNull(tree, tree.fullVarDecl(statements[declared]).?.ast.init_node.unwrap(), 0)) continue;
 
 == tested against null either way round
 -    return token >= 2 and isComparison(tree.tokenTag(token - 1)) and isNull(tree, token - 2);

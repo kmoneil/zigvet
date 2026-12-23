@@ -49,10 +49,14 @@ where:
 - the body is nothing but `try` of calls to functions named `expect...`
   (`try std.testing.expectEqual(...)`, `try expect(...)`), one or a
   block of them;
-- no statement between the two says anything of `x`: passes it to an
-  `expect...` (`try std.testing.expect(x != null);`,
-  `try std.testing.expectEqualDeep(want, x);`), or tests it against
-  `null` (`if (x == null) return error.SkipZigTest;`).
+- no other statement after the `const`, above the `if` or below it, says
+  anything of `x`: passes it to an `expect...`
+  (`try std.testing.expect(x != null);`,
+  `try std.testing.expectEqualDeep(want, x);`), tests it against `null`
+  (`if (x == null) return error.SkipZigTest;`), or unwraps it (`x.?`,
+  `x orelse return error.Missing`);
+- the `const` is not given a `null` written out
+  (`const x: ?u8 = if (linux) 1 else null;`), a case the author knows of.
 
 Not reported:
 

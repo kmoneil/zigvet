@@ -18,10 +18,12 @@
 //! loop walks that slice with `x`, indexing or slicing it with `x` or
 //! arithmetic on it (`line[level]`): a counter that only counts the items
 //! (a replica's number, passed on as a `u8`) has a range of its own. Not
-//! when the loop also compares `x` with a number literal its type holds
-//! (`i < 16 and i < s.len`, or `if (i == 15) break;` in its body), which
-//! can bound it; nor when the `.len` is an array's whose type the file
-//! writes, a length known where the code is written; nor `+%=`, which
+//! when the loop also compares `x` with a constant its type holds
+//! (`i < 16 and i < s.len`, `i < max_level`, `i < std.math.maxInt(u8)`, or
+//! `if (i == 15) break;` in its body), which can bound it (#496); nor when
+//! the `.len` is known where the code is written, and `x`'s type holds it:
+//! an array's whose type the file writes, or a `const` given a string, an
+//! array written out or a slice between fixed bounds; nor `+%=`, which
 //! wraps on purpose. Over the standard library, eleven application repos
 //! and fourteen public projects it reports two loops, both bugs; `!=`,
 //! `or` and `x = x + k` add one more there, not a bug.
@@ -33,6 +35,7 @@ const Allocator = std.mem.Allocator;
 
 const expect = @import("expect.zig");
 const ints = @import("ints.zig");
+const narrow = @import("narrow.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const types = @import("types.zig");
@@ -68,9 +71,9 @@ fn counterIn(arena: Allocator, t: Types, loop: Node.Index, comparison: Node.Inde
     const bits = ints.unsignedBits(tree, declared) orelse return null;
     if (bits >= 32) return null;
     const max = (@as(u64, 1) << @intCast(bits)) - 1;
-    if (arrayLen(t, len)) return null;
+    if (ints.shortLen(t, len, max)) return null;
     if (!walks(tree, loop, x, len)) return null;
-    if (boundedIn(tree, loop, x, max)) return null;
+    if (boundedIn(t, loop, x, max)) return null;
     const step = stepIn(tree, tree.fullWhile(loop).?, x) orelse return null;
     const name = tree.getNodeSource(x);
     return .{
@@ -115,31 +118,7 @@ fn againstLen(tree: *const Ast, comparison: Node.Index) ?struct { Node.Index, No
     };
     const x = ints.unparen(tree, lhs);
     if (tree.nodeTag(x) != .identifier) return null;
-    return .{ x, lenOf(tree, rhs) orelse return null };
-}
-
-/// The `.len` that `node` is, or that arithmetic on one starts from
-/// (`s.len - 1`).
-fn lenOf(tree: *const Ast, node: Node.Index) ?Node.Index {
-    var n = ints.unparen(tree, node);
-    while (true) switch (tree.nodeTag(n)) {
-        .add, .sub, .mul, .div => n = ints.unparen(tree, tree.nodeData(n).node_and_node[0]),
-        .field_access => return if (std.mem.eql(u8, tree.tokenSlice(tree.nodeData(n).node_and_token[1]), "len")) n else null,
-        else => return null,
-    };
-}
-
-/// Whether `len`, `a.len`, is the length of an array whose type the file
-/// writes (`[16]u8`, `*const [N]u8`): known where the code is written, so
-/// a counter that fits it is the author's choice and not an accident.
-fn arrayLen(t: Types, len: Node.Index) bool {
-    const tree = t.tree;
-    const of = t.typeOf(tree.nodeData(len).node_and_token[0], 0) orelse return false;
-    const array = types.pointee(tree, of) orelse of;
-    return switch (tree.nodeTag(ints.unparen(tree, array))) {
-        .array_type, .array_type_sentinel => true,
-        else => false,
-    };
+    return .{ x, ints.lenOf(tree, rhs) orelse return null };
 }
 
 /// Whether `loop` indexes or slices the value whose `.len` is `len` with
@@ -192,35 +171,33 @@ fn mentions(tree: *const Ast, node: Node.Index, x: Node.Index) bool {
     };
 }
 
-/// Whether `loop` compares `x`, the same tokens, with a number literal of
-/// at most `max` anywhere in it, a test that can stop the counter short of
+/// Whether `loop` compares `x`, the same tokens, with a constant of at
+/// most `max` anywhere in it, a test that can stop the counter short of
 /// overflowing: `i < 16` in its condition, `if (i == 15) break;` in its
 /// body.
-fn boundedIn(tree: *const Ast, loop: Node.Index, x: Node.Index, max: u64) bool {
-    const first = tree.firstToken(loop);
-    const last = tree.lastToken(loop);
-    for (0..tree.nodes.len) |i| {
-        const node: Node.Index = @fromBackingInt(@intCast(i));
+fn boundedIn(t: Types, loop: Node.Index, x: Node.Index, max: u64) bool {
+    const tree = t.tree;
+    var nodes = t.within(loop, .everything);
+    while (nodes.next()) |node| {
         switch (tree.nodeTag(node)) {
             .less_than, .greater_than, .less_or_equal, .greater_or_equal, .equal_equal, .bang_equal => {},
             else => continue,
         }
-        const at = tree.nodeMainToken(node);
-        if (at < first or at > last) continue;
         const lhs, const rhs = tree.nodeData(node).node_and_node;
         const l = ints.unparen(tree, lhs);
         const r = ints.unparen(tree, rhs);
-        if (literalAgainst(tree, l, r, x, max) or literalAgainst(tree, r, l, x, max)) return true;
+        if (constantAgainst(t, l, r, x, max) or constantAgainst(t, r, l, x, max)) return true;
     }
     return false;
 }
 
-/// Whether `side` is `x`, the same tokens, and `other` a number literal of
-/// at most `max`, or one that does not read as a number.
-fn literalAgainst(tree: *const Ast, side: Node.Index, other: Node.Index, x: Node.Index, max: u64) bool {
-    if (tree.nodeTag(other) != .number_literal or !sameTokens(tree, side, x)) return false;
-    const value = std.fmt.parseInt(u64, tree.tokenSlice(tree.nodeMainToken(other)), 0) catch return true;
-    return value <= max;
+/// Whether `side` is `x`, the same tokens, and `other` a constant of at
+/// most `max` (`16`, `max_level`, `std.math.maxInt(u8)`), or one whose
+/// value the file does not show.
+fn constantAgainst(t: Types, side: Node.Index, other: Node.Index, x: Node.Index, max: u64) bool {
+    if (!sameTokens(t.tree, side, x)) return false;
+    if (ints.constant(t, other, 0)) |value| return value <= max;
+    return t.tree.nodeTag(other) == .number_literal or narrow.known(t, other);
 }
 
 /// The first `x += k` in `loop`'s continue expression or body, `x` the
@@ -335,5 +312,37 @@ test "not a narrow counter: wide, wrapping, bounded, an array's length, not walk
         \\fn counts(c: *const Cluster) void { var r: u8 = 0; while (r < c.replicas.len) : (r += 1) { c.log(r); } }
         \\fn otherSlice(v: View, p: []const u8) void { var x: u16 = 0; while (x < v.len) : (x += 1) { _ = p[x]; } }
         \\fn called(s: []const u8) void { var i: u8 = 0; while (i < s.len) : (i += 1) { _ = s[f(i)]; } }
+    , "");
+}
+
+test "a length known where the code is written that the counter's type does not hold, a bound that is no constant (#496)" {
+    try expectCounters(
+        \\fn long(a: *const [300]u8) void { var i: u8 = 0; while (i < a.len) : (i += 1) { _ = a[i]; } }
+        \\fn runtime(s: []const u8, n: usize) void { const most = n; var i: u8 = 0; while (i < most and i < s.len) : (i += 1) { _ = s[i]; } }
+        \\fn wideMax(s: []const u8) void { var i: u8 = 0; while (i < std.math.maxInt(u16) and i < s.len) : (i += 1) { _ = s[i]; } }
+        \\fn moved(s: []const u8) void { var hex: []const u8 = "0123"; hex = s; var i: u8 = 0; while (i < hex.len) : (i += 1) { _ = hex[i]; } }
+    ,
+        \\1:71 i += 1 (i u8, i < a.len)
+        \\2:109 i += 1 (i u8, i < s.len)
+        \\3:99 i += 1 (i u8, i < s.len)
+        \\4:109 i += 1 (i u8, i < hex.len)
+        \\
+    );
+}
+
+test "not a narrow counter: a bound by name or by maxInt, a length known where the code is written (#496)" {
+    try expectCounters(
+        \\fn hint(s: []const u8) void { var i: u8 = 0; while (i < std.math.maxInt(u8) and i < s.len and s[i] == '#') i += 1; }
+        \\fn named(s: []const u8) void { var i: u8 = 0; while (i < max_level and i < s.len and s[i] == '#') i += 1; }
+        \\fn computed(s: []const u8) void { var i: u8 = 0; while (i < max_level * 2 - 1 and i < s.len and s[i] == '#') i += 1; }
+        \\fn elsewhere(s: []const u8) void { var i: u8 = 0; while (i < limits.level and i < s.len and s[i] == '#') i += 1; }
+        \\fn digits() u32 { const hex = "0123456789abcdef"; var sum: u32 = 0; var i: u8 = 0; while (i < hex.len) : (i += 1) sum += hex[i]; return sum; }
+        \\fn table() u32 { var sum: u32 = 0; var i: u8 = 0; while (i < primes.len) : (i += 1) sum += primes[i]; return sum; }
+        \\fn pointed() u32 { var sum: u32 = 0; var i: u8 = 0; while (i < more.len) : (i += 1) sum += more[i]; return sum; }
+        \\fn header(data: []const u8) u32 { const head = data[0..8]; var sum: u32 = 0; var i: u8 = 0; while (i < head.len) : (i += 1) sum += head[i]; return sum; }
+        \\const max_level = 7;
+        \\const limits = @import("limits.zig");
+        \\const primes = [_]u8{ 2, 3, 5 };
+        \\const more: []const u8 = &[_]u8{ 7, 11 };
     , "");
 }

@@ -953,6 +953,8 @@ test "a defer or errdefer written after a step that can fail (#339)" {
         \\fn block(gpa: Allocator) !void { const env = try gpa.create(Env); env.* = try Env.init(gpa); defer { env.deinit(); gpa.destroy(env); } try use(env); }
         \\fn second(gpa: Allocator) !void { var a = try List.initCapacity(gpa, 4); var b = try List.initCapacity(gpa, 4); defer { a.deinit(gpa); b.deinit(gpa); } try fill(&a, &b); }
         \\fn emptied(gpa: Allocator) !void { var list: List = .empty; try list.append(gpa, 1); try log(); defer list.deinit(gpa); }
+        // What is assigned to it once it is covered changes nothing before.
+        \\fn grown(gpa: Allocator, x: u32) !void { var buf = try gpa.alloc(u8, 4); try check(x); defer gpa.free(buf); buf = try gpa.realloc(buf, 8); try use(buf); }
         \\fn field(gpa: Allocator) !void { const buf = try gpa.alloc(u8, 4); var ctx: Ctx = .{ .cache = try Cache.init(gpa), .buf = buf }; defer ctx.cache.deinit(); defer gpa.free(buf); try run(&ctx); }
     ,
         \\1:79 p <- mayFail, defer gpa.destroy(p)
@@ -960,7 +962,8 @@ test "a defer or errdefer written after a step that can fail (#339)" {
         \\3:75 env <- Env.init, defer gpa.destroy(env)
         \\4:82 a <- List.initCapacity, defer a.deinit(gpa)
         \\5:86 list <- log, defer list.deinit(gpa)
-        \\6:95 buf <- Cache.init, defer gpa.free(buf)
+        \\6:74 buf <- check, defer gpa.free(buf)
+        \\7:95 buf <- Cache.init, defer gpa.free(buf)
         \\
     );
 }

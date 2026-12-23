@@ -47,11 +47,14 @@ Not reported:
 - a counter that counts a slice's items without walking it, such as a
   replica's number passed on as a `u8`, or one that indexes another
   slice: its range is its own;
-- a loop that also compares `x` with a number literal its type holds,
-  in its condition (`i < 16 and i < s.len`) or its body
-  (`if (i == 15) break;`), which can stop it short;
-- the `.len` of an array whose type the file writes (`[16]u8`,
-  `*const [N]u8`), a length known where the code is written;
+- a loop that also compares `x` with a constant its type holds, in its
+  condition (`i < 16 and i < s.len`) or its body (`if (i == 15) break;`),
+  which can stop it short: a number, a name the file gives one
+  (`i < max_level`), or `std.math.maxInt(u8)`, as the hint writes;
+- a `.len` known where the code is written, when `x`'s type holds it: that
+  of an array whose type the file writes (`[16]u8`, `*const [N]u8`), or of
+  a `const` given a string, an array written out (`[_]u8{ 1, 2, 3 }`) or a
+  slice between fixed bounds (`data[0..8]`);
 - `x +%= k`, which wraps on purpose;
 - `usize`, `u32` and wider counters, and signed ones.
 

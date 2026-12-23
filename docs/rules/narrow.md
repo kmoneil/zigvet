@@ -130,7 +130,8 @@ a slice that can be longer than its type counts:
 - it widens `x`: `@as(usize, x)` or any wider unsigned type, or a local
   declared wider with `x` as its initializer (`const end: usize = x;`);
 - or it compares `x` with a `.len`, or subtracts it from one
-  (`if (off > sub.len or sub.len - off < 4) return null;`).
+  (`if (off > sub.len or sub.len - off < 4) return null;`), but not that of
+  an array whose length `x`'s type holds.
 
 For a call's argument, also where the function takes `x` alone for a
 length: as a slice's start or end (`buf[0..len]`), or as an argument of a
@@ -145,8 +146,17 @@ a method of a type the receiver is declared with (`d: *Decoder`).
 
 Not reported:
 
-- a function that compares `x` with a number literal
-  (`if (level > 6) return null;`), which bounds it;
+- a function that compares `x` with a constant, which bounds it: a number
+  (`if (level > 6) return null;`), a character, `std.math.maxInt(u8) - 2`,
+  a name the file gives one (`if (n > max_run) return null;`), or the
+  `.len` of an array whose type the file writes, when `x`'s type holds it
+  (`if (n > out.len - 2) unreachable;` with `out: *[128]u8`); or that
+  `switch`es on it with a range among the prongs (`0...20 =>`);
+- an `x` that what makes it holds under where the sum overflows:
+  `words * 4` with `const words: u8 = pkt[0] & 0x0f;`, at most 15. A mask,
+  a `%`, a `>>` or a `@min` by a constant is read, in `x` itself or in the
+  `const` it names, through a cast. `n * 4` with `n` made by `& 0x7f` is
+  still reported, since 64 passes a `u8`'s top;
 - a narrow sum written where nothing in the function says `x` is an
   offset. Over Zig's standard library, the application repos and
   fourteen public projects there are 29 of those as an index, and none is

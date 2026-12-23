@@ -43,10 +43,56 @@ file src/parsed.zig
 -    return if (bits >= 64) bits else null;
 +    return bits;
 
-== text of a fixed width too short to spell either end
--    if (shortText(tree, full.ast.params[1])) return null;
-+    if (false and shortText(tree, full.ast.params[1])) return null;
+== text too short to spell either end
+-    if (try lengths.short(value.call, value.text)) return null;
++    if (false and try lengths.short(value.call, value.text)) return null;
 
-== under nineteen characters
--    return end >= start and end - start < 19;
-+    return end >= start;
+== a slice under nineteen characters
+-        if (tree.fullSlice(n)) |slice| return (syntax.width(tree, slice) orelse return false) < long;
++        if (tree.fullSlice(n)) |slice| return syntax.width(tree, slice) != null;
+
+== a length held under nineteen (#501)
+-        return if (most < long) .{ .comparison = node, .text = text, .when = when } else null;
++        return if (most > 0) .{ .comparison = node, .text = text, .when = when } else null;
+
+== a length held where the parse is (#501)
+-            if (!holdsAt(t, held.comparison, held.when, call)) continue;
++            if (false and !holdsAt(t, held.comparison, held.when, call)) continue;
+
+== the text is the one whose length was held (#501)
+-            return !wrap.changedBetween(tree, t.parents, function, held.comparison, call, n, null);
++            return true;
+
+== the length is the text's own (#501)
+-            if (token >= tree.firstToken(call) or !syntax.sameTokens(tree, held.text, n)) continue;
++            if (token >= tree.firstToken(call)) continue;
+
+== held before the parse, not after it (#501)
+-            if (token >= tree.firstToken(call) or !syntax.sameTokens(tree, held.text, n)) continue;
++            if (!syntax.sameTokens(tree, held.text, n)) continue;
+
+== held in the same function (#501)
+-            if (token < tree.firstToken(function)) break;
++            if (false and token < tree.firstToken(function)) break;
+
+== one side of an `and` that is false says nothing (#501)
+-                if ((tag == .bool_and) != when) return false;
++                if (false and tag == .bool_and) return false;
+
+== a branch that goes on holds nothing after it (#501)
+-    return !inside(t.tree, passed, node) and leaves(t, passed);
++    return !inside(t.tree, passed, node);
+
+== an assert holds what it is given (#501)
+-                return when and syntax.lastNameIs(tree, tree.fullCall(&buffer, parent).?.ast.fn_expr, "assert");
++                return tree.fullCall(&buffer, parent) == null;
+
+file src/syntax.zig
+
+== a slice's bounds are apart from the same place (#501)
+-    if (from) |base| if (!isPlace(tree, base) or !sameTokens(tree, base, to.?)) return null;
++    if (from) |base| if (!isPlace(tree, base)) return null;
+
+== a bound is a place and a number (#501)
+-    if (tree.nodeTag(node) != .add) return .{ node, 0 };
++    if (tree.nodeTag(node) != .add or true) return .{ node, 0 };

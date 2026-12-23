@@ -86,6 +86,9 @@ Not reported:
   `ensureTotalCapacity(n)` holds, and says only that the buckets are
   there;
 - a comparison with `0`, which asks whether the map has memory at all;
+- a comparison by itself with a number the file writes, where nothing it
+  decides makes room, which asks how large the table is:
+  `if (m.capacity() > 4096) m.clearAndFree(gpa) else m.clearRetainingCapacity();`;
 - a map nothing inserts into with a call that assumes room: `put` grows
   when it must, so a test that grows too seldom costs time, not memory
   safety;

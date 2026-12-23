@@ -44,9 +44,10 @@
 //! `owner.root` of a source path (`LazyPath.src_path`), or called on a
 //! local declared from one. It is reported when its failure is taken as an
 //! answer: it is the condition of an `if`, or under a `catch` whose handler
-//! goes on (`catch null`, `catch return false`). Not when the handler stops
-//! the configure (`catch @panic(...)`, `catch |err| return err`, a call to
-//! `fatal`), or under `try`: a configure that fails is not cached. Not when
+//! goes on (`catch null`, `catch return false`). Not when the handler, or
+//! the `if`'s `else`, stops the configure (`catch @panic(...)`,
+//! `catch |err| return err`, a call to `fatal`), or under `try`: a
+//! configure that fails is not cached. Not when
 //! the function calls `poisonCache`, or a `dependOn...` that names the
 //! path or a directory above it: a dependency on a path that is not there
 //! fails the configure (Zig 0.17.1), so what tells the cache is one on the
@@ -762,9 +763,11 @@ fn noteHelper(arena: Allocator, tree: *const Ast, node: Node.Index, call: Ast.fu
 /// `if`, or what is under a `catch` whose handler goes on. Null for a
 /// handler that stops the configure, which is then not cached.
 fn answered(tree: *const Ast, node: Node.Index) ?Node.Index {
-    const asked = if (tree.fullIf(node)) |full|
-        full.ast.cond_expr
-    else if (tree.nodeTag(node) == .@"catch") asked: {
+    const asked = if (tree.fullIf(node)) |full| asked: {
+        const capture = if (full.error_token) |token| tree.tokenSlice(token) else null;
+        if (full.ast.else_expr.unwrap()) |otherwise| if (stops(tree, otherwise, capture)) return null;
+        break :asked full.ast.cond_expr;
+    } else if (tree.nodeTag(node) == .@"catch") asked: {
         const lhs, const handler = tree.nodeData(node).node_and_node;
         const catch_token = tree.nodeMainToken(node);
         const capture = if (tree.tokenTag(catch_token + 1) == .pipe) tree.tokenSlice(catch_token + 2) else null;
@@ -1196,6 +1199,8 @@ test "a path of the build root asked after, its absence taken as an answer (#240
         \\fn handle(b: *std.Build, sub: []const u8) bool { (b.root.root_dir.handle.access(b.graph.io, sub, .{})) catch return false; return true; }
         \\fn source(b: *std.Build, dir: std.Build.LazyPath) ?std.Io.Dir { const root, const sub = switch (dir) { .src_path => |p| .{ p.owner.root, p.sub_path }, else => return null }; return root.openDir(b.graph.io, sub, .{}) catch null; }
         \\fn named(b: *std.Build) bool { const root = b.root; root.access(b.graph.io, "a", .{}) catch |err| switch (err) { error.FileNotFound => return false, else => @panic("x") }; return true; }
+        // Only a file that is not there goes on.
+        \\fn fresh(b: *std.Build) void { if (b.root.access(b.graph.io, "out", .{})) |_| std.process.fatal("there", .{}) else |_| {} }
     ,
         \\1:40 "locales" probed
         \\2:94 "db/seeds.zig" probed
@@ -1205,6 +1210,7 @@ test "a path of the build root asked after, its absence taken as an answer (#240
         \\6:51 sub probed
         \\7:182 sub probed
         \\8:53 "a" probed
+        \\9:36 "out" probed
         \\
     );
 }
@@ -1217,6 +1223,8 @@ test "not reported: a probe that stops the configure, is told, or is of another 
         \\fn handed(b: *std.Build) !void { b.root.access(b.graph.io, "icon.png", .{}) catch |err| return err; }
         \\fn renamed(b: *std.Build) !void { b.root.access(b.graph.io, "icon.png", .{}) catch { log("none"); return error.NoIcon; }; }
         \\fn each(b: *std.Build) void { b.root.access(b.graph.io, "icon.png", .{}) catch |err| switch (err) { error.FileNotFound => @panic("none"), else => unreachable }; }
+        \\fn elseFatal(b: *std.Build) void { if (b.root.access(b.graph.io, "icon.png", .{})) |_| {} else |err| std.process.fatal("no icon: {t}", .{err}); }
+        \\fn elseHanded(b: *std.Build) !void { if (b.root.access(b.graph.io, "icon.png", .{})) |_| add(b) else |err| return err; }
         \\fn poisoned(b: *std.Build, icon: []const u8) ?[]const u8 { b.root.access(b.graph.io, icon, .{}) catch { b.graph.poisonCache(); return "none"; }; return null; }
         \\fn parent(b: *std.Build) bool { b.dependOnDirectoryContents(b.path("db")); b.root.access(b.graph.io, "db/seeds.zig", .{}) catch return false; return true; }
         \\fn rootDir(b: *std.Build) bool { b.dependOnDirectoryMetadata(b.path(".")); b.root.access(b.graph.io, "locales", .{}) catch return false; return true; }

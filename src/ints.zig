@@ -10,6 +10,7 @@ const std = @import("std");
 const Ast = std.zig.Ast;
 const Node = Ast.Node;
 
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const Types = types.Types;
 
@@ -89,7 +90,11 @@ pub fn signOf(t: Types, node: Node.Index, depth: u8) Sign {
     const n = unparen(tree, node);
     switch (tree.nodeTag(n)) {
         .number_literal, .char_literal => return .unknown,
-        .field_access => if (std.mem.eql(u8, tree.tokenSlice(tree.nodeData(n).node_and_token[1]), "len")) return .unsigned,
+        // A slice's, but where the file declares a field of that name, whose
+        // type says (#498).
+        .field_access => if (std.mem.eql(u8, tree.tokenSlice(tree.nodeData(n).node_and_token[1]), "len")) {
+            return signOfType(tree, declaredType(t, n, depth) orelse return .unsigned);
+        },
         .builtin_call_two, .builtin_call_two_comma => {
             const name = tree.tokenSlice(tree.nodeMainToken(n));
             if (std.mem.eql(u8, name, "@intFromPtr")) return .unsigned;
@@ -152,12 +157,133 @@ pub fn isSignedInt(tree: *const Ast, type_expr: Node.Index) bool {
 /// The bits of the unsigned integer type `type_expr` names (`u16`), when
 /// it names one; not `usize`, whose width is the target's.
 pub fn unsignedBits(tree: *const Ast, type_expr: Node.Index) ?u16 {
+    return bitsAfter(tree, type_expr, 'u');
+}
+
+/// The bits of the integer type `type_expr` names with the letter `sign`
+/// (`i` or `u`) and digits: 64 of `i64`.
+fn bitsAfter(tree: *const Ast, type_expr: Node.Index, sign: u8) ?u16 {
     const n = unparen(tree, type_expr);
     if (tree.nodeTag(n) != .identifier) return null;
     const name = tree.tokenSlice(tree.nodeMainToken(n));
-    if (name.len < 2 or name[0] != 'u' or !allDigits(name[1..])) return null;
+    if (name.len < 2 or name[0] != sign or !allDigits(name[1..])) return null;
     return std.fmt.parseInt(u16, name[1..], 10) catch null;
 }
+
+/// Whether the integer type `type_expr` is shown to hold no more than
+/// `other` does: the same name, or a signed one of no more bits. `false`
+/// for a name whose width the syntax does not show.
+pub fn noWider(tree: *const Ast, type_expr: Node.Index, other: Node.Index) bool {
+    if (std.mem.eql(u8, tree.getNodeSource(unparen(tree, type_expr)), tree.getNodeSource(unparen(tree, other)))) return true;
+    const bits = bitsAfter(tree, type_expr, 'i') orelse return false;
+    return bits <= bitsAfter(tree, other, 'i') orelse return false;
+}
+
+/// The value of `node` where the file writes it out: a number or a
+/// character, the `std.math.maxInt(T)` of an integer type with a width in
+/// its name, a `const` given one of these, or arithmetic on two
+/// (`operate`).
+pub fn constant(t: Types, node: Node.Index, depth: u8) ?u64 {
+    const tree = t.tree;
+    if (depth > 4) return null;
+    const n = unparen(tree, node);
+    switch (tree.nodeTag(n)) {
+        .number_literal => return syntax.number(tree, n),
+        .char_literal => return switch (std.zig.parseCharLiteral(tree.tokenSlice(tree.nodeMainToken(n)))) {
+            .success => |character| character,
+            .failure => null,
+        },
+        .identifier => return constant(t, t.constInit(n) orelse return null, depth + 1),
+        .add, .sub, .mul, .div, .shl, .shr => |tag| {
+            const lhs, const rhs = tree.nodeData(n).node_and_node;
+            return operate(tag, constant(t, lhs, depth + 1) orelse return null, constant(t, rhs, depth + 1) orelse return null);
+        },
+        .call_one, .call_one_comma => return maxInt(tree, n),
+        else => return null,
+    }
+}
+
+/// `x` and `y` under the arithmetic `tag`, null when the result is below
+/// zero or past 64 bits, or `y` divides by zero or shifts by 64 or more.
+pub fn operate(tag: Node.Tag, x: u64, y: u64) ?u64 {
+    return switch (tag) {
+        .add => std.math.add(u64, x, y) catch null,
+        .sub => std.math.sub(u64, x, y) catch null,
+        .mul => std.math.mul(u64, x, y) catch null,
+        .div => std.math.divTrunc(u64, x, y) catch null,
+        .shl => std.math.shlExact(u64, x, std.math.cast(u6, y) orelse return null) catch null,
+        .shr => x >> (std.math.cast(u6, y) orelse return null),
+        else => unreachable,
+    };
+}
+
+/// The value of `call` when it is a `maxInt` of an integer type whose name
+/// holds its width, of 64 bits at most.
+fn maxInt(tree: *const Ast, call: Node.Index) ?u64 {
+    var buffer: [1]Node.Index = undefined;
+    const full = tree.fullCall(&buffer, call).?;
+    if (full.ast.params.len != 1 or !syntax.lastNameIs(tree, full.ast.fn_expr, "maxInt")) return null;
+    const type_expr = full.ast.params[0];
+    const bits = bitsAfter(tree, type_expr, 'u') orelse (bitsAfter(tree, type_expr, 'i') orelse return null) -| 1;
+    return if (bits > 64) null else if (bits == 0) 0 else @as(u64, std.math.maxInt(u64)) >> @intCast(64 - bits);
+}
+
+/// The `.len` that `node` is, or that arithmetic on one starts from
+/// (`s.len - 1`).
+pub fn lenOf(tree: *const Ast, node: Node.Index) ?Node.Index {
+    var n = unparen(tree, node);
+    while (true) switch (tree.nodeTag(n)) {
+        .add, .sub, .mul, .div => n = unparen(tree, tree.nodeData(n).node_and_node[0]),
+        .field_access => return if (std.mem.eql(u8, tree.tokenSlice(tree.nodeData(n).node_and_token[1]), "len")) n else null,
+        else => return null,
+    };
+}
+
+/// Whether `len`, `a.len`, is known where the code is written (`fixedLen`)
+/// and is no more than `max`, so that a number of that type set against it
+/// is the author's choice and not an accident.
+pub fn shortLen(t: Types, len: Node.Index, max: u64) bool {
+    return switch (fixedLen(t, t.tree.nodeData(len).node_and_token[0], 0) orelse return false) {
+        .known => |n| n <= max,
+        .unread => true,
+    };
+}
+
+/// How long `sliced`, what a `.len` is read of, is, where that is known
+/// where the code is written: an array whose type the file writes
+/// (`[16]u8`, `*const [N]u8`), a string, an array written out, a slice
+/// between fixed bounds (`data[0..8]`), or a `const` given one. Null for
+/// one that may be any length; `.unread` for a length that is fixed, and
+/// that the syntax does not show.
+fn fixedLen(t: Types, sliced: Node.Index, depth: u8) ?Length {
+    const tree = t.tree;
+    if (depth > 4) return null;
+    const n = unparen(tree, sliced);
+    if (t.typeOf(n, 0)) |of| {
+        const array = unparen(tree, types.pointee(tree, of) orelse of);
+        if (tree.fullArrayType(array)) |full| return .of(constant(t, full.ast.elem_count, 0));
+    }
+    switch (tree.nodeTag(n)) {
+        .string_literal, .multiline_string_literal => return .unread,
+        .address_of => return fixedLen(t, tree.nodeData(n).node, depth + 1),
+        .slice, .slice_sentinel => return .of(syntax.width(tree, tree.fullSlice(n).?) orelse return null),
+        .identifier => return fixedLen(t, t.constInit(n) orelse return null, depth + 1),
+        else => {},
+    }
+    var buffer: [2]Node.Index = undefined;
+    const written = tree.fullArrayInit(&buffer, n) orelse return null;
+    if (written.ast.type_expr == .none) return null;
+    return .of(written.ast.elements.len);
+}
+
+const Length = union(enum) {
+    known: u64,
+    unread,
+
+    fn of(count: ?u64) Length {
+        return if (count) |n| .{ .known = n } else .unread;
+    }
+};
 
 fn allDigits(s: []const u8) bool {
     for (s) |c| if (!std.ascii.isDigit(c)) return false;
@@ -194,9 +320,11 @@ test signOf {
         \\    const k = @floor(j) * 2;
         \\    const l = @floatFromInt(n);
         \\    const m = @abs(d);
-        \\    _ = .{ a, b, c, e, g, h, i, j, k, l, m };
+        \\    const o = p.len;
+        \\    const q = p.at.len;
+        \\    _ = .{ a, b, c, e, g, h, i, j, k, l, m, o, q };
         \\}
-        \\const Point = struct { x: i32 };
+        \\const Point = struct { x: i32, len: i32, at: []const u8 };
     ;
     var tree = try Ast.parse(std.testing.allocator, source, .{});
     defer tree.deinit(std.testing.allocator);
@@ -206,7 +334,8 @@ test signOf {
     const want = [_]struct { []const u8, Sign }{
         .{ "a", .unsigned }, .{ "b", .unsigned }, .{ "c", .unsigned }, .{ "e", .unsigned },
         .{ "g", .unknown },  .{ "h", .signed },   .{ "i", .signed },   .{ "j", .signed },
-        .{ "k", .signed },   .{ "l", .signed },   .{ "m", .unknown },
+        .{ "k", .signed },   .{ "l", .signed },   .{ "m", .unknown },  .{ "o", .signed },
+        .{ "q", .unsigned },
     };
     // Each name's last use is in the tuple.
     for (want) |w| {
@@ -249,5 +378,39 @@ test "signOf what a pointer points at: a parameter's, a for loop's capture by po
         }
         errdefer std.debug.print("{s}.*\n", .{w[0]});
         try std.testing.expectEqual(w[1], signOf(t, found.?, 0));
+    }
+}
+
+test constant {
+    const source =
+        \\const a = 0x10;
+        \\const b = 'z';
+        \\const c = std.math.maxInt(u8);
+        \\const d = maxInt(i16);
+        \\const e = a * 2 - 1;
+        \\const f = 1 << 4;
+        \\const g = (std.math.maxInt(u64));
+        \\const h = 1 - 2;
+        \\const i = g + 1;
+        \\const j = std.math.maxInt(u128);
+        \\const k = std.math.maxInt(usize);
+        \\const l = std.math.minInt(u8);
+        \\var m = 4;
+        \\const n = m;
+        \\const o = o;
+        \\const p = 1.5;
+        \\const q = '\u{1F600}';
+        \\const r = maxInt(i0);
+    ;
+    var tree = try Ast.parse(std.testing.allocator, source, .{});
+    defer tree.deinit(std.testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const t: Types = try .init(arena.allocator(), &tree);
+    const want = [_]?u64{ 16, 'z', 255, 32767, 31, 16, std.math.maxInt(u64), null, null, null, null, null, 4, null, null, null, 0x1F600, 0 };
+    for (tree.rootDecls(), want) |decl, value| {
+        const init = tree.fullVarDecl(decl).?.ast.init_node.unwrap().?;
+        errdefer std.debug.print("{s}\n", .{tree.getNodeSource(decl)});
+        try std.testing.expectEqual(value, constant(t, init, 0));
     }
 }

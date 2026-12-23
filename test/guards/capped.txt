@@ -127,6 +127,8 @@ file src/capped.zig
 -    return if (a == .at_least or b == .at_least) .{ .at_least = result } else .{ .value = result };
 +    return .{ .value = result };
 
+file src/ints.zig
+
 == below zero, not wrapped round
 -        .sub => std.math.sub(u64, x, y) catch null,
 +        .sub => x -% y,

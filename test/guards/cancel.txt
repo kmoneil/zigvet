@@ -178,7 +178,7 @@ file src/cancel.zig
 
 == not a wait of the file's own whose written-out set has no Canceled (#427)
 -            if (!takesIo(tree, function)) continue;
--            if (try r.cannotCancel(callee)) continue;
+-            if (try r.cannotCancel(callee) or try r.returnsNext(node)) continue;
 +            if (!takesIo(tree, function)) continue;
 
 == a task's loop, which its walk comes to again, is reported once (#427)
@@ -216,3 +216,27 @@ file src/cancel.zig
 == with two functions of a name, neither is called a task (#482)
 -            named.value_ptr.* = if (named.found_existing) null else node;
 +            named.value_ptr.* = node;
+
+== a drop the task returns after (#501)
+-            if (!try r.returnsNext(node)) try r.dropped(node, hint);
++            try r.dropped(node, hint);
+
+== a wait dropped in a loop the function returns from next (#501)
+-            if (try r.cannotCancel(callee) or try r.returnsNext(node)) continue;
++            if (try r.cannotCancel(callee)) continue;
+
+== another wait on the way to the return may be for good (#501)
+-                if (try r.goesOn(next)) return false;
++                if (false and try r.goesOn(next)) return false;
+
+== a continue on the way leads back to the loop (#501)
+-            if (isLoop(tag) or tag == .@"continue" or tag == .@"break") return true;
++            if (isLoop(tag)) return true;
+
+== a loop's next turn comes after what ends its body (#501)
+-            if (isLoop(tree.nodeTag(parent)) or tree.nodeTag(parent) == .fn_decl) return false;
++            if (tree.nodeTag(parent) == .fn_decl) return true;
+
+== a continue goes on with the loop (#501)
+-        if (tree.nodeTag(tree.nodeData(node).node_and_node[1]) == .@"continue") return false;
++        _ = .@"continue";

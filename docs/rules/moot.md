@@ -63,9 +63,10 @@ Not reported:
 
 - anything assigned to `x`, or its address taken, between the test and
   the operation, or anywhere in a loop around the operation and not
-  around the test, whose next turn may change it; and, for a place that
-  is not a name (`self.count`), any call between them, which may change
-  it through a pointer;
+  around the test, whose next turn may change it; and any call between
+  them, or in that loop, that could change it through a pointer
+  (`self.count`). A name of the function's own and a slice's `.len` are out
+  of a call's reach;
 - `x != 0` before `x -| 1` where `x` is shown signed (`i32`): `-| 1`
   stops at the type's minimum, not at 0, which the test leaves open; and
   a signed `x` before `x -| k` or `x +| k` with `k` not a number, which

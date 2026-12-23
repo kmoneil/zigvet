@@ -1,0 +1,40 @@
+# torn's guards: each what keeps a report out, and the edit that takes it
+# away. Run with scripts/guardcheck.sh; with any one of them gone, a test
+# must fail.
+file src/torn.zig
+
+== an initializer with its type written is made apart (#480)
+-    return if (type_expr == .none) n else null;
++    return if (type_expr == .none) n else n;
+
+== a catch or an orelse that falls back does not fail
+-            .@"catch", .@"orelse" => returns(tree, tree.nodeData(node).node_and_node[1]),
++            .@"catch", .@"orelse" => true,
+
+== a place the caller keeps, not a local or memory the function makes
+-        if (!kept.callersKeep(tree, t.parents, place)) continue;
++        if (false and !kept.callersKeep(tree, t.parents, place)) continue;
+
+== an optional or a union, set before its fields are made
+-        if (!setFirst(t, place) or !try deinit_fields.has(arena, tree, place)) continue;
++        if (!try deinit_fields.has(arena, tree, place)) continue;
+
+== a field a deinit names
+-        if (!setFirst(t, place) or !try deinit_fields.has(arena, tree, place)) continue;
++        if (!setFirst(t, place) or (false and !try deinit_fields.has(arena, tree, place))) continue;
+
+== a function named init, whose caller deinits nothing
+-        if (inInit(tree, t.parents, node)) continue;
++        if (false and inInit(tree, t.parents, node)) continue;
+
+== a place an errdefer resets
+-        if (resetOnError(t, node, tree.getNodeSource(place))) continue;
++        if (false and resetOnError(t, node, tree.getNodeSource(place))) continue;
+
+== an errdefer declared before the store
+-        if (tree.nodeMainToken(n) < tree.nodeMainToken(node) and std.mem.find(u8, tree.getNodeSource(n), place) != null) return true;
++        if (std.mem.find(u8, tree.getNodeSource(n), place) != null) return true;
+
+== an errdefer that names the place
+-        if (tree.nodeMainToken(n) < tree.nodeMainToken(node) and std.mem.find(u8, tree.getNodeSource(n), place) != null) return true;
++        if (tree.nodeMainToken(n) < tree.nodeMainToken(node) and place.len > 0) return true;

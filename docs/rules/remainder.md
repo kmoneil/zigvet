@@ -52,6 +52,11 @@ Not reported:
   date algorithms (`const z = days + 719468;`, then
   `z - @divFloor(z, 146097) * 146097`), made from a day count that is
   itself a quotient, or from a year widened from an `i32`;
+- a product made in a wider type than the dividend's, where it fits: the
+  quotient's local is declared one (`const days: i64 = @divFloor(secs,
+  86400);` of a `secs: i32`), or the divisor is;
+- a dividend a call in between could change (`s.at`, with `s.next()` between
+  the division and the subtraction);
 - `@divTrunc`: `a - @divTrunc(a, d) * d` is `@rem(a, d)` by hand, and its
   product is never further from zero than `a`, so it cannot overflow;
 - an unsigned `a`, a float, or one whose type the file does not show;

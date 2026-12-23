@@ -26,7 +26,10 @@ clean in every build mode and reads as one step. An agent wrote this in a
 UI framework's text editor, where it stood until a scan found it and a
 test that refused each allocation in turn confirmed the double free.
 
-The fix is to make what can fail first, then assign:
+Only an initializer with no type written is built in place. One that names
+its type, `Pending{ ... }`, is made first and then stored whole, so writing
+the type is the shortest fix. The other is to make what can fail first,
+then assign:
 
 ```zig
 const before = try self.gpa.dupe(Selection, self.selections.items);
@@ -35,15 +38,16 @@ self.pending = .{ .start = target.start, .removed = removed, .selections_before 
 
 ## What torn reports
 
-An assignment of a struct or array initializer, through parentheses and
-`@as`, with a `try`, or a `catch` or `orelse` that returns, in one of its
-fields or elements, as deep as initializers nest, to a field whose type
+An assignment of a struct or array initializer with no type written
+(`.{ ... }`), with a `try`, or a `catch` or `orelse` that returns, in one of
+its fields or elements, as deep as initializers nest, to a field whose type
 the file declares as an optional or a union, reached as [kept](kept.md)'s stores are
 (through a parameter, a local pointer made from one, or what an `if` or
 `while` captures from one, or a container-level `var`), where a function
 of the file named `deinit` names that field.
 
-Not reported: a place left half-written, the fields before what failed new
+Not reported: an initializer with its type written, `T{ ... }` or
+`@as(T, .{ ... })`; a place left half-written, the fields before what failed new
 and the rest as they were, which is wrong only if something reads it after
 the error, which the syntax cannot see (over the public projects these
 were mostly a result the caller drops on the error); a place whose type

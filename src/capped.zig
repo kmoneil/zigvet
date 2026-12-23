@@ -104,7 +104,7 @@ fn onLocal(z: *Sizer, min: Min, findings: *std.ArrayList(Finding)) Allocator.Err
         while (nodes.next()) |use| {
             if (tree.nodeTag(use) != .identifier) continue;
             if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(use)), name)) continue;
-            const decl = constDecl(t, use) orelse continue;
+            const decl = t.constDecl(use) orelse continue;
             if (decl.ast.mut_token != local.ast.mut_token) continue;
             if (atComptime(t, use)) continue;
             const past = try min.overflow(z, use) orelse continue;
@@ -441,7 +441,7 @@ fn constant(z: *Sizer, node: Node.Index, typed: bool, depth: u8) Allocator.Error
         },
         .negation => return if (tree.nodeTag(ints.unparen(tree, tree.nodeData(n).node)) == .number_literal) .other else .none,
         .identifier => {
-            const decl = constDecl(t, n) orelse return .none;
+            const decl = t.constDecl(n) orelse return .none;
             if (decl.ast.type_node.unwrap()) |type_node| {
                 if (!typed) return .none;
                 if (ints.signOfType(tree, type_node) != .unsigned) return .none;
@@ -478,22 +478,8 @@ fn folded(z: *Sizer, node: Node.Index, typed: bool, depth: u8) Allocator.Error!C
     if (b == .at_least and shrinks) return .other;
     const x = a.number() orelse return .other;
     const y = b.number() orelse return .other;
-    const result = operate(tag, x, y) orelse return .other;
+    const result = ints.operate(tag, x, y) orelse return .other;
     return if (a == .at_least or b == .at_least) .{ .at_least = result } else .{ .value = result };
-}
-
-/// `x` and `y` under the arithmetic `tag`, null when the result is below
-/// zero or past 64 bits, or `y` divides by zero or shifts by 64 or more.
-fn operate(tag: Node.Tag, x: u64, y: u64) ?u64 {
-    return switch (tag) {
-        .add => std.math.add(u64, x, y) catch null,
-        .sub => std.math.sub(u64, x, y) catch null,
-        .mul => std.math.mul(u64, x, y) catch null,
-        .div => std.math.divTrunc(u64, x, y) catch null,
-        .shl => std.math.shlExact(u64, x, std.math.cast(u6, y) orelse return null) catch null,
-        .shr => x >> (std.math.cast(u6, y) orelse return null),
-        else => unreachable,
-    };
 }
 
 /// `@sizeOf(T)` or `@bitSizeOf(T)` as a constant, a `comptime_int` as a
@@ -551,7 +537,7 @@ fn typeSize(z: *Sizer, type_expr: Node.Index, depth: u8) Allocator.Error!?Size {
     }
     if (tree.nodeTag(n) != .identifier) return null;
     if (scalarSize(tree.tokenSlice(tree.nodeMainToken(n)))) |size| return size;
-    const decl = constDecl(t, n) orelse return null;
+    const decl = t.constDecl(n) orelse return null;
     return typeSize(z, decl.ast.init_node.unwrap() orelse return null, depth + 1);
 }
 
@@ -643,34 +629,6 @@ fn arrayLen(z: *Sizer, node: Node.Index, depth: u8) Allocator.Error!Constant {
     const declared = ints.unparen(tree, ints.declaredType(t, object, 0) orelse return .none);
     const array = tree.fullArrayType(types.pointee(tree, declared) orelse declared) orelse return .none;
     return constant(z, array.ast.elem_count, true, depth + 1);
-}
-
-/// The `const` declaration of the name `use`: a local before it in a block
-/// around it, or a member of a container around it.
-fn constDecl(t: Types, use: Node.Index) ?Ast.full.VarDecl {
-    const tree = t.tree;
-    const name = tree.tokenSlice(tree.nodeMainToken(use));
-    var child = use;
-    var up = t.parents[@backingInt(use)].unwrap();
-    while (up) |parent| : ({
-        child = parent;
-        up = t.parents[@backingInt(parent)].unwrap();
-    }) {
-        switch (tree.nodeTag(parent)) {
-            .block, .block_semicolon, .block_two, .block_two_semicolon => {
-                const decl = t.localBefore(parent, child, name) orelse continue;
-                return if (tree.tokenTag(decl.ast.mut_token) == .keyword_const) decl else null;
-            },
-            .fn_decl, .test_decl => break,
-            else => {},
-        }
-    }
-    var around = t.enclosingContainer(use);
-    while (around) |container| : (around = t.enclosingContainer(container)) {
-        const decl = tree.fullVarDecl(t.member(container, .variable, name) orelse continue).?;
-        return if (tree.tokenTag(decl.ast.mut_token) == .keyword_const) decl else null;
-    }
-    return null;
 }
 
 /// Runs the rule over `source` and compares one line per finding,

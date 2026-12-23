@@ -27,8 +27,9 @@
 //!
 //! Not reported: anything assigned to `x`, or its address taken, between
 //! the test and the operation, or anywhere in a loop around the operation
-//! and not the test; any call between them for a place that is not a
-//! name, which may change it; `x != 0` before `x -| 1` where `x` is shown
+//! and not the test; any call there that may change it through a pointer
+//! (`self.count`; a name of the function's own and a slice's `.len` are
+//! out of a call's reach); `x != 0` before `x -| 1` where `x` is shown
 //! signed, which saturates at its type's minimum and not at 0; a signed
 //! `x` before `x -| k` or `x +| k` with `k` not a number; an `assert` the
 //! file declares itself, which may check in every build; a test in
@@ -64,7 +65,7 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         const sat: Saturating = .{ .node = node, .operand = operand, .amount = ints.unparen(tree, rhs), .up = up, .signed = signed };
         const ruled = ruledOut(t, sat) orelse continue;
         if (wrap.changedBetween(tree, t.parents, function, ruled.statement, node, operand, null)) continue;
-        if (tree.nodeTag(operand) != .identifier and calledBetween(tree, ruled.statement, node)) continue;
+        if (wrap.calledBetween(t, function, ruled.statement, tree.lastToken(ruled.statement), node, operand)) continue;
         const operator = tree.tokenSlice(tree.nodeMainToken(node));
         try findings.append(arena, .{
             .offset = tree.tokenStart(tree.nodeMainToken(node)),
@@ -305,23 +306,6 @@ fn isPlace(tree: *const Ast, node: Node.Index) bool {
     };
 }
 
-/// Whether a call is made after `statement` and before `node`, which can
-/// change a place reached through a pointer.
-fn calledBetween(tree: *const Ast, statement: Node.Index, node: Node.Index) bool {
-    const start = tree.lastToken(statement);
-    const end = tree.firstToken(node);
-    for (0..tree.nodes.len) |i| {
-        const n: Node.Index = @fromBackingInt(@intCast(i));
-        switch (tree.nodeTag(n)) {
-            .call_one, .call_one_comma, .call, .call_comma => {},
-            else => continue,
-        }
-        const at = tree.nodeMainToken(n);
-        if (at > start and at < end) return true;
-    }
-    return false;
-}
-
 /// Runs the rule over `source` and compares one line per finding,
 /// `line:col expression (line n)`, with `unreachable` for an `if`'s.
 fn expectMoot(source: [:0]const u8, expected: []const u8) !void {
@@ -387,6 +371,16 @@ test "a saturating operation after an assert that rules out its saturating case 
         \\19:54 n -| 1 (n > 0, line 19)
         \\20:69 n -| 1 (n > 0xffff_ffff_ffff_ffff, line 20)
         \\21:72 n -| 0xffff_ffff_ffff_ffff (n > 0xffff_ffff_ffff_fffe, line 21)
+        \\
+    );
+}
+
+test "a call between that cannot reach the operand leaves it as the assert had it" {
+    try expectMoot(
+        \\fn held(s: []const u8) usize { std.debug.assert(s.len != 0); log(); return s.len -| 1; }
+        \\fn turns(s: *S) void { std.debug.assert(s.n != 0); while (more()) { use(s.n -| 1); s.step(); } }
+    ,
+        \\1:82 s.len -| 1 (s.len != 0, line 1)
         \\
     );
 }

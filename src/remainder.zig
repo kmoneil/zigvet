@@ -27,7 +27,9 @@
 //! day count that is itself a quotient or a year widened from an i32, a
 //! reading of the wall clock, and pixel offsets. Those are not reported.
 //!
-//! Also not reported: `@divTrunc`, whose product is never further from
+//! Also not reported: a product made in a wider type, where the quotient's
+//! local or the divisor is declared one (`const days: i64 = @divFloor(secs,
+//! 86400);` of a `secs: i32`, #500); `@divTrunc`, whose product is never further from
 //! zero than `a` and so cannot overflow; an unsigned `a`, a float, or one
 //! whose type the file does not show; `-%` and `*%`, which say what
 //! happens; and anything outside a function, which is evaluated at compile
@@ -62,8 +64,10 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         const quotient = quotientOf(t, x, y, a) orelse quotientOf(t, y, x, a) orelse continue;
         const function = t.enclosingFn(node) orelse continue;
         if (!isParameter(tree, function, wrap.rootName(tree, a) orelse continue)) continue;
-        if (!ints.isSignedInt(tree, ints.declaredType(t, a, 0) orelse continue)) continue;
+        const declared = ints.declaredType(t, a, 0) orelse continue;
+        if (!ints.isSignedInt(tree, declared) or widened(t, quotient, declared)) continue;
         if (wrap.changedBetween(tree, t.parents, function, quotient.call, node, a, quotient.local)) continue;
+        if (wrap.calledBetween(t, function, quotient.call, tree.firstToken(quotient.call), node, a)) continue;
         const dividend = tree.getNodeSource(a);
         const divisor = tree.getNodeSource(quotient.divisor);
         try findings.append(arena, .{
@@ -72,6 +76,18 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
             .detail = .{ .remainder = .{ .expression = tree.getNodeSource(node), .dividend = dividend, .divisor = divisor } },
         });
     }
+}
+
+/// Whether the product is made in a type wider than `declared`, the
+/// dividend's, where it does not overflow (#500): the quotient's local is
+/// declared one (`const days: i64 = @divFloor(secs, 86400);`), or the
+/// divisor is.
+fn widened(t: Types, quotient: Quotient, declared: Node.Index) bool {
+    if (quotient.local) |local| {
+        if (t.bindingType(local, 0)) |type_expr| if (!ints.noWider(t.tree, type_expr, declared)) return true;
+    }
+    const divisor = ints.declaredType(t, quotient.divisor, 0) orelse return false;
+    return !ints.noWider(t.tree, divisor, declared);
 }
 
 const Quotient = struct {
@@ -176,5 +192,26 @@ test "not a remainder that overflows: truncated, unsigned, a float, unknown, a l
         \\fn call(c: *Clock) i64 { return c.now() - @divFloor(c.now(), 86400) * 86400; }
         \\const at_comptime: i64 = big - @divFloor(big, 86400) * 86400;
         \\const big: i64 = 1 << 40;
+    , "");
+}
+
+test "a product made in the dividend's own type, whatever is written of it (#500)" {
+    try expectRemainders(
+        \\fn same(t: i64) i64 { const days: i64 = @divFloor(t, 86400); return t - days * 86400; }
+        \\fn narrower(t: i64, per: i32) i64 { return t - @divFloor(t, per) * per; }
+    ,
+        \\1:69 t - days * 86400 | t | 86400
+        \\2:44 t - @divFloor(t, per) * per | t | per
+        \\
+    );
+}
+
+test "not a remainder that overflows: a product made in a wider type, a call between that can change the dividend (#500)" {
+    try expectRemainders(
+        \\fn local(secs: i32) i64 { const days: i64 = @divFloor(secs, 86400); return secs - days * 86400; }
+        \\fn divisor(secs: i32, per: i64) i64 { return secs - @divFloor(secs, per) * per; }
+        \\fn alias(secs: i32) Days { const days: Days = @divFloor(secs, 86400); return secs - days * 86400; }
+        \\fn called(s: *Stamp) i64 { const days = @divFloor(s.at, 86400); s.next(); return s.at - days * 86400; }
+        \\const Stamp = struct { at: i64 };
     , "");
 }

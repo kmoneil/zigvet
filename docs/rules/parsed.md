@@ -48,8 +48,10 @@ Not reported:
 - a narrower type (`parseInt(i32, ...)`), whose sum with an `i64` cannot
   overflow, and an unsigned one, which a later comparison often checks;
 - an other operand the file shows wider (`@as(i128, now) - at`);
-- text of a fixed width under nineteen characters (`text[0..4]`, a year),
-  which cannot spell a value near either end;
+- text of a fixed width under nineteen characters (`text[0..4]`, a year, or
+  `text[i .. i + 4]`), or whose `.len` the function has held under that
+  before the parse (`if (text.len > 10) return error.Long;`), which cannot
+  spell a value near either end;
 - `-|`, `+|`, `-%`, `+%`, `std.math.sub` and `std.math.add`;
 - a local assigned again before the arithmetic;
 - a parsed value that reaches the arithmetic through a field or another
