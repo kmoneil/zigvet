@@ -73,6 +73,7 @@ const Allocator = std.mem.Allocator;
 const expect = @import("expect.zig");
 const refill = @import("refill.zig");
 const kept = @import("kept.zig");
+const paths = @import("paths.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const twice = @import("twice.zig");
@@ -617,7 +618,7 @@ const Rule = struct {
     }
 
     /// Whether a statement after `statement` in its block can make the
-    /// function fail: a `try` or a `return error.X`.
+    /// function fail: a `try` or a `return` of an error.
     fn failsAfter(r: *Rule, statement: Node.Index) bool {
         const tree = r.tree;
         const block = r.types.parents[@backingInt(statement)].unwrap() orelse return false;
@@ -628,12 +629,10 @@ const Rule = struct {
             var nodes = r.types.within(later, .and_defers);
             while (nodes.next()) |node| switch (tree.nodeTag(node)) {
                 .@"try" => return true,
-                .@"return" => {
-                    const value = tree.nodeData(node).opt_node.unwrap() orelse continue;
-                    if (tree.nodeTag(value) == .error_value) return true;
-                },
+                .@"return" => if (paths.returnsError(r.types, node)) return true,
                 else => {},
             };
+            if (paths.ends(r.types, later)) return false;
         }
         return false;
     }

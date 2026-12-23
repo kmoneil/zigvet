@@ -8,16 +8,16 @@ file src/leak.zig
 +            if (false and isDeferred(tree, between[k])) {
 
 == a defer or errdefer in a block around the failure covers it (#183)
--            if (isDeferred(tree, s) and r.types.mentions(s, name)) return true;
-+            if (false and isDeferred(tree, s)) return true;
+-        if (isDeferred(tree, statement) and r.types.mentions(statement, name)) return true;
++        if (false and isDeferred(tree, statement)) return true;
 
 == a local assigned to between
 -        if (assigns(r.types, between, name)) return null;
 +        if (false and assigns(r.types, between, name)) return null;
 
 == an empty value holds nothing until its first use
--            between = between[if (try r.filledBy(between[first], name)) first else first + 1..];
-+            between = between[first..];
+-            held = if (try r.filledBy(between[first], name)) first else first + 1;
++            held = first;
 
 == code in a test block
 -            if (t.inTest(statement)) continue;
@@ -77,15 +77,15 @@ file src/leak.zig
 +            if (false and r.returned(node)) continue;
 
 == released on the failing path first
--            if (try r.releaseIn(s, name) != null or stores(r.types, s, name)) return true;
--            if (isDeferred(tree, s) and r.types.mentions(s, name)) return true;
--            if (!exits(tree, s) and try r.releasedWithin(s, name) != null) return true;
-+            if (stores(r.types, s, name)) return true;
-+            if (isDeferred(tree, s) and r.types.mentions(s, name)) return true;
+-        if (try r.releaseIn(statement, name) != null or stores(r.types, statement, name)) return true;
+-        if (isDeferred(tree, statement) and r.types.mentions(statement, name)) return true;
+-        return !exits(tree, statement) and try r.releasedWithin(statement, name) != null;
++        if (stores(r.types, statement, name)) return true;
++        return isDeferred(tree, statement) and r.types.mentions(statement, name);
 
 == released on a path that goes on to the failure, with no way out first (#339)
--            if (!exits(tree, s) and try r.releasedWithin(s, name) != null) return true;
-+            if (false and !exits(tree, s) and try r.releasedWithin(s, name) != null) return true;
+-        return !exits(tree, statement) and try r.releasedWithin(statement, name) != null;
++        return false and !exits(tree, statement) and try r.releasedWithin(statement, name) != null;
 
 == an if taken only when the local is empty, which holds nothing to release (#339)
 -        if (tree.fullIf(parent)) |full| return child == full.ast.then_expr and isEmptyTest(tree, full.ast.cond_expr, name);
@@ -100,8 +100,8 @@ file src/leak.zig
 +                if (true) break k;
 
 == stored on the failing path
--            if (try r.releaseIn(s, name) != null or stores(r.types, s, name)) return true;
-+            if (try r.releaseIn(s, name) != null) return true;
+-        if (try r.releaseIn(statement, name) != null or stores(r.types, statement, name)) return true;
++        if (try r.releaseIn(statement, name) != null) return true;
 
 == an if's then branch must release it too
 -                const first = try r.releasedInBranch(full.ast.then_expr, name) orelse return null;
@@ -149,3 +149,7 @@ file src/leak.zig
 == a literal that holds it as a field (#294)
 -        for (init.ast.fields) |field| if (isWhole(tree, field, name)) return true;
 +        for (init.ast.fields) |field| if (false and isWhole(tree, field, name)) return true;
+
+== stored before the failure, in the block around the statement that fails (#470)
+-            if (r.types.mentions(statement, name) and try r.settles(statement, name)) return null;
++            if (false and r.types.mentions(statement, name) and try r.settles(statement, name)) return null;

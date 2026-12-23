@@ -58,13 +58,15 @@
 //! `continue` of a labeled `switch`, whose way on the rule does not follow.
 //!
 //! Under either, not reported: one before a statement, on its way out of
-//! the block, that assigns to a name the call is handed or is called on,
-//! so that the deferred call releases something else; a call safe to run
+//! the block, that assigns to what the call is handed or is called on, to
+//! what holds it or to a part of it (`self` or `self.gpa` for
+//! `self.gpa.free(c)`, not `self.state`, #474), so that the deferred call
+//! releases something else; a call safe to run
 //! twice (`shrinkRetainingCapacity`, a restore); a function of the file
-//! that stores to what it frees, one of its body's statements assigning
-//! anything but `undefined` to something that is not a local of its own
-//! (`self.* = .{};`, `self.fd = null;`), so the second call frees nothing,
-//! found by its name, through its type, or as a method, the receiver's
+//! that stores to what it frees, one of its body's statements, or of each
+//! block in it that releases (#473), assigning anything but `undefined`
+//! to something that is not a local of its own (`self.* = .{};`,
+//! `self.fd = null;`), so the second call frees nothing, found by its name, through its type, or as a method, the receiver's
 //! type shown by its declaration or by what made it (`T{ ... }`, a call of
 //! a function of the file, by what that is declared to return, a local
 //! `struct`); the `close` of a `std.Io.Queue`, which std documents as
@@ -92,11 +94,11 @@ const Allocator = std.mem.Allocator;
 const expect = @import("expect.zig");
 const grow = @import("grow.zig");
 const kept = @import("kept.zig");
+const paths = @import("paths.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const syntax = @import("syntax.zig");
 const types = @import("types.zig");
-const unlock = @import("unlock.zig");
 const unrun = @import("unrun.zig");
 
 /// Appends a finding for every deferred release also written out by hand
@@ -107,6 +109,7 @@ const unrun = @import("unrun.zig");
 pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding), elsewhere: ?Elsewhere) Allocator.Error!void {
     const tree = t.tree;
     const parents = t.parents;
+    var clearing: Clearing = .{};
     for (tree.nodes.items(.tag), 0..) |tag, i| {
         const plain = switch (tag) {
             .@"errdefer" => false,
@@ -126,7 +129,7 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
         if (!releases(tree, call.ast.fn_expr)) continue;
         // A failure ends a test, but a plain defer runs when it passes too.
         if (!plain and t.inTest(defer_node)) continue;
-        if (try safeTwice(arena, t, call.ast.fn_expr, elsewhere)) continue;
+        if (try safeTwice(arena, t, call.ast.fn_expr, &clearing, elsewhere)) continue;
         // What the call is handed: its arguments, and the receiver of a
         // method (`current` of `current.close(io)`).
         var handed: std.ArrayList(Node.Index) = .empty;
@@ -218,9 +221,9 @@ fn releasesByName(name: []const u8) bool {
 /// far as the files checked show: the `close` of a `std.Io.Queue`, or a
 /// function that stores to what it frees, of this file or, when it is
 /// not one of this file's, of another that `elsewhere` leads to.
-fn safeTwice(arena: Allocator, t: types.Types, fn_expr: Node.Index, elsewhere: ?Elsewhere) Allocator.Error!bool {
+fn safeTwice(arena: Allocator, t: types.Types, fn_expr: Node.Index, clearing: *Clearing, elsewhere: ?Elsewhere) Allocator.Error!bool {
     if (closesQueue(t, fn_expr)) return true;
-    if (t.callee(fn_expr)) |found| return clears(t.tree, found[0]);
+    if (t.callee(fn_expr)) |found| return clearing.of(arena, t, found[0]);
     const e = elsewhere orelse return false;
     return e.safe(arena, t, fn_expr);
 }
@@ -269,7 +272,8 @@ const Reader = struct {
     tree: *const Ast,
     /// The file, then each type it declares at the top.
     containers: std.ArrayList(Container) = .empty,
-    /// Made when a return type is first asked about.
+    /// Made when a function that releases, or that returns something, is
+    /// first asked about.
     types: ?types.Types = null,
     found: std.ArrayList(Fn) = .empty,
     /// Whether a function found releases and stores to what it frees.
@@ -298,7 +302,7 @@ const Reader = struct {
             var proto_buffer: [1]Node.Index = undefined;
             const proto = tree.fullFnProto(&proto_buffer, tree.nodeData(member).node_and_node[0]).?;
             const name = tree.tokenSlice(proto.name_token orelse continue);
-            const stores = releasesByName(name) and clears(tree, member);
+            const stores = releasesByName(name) and clears(try r.nodeTypes(), member);
             const returns = try r.typeReturned(member);
             if (!stores and returns == null) continue;
             r.stores = r.stores or stores;
@@ -306,12 +310,16 @@ const Reader = struct {
         }
     }
 
+    fn nodeTypes(r: *Reader) Allocator.Error!types.Types {
+        if (r.types == null) r.types = try .init(r.scratch, r.tree);
+        return r.types.?;
+    }
+
     /// The type of the file `fn_decl` is declared to return, by its name
     /// among `containers`.
     fn typeReturned(r: *Reader, fn_decl: Node.Index) Allocator.Error!?[]const u8 {
         const type_expr = types.returned(r.tree, fn_decl) orelse return null;
-        if (r.types == null) r.types = try .init(r.scratch, r.tree);
-        const made = r.types.?.containerOf(type_expr, 0) orelse return null;
+        const made = (try r.nodeTypes()).containerOf(type_expr, 0) orelse return null;
         for (r.containers.items) |container| {
             if (container.node == made) return container.name;
         }
@@ -444,31 +452,75 @@ fn closesQueue(t: types.Types, fn_expr: Node.Index) bool {
 }
 
 /// Whether `fn_decl`, a function that releases, stores to what it frees,
-/// so that a second call finds nothing there: one of its body's
-/// statements assigns anything but `undefined` to something that is not
-/// a local of its own (`self.* = .{};`, `self.fd = null;`, a variable of
-/// the file).
-pub fn clears(tree: *const Ast, fn_decl: Node.Index) bool {
+/// so that a second call finds nothing there: a statement of its body
+/// assigns anything but `undefined` to something that is not a local of
+/// its own (`self.* = .{};`, `self.fd = null;`, a variable of the file),
+/// or each block inside it that releases does
+/// (`if (c.fd) |fd| { fd.close(io); c.fd = null; }`, #473).
+pub fn clears(t: types.Types, fn_decl: Node.Index) bool {
+    const body = t.tree.nodeData(fn_decl).node_and_node[1];
     var buffer: [2]Node.Index = undefined;
-    const statements = tree.blockStatements(&buffer, tree.nodeData(fn_decl).node_and_node[1]) orelse return false;
-    for (statements) |statement| {
-        if (tree.nodeTag(statement) != .assign) continue;
-        const lhs, const rhs = tree.nodeData(statement).node_and_node;
-        if (tree.nodeTag(rhs) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(rhs)), "undefined")) continue;
-        const root = kept.rootOf(tree, lhs) orelse continue;
-        const name = tree.tokenSlice(tree.nodeMainToken(root));
-        // `_ = close(fd);` stores nothing.
-        if (std.mem.eql(u8, name, "_")) continue;
-        if (!declares(tree, statements, name)) return true;
+    const statements = t.tree.blockStatements(&buffer, body) orelse return false;
+    for (statements) |statement| if (storesOut(t, statement)) return true;
+    var found = false;
+    return clearedIn(t, body, &found) and found;
+}
+
+/// The functions asked about, and whether each `clears`: one close may be
+/// deferred in many places, and is read once.
+pub const Clearing = struct {
+    known: std.AutoHashMapUnmanaged(Node.Index, bool) = .empty,
+
+    pub fn of(c: *Clearing, arena: Allocator, t: types.Types, fn_decl: Node.Index) Allocator.Error!bool {
+        const entry = try c.known.getOrPut(arena, fn_decl);
+        if (!entry.found_existing) entry.value_ptr.* = clears(t, fn_decl);
+        return entry.value_ptr.*;
+    }
+};
+
+/// Whether each release in `block` is in a block that stores to something
+/// outside the function: one inside `block`, which has no such statement
+/// of its own. `found` is set where there is one.
+fn clearedIn(t: types.Types, block: Node.Index, found: *bool) bool {
+    const tree = t.tree;
+    var nodes = t.within(block, .and_defers);
+    while (nodes.next()) |node| {
+        if (node == block) continue;
+        var call_buffer: [1]Node.Index = undefined;
+        if (tree.fullCall(&call_buffer, node)) |call| if (releases(tree, call.ast.fn_expr)) return false;
+        var buffer: [2]Node.Index = undefined;
+        const statements = tree.blockStatements(&buffer, node) orelse continue;
+        nodes.skip(node);
+        const stores = for (statements) |statement| {
+            if (storesOut(t, statement)) break true;
+        } else false;
+        if (!stores and !clearedIn(t, node, found)) return false;
+        found.* = found.* or stores and releasesIn(t, node);
+    }
+    return true;
+}
+
+/// Whether a call in `block` releases, by its name.
+fn releasesIn(t: types.Types, block: Node.Index) bool {
+    var nodes = t.within(block, .and_defers);
+    while (nodes.next()) |node| {
+        var buffer: [1]Node.Index = undefined;
+        const call = t.tree.fullCall(&buffer, node) orelse continue;
+        if (releases(t.tree, call.ast.fn_expr)) return true;
     }
     return false;
 }
 
-/// Whether one of `statements` declares the local `name`.
-fn declares(tree: *const Ast, statements: []const Node.Index, name: []const u8) bool {
-    for (statements) |statement| {
-        const decl = tree.fullVarDecl(statement) orelse continue;
-        if (std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token + 1), name)) return true;
+/// Whether `statement` assigns anything but `undefined` to something that
+/// is not a local of its function.
+fn storesOut(t: types.Types, statement: Node.Index) bool {
+    const tree = t.tree;
+    var stores = syntax.stores(tree, statement);
+    while (stores.next()) |store| {
+        if (store.value) |value| if (syntax.isName(tree, value, "undefined")) continue;
+        const root = kept.rootOf(tree, store.place) orelse continue;
+        // `_ = close(fd);` stores nothing.
+        if (!syntax.isName(tree, root, "_") and !t.isLocal(root)) return true;
     }
     return false;
 }
@@ -552,29 +604,28 @@ pub fn failsAfter(t: types.Types, statement: Node.Index, block: Node.Index, hand
             }
             if (reassigns(t, next, handed)) return null;
             if (failing(t, next)) |point| return point;
-            switch (tree.nodeTag(next)) {
-                .@"return", .@"break", .@"continue" => return null,
-                else => {},
-            }
+            if (paths.ends(t, next)) return null;
         }
         if (parent == block) return null;
     }
     return null;
 }
 
-/// Whether `node` assigns to a name among `handed`.
+/// Whether `node` assigns to what one of `handed` is, holds or is a part
+/// of.
 fn reassigns(t: types.Types, node: Node.Index, handed: []const Node.Index) bool {
     const tree = t.tree;
     var nodes = t.within(node, .no_defers);
     while (nodes.next()) |n| {
-        if (tree.nodeTag(n) != .assign) continue;
-        if (isHanded(tree, tree.nodeData(n).node_and_node[0], handed)) return true;
+        var stores = syntax.stores(tree, n);
+        while (stores.next()) |store| if (isHanded(tree, store.place, handed)) return true;
     }
     return false;
 }
 
-/// Whether `node` takes the address of a name among `handed`
-/// (`r.get(&c)`), through which what was released can be made again.
+/// Whether `node` takes the address of what one of `handed` is, holds or
+/// is a part of (`r.get(&c)`), through which what was released can be made
+/// again.
 fn takesAddress(t: types.Types, node: Node.Index, handed: []const Node.Index) bool {
     const tree = t.tree;
     var nodes = t.within(node, .no_defers);
@@ -585,15 +636,13 @@ fn takesAddress(t: types.Types, node: Node.Index, handed: []const Node.Index) bo
     return false;
 }
 
-/// Whether `place` is reached from the variable one of `handed` is
-/// reached from: `state.rows` for `&state`, `self.fd` for `self.conn`.
+/// Whether `place` is one of `handed`, holds it or is a part of it:
+/// `state.rows` for `&state`, `self` for `self.gpa`. Not another field of
+/// what holds it: `self.state` for `self.gpa` (#474).
 fn isHanded(tree: *const Ast, place: Node.Index, handed: []const Node.Index) bool {
-    const root = kept.rootOf(tree, place) orelse return false;
-    const name = tree.tokenSlice(tree.nodeMainToken(root));
     for (handed) |argument| {
         const of = if (tree.nodeTag(argument) == .address_of) tree.nodeData(argument).node else argument;
-        const handed_root = kept.rootOf(tree, of) orelse continue;
-        if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(handed_root)), name)) return true;
+        if (kept.rootOf(tree, of) != null and syntax.overlaps(tree, place, of)) return true;
     }
     return false;
 }
@@ -657,7 +706,7 @@ fn following(t: types.Types, statements: []const Node.Index, handed: []const Nod
     for (statements) |statement| {
         if (reassigns(t, statement, handed)) return .spared;
         if (takesAddress(t, statement, handed)) return .spared;
-        if (neverReturns(t, statement)) return .spared;
+        if (paths.neverReturns(t, statement)) return .spared;
         switch (tree.nodeTag(statement)) {
             .@"return" => return .leaves,
             .@"break", .@"continue" => return if (grow.jumpTarget(tree, t.parents, statement)) |target| .{ .jumps = target } else .spared,
@@ -665,28 +714,6 @@ fn following(t: types.Types, statements: []const Node.Index, handed: []const Nod
         }
     }
     return .goes_on;
-}
-
-/// Whether `statement` never returns, so that no defer runs after it:
-/// `unreachable`, `@panic`, a call of an `exit`, `abort`, `panic` or
-/// `fatal` (`std.process.exit(1)`), or of a function of the file declared
-/// `noreturn`.
-fn neverReturns(t: types.Types, statement: Node.Index) bool {
-    const tree = t.tree;
-    switch (tree.nodeTag(statement)) {
-        .unreachable_literal => return true,
-        .builtin_call_two, .builtin_call_two_comma => return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(statement)), "@panic"),
-        else => {},
-    }
-    var buffer: [1]Node.Index = undefined;
-    const call = tree.fullCall(&buffer, statement) orelse return false;
-    const name = syntax.lastName(tree, call.ast.fn_expr) orelse return false;
-    for ([_][]const u8{ "exit", "abort", "panic", "fatal" }) |word| {
-        if (std.mem.eql(u8, name, word)) return true;
-    }
-    const fn_decl = (t.callee(call.ast.fn_expr) orelse return false)[0];
-    const return_type = types.returned(tree, fn_decl) orelse return false;
-    return std.mem.eql(u8, tree.getNodeSource(return_type), "noreturn");
 }
 
 /// The first node of `statement` that makes the function fail: a `try`, a
@@ -700,7 +727,7 @@ fn failing(t: types.Types, statement: Node.Index) ?Node.Index {
     while (nodes.next()) |node| {
         const at = switch (tree.nodeTag(node)) {
             .@"try" => tree.nodeMainToken(node),
-            .@"return" => if (unlock.returnsError(tree, t.parents, node))
+            .@"return" => if (paths.returnsError(t, node))
                 tree.nodeMainToken(node)
             else if (returnsFailing(t, node) != null)
                 // Its arguments run first: `return f(try g())` fails at g.
@@ -1060,6 +1087,52 @@ test "a release another file checked declares is read there, and one a file not 
         \\use.zig:18:67 s.deinit() <- it returns error.Failed
         \\use.zig:19:63 f.close(io) <- defer
         \\use.zig:20:102 f.close(io) <- defer
+        \\
+    );
+}
+
+test "a close that resets itself inside its if is safe to run twice, one that resets on some paths is not (#473)" {
+    try expectTwice(
+        \\const Conn = struct { fd: ?File = null, n: u8 = 0,
+        \\    fn close(c: *Conn, io: Io) void { if (c.fd) |fd| { fd.close(io); c.fd = null; } }
+        \\    fn closeSome(c: *Conn, io: Io) void { if (c.n > 0) { c.a.close(io); c.a = null; } else { c.b.close(io); } }
+        \\    fn closeLocal(c: *Conn, io: Io) void { if (c.fd) |fd| { var open = true; fd.close(io); open = false; } }
+        \\    fn closeOther(c: *Conn, io: Io) void { if (c.n > 0) { c.n = 0; } shut(c, io); }
+        \\};
+        \\fn safe(c: *Conn, io: Io) void { defer c.close(io); c.close(io); }
+        \\fn some(c: *Conn, io: Io) void { defer c.closeSome(io); c.closeSome(io); }
+        \\fn local(c: *Conn, io: Io) void { defer c.closeLocal(io); c.closeLocal(io); }
+        \\fn other(c: *Conn, io: Io) void { defer c.closeOther(io); c.closeOther(io); }
+    ,
+        \\8:57 c.closeSome(io) <- defer
+        \\9:59 c.closeLocal(io) <- defer
+        \\10:59 c.closeOther(io) <- defer
+        \\
+    );
+}
+
+test "an assignment to another field of what holds the release's allocator hides nothing (#474)" {
+    try expectTwice(
+        \\fn state(self: *S, fd: i32) ![]u8 { const c = try self.gpa.alloc(u8, 4); errdefer self.gpa.free(c); if (fd < 0) { self.gpa.free(c); self.state = 2; return error.Bad; } return c; }
+        \\fn replaced(self: *S, fd: i32) ![]u8 { const c = try self.gpa.alloc(u8, 4); errdefer self.gpa.free(c); if (fd < 0) { self.gpa.free(c); self.gpa = other; return error.Bad; } return c; }
+        \\fn whole(self: *S, fd: i32) ![]u8 { const c = try self.gpa.alloc(u8, 4); errdefer self.gpa.free(c); if (fd < 0) { self.gpa.free(c); self.* = .{}; return error.Bad; } return c; }
+        \\fn pair(self: *S, fd: i32) !void { errdefer self.conn.close(); if (fd < 0) { self.conn.close(); self.conn, self.n = .{ other, 1 }; return error.Bad; } }
+    ,
+        \\1:115 self.gpa.free(c) <- it returns error.Bad
+        \\
+    );
+}
+
+test "an error returned through a switch prong's capture fails (#468), a path that never returns does not (#475)" {
+    try expectTwice(
+        \\fn prong(gpa: Allocator) !?[]u8 { const c = try gpa.alloc(u8, 4); errdefer gpa.free(c); step() catch |err| { gpa.free(c); switch (err) { error.Two => return null, else => |e| return e } }; return c; }
+        \\fn nested(gpa: Allocator) !?[]u8 { const c = try gpa.alloc(u8, 4); errdefer gpa.free(c); if (step()) |_| {} else |err| { gpa.free(c); switch (err) { error.Two => return null, else => |e| switch (e) { error.One => |one| return one, else => return null } } } return c; }
+        \\fn value(gpa: Allocator, n: Kind) !?[]u8 { const c = try gpa.alloc(u8, 4); errdefer gpa.free(c); if (bad) { gpa.free(c); switch (n) { .a => |x| return x, else => return null } } return c; }
+        \\fn exits(gpa: Allocator, bad: bool) !*Conn { const c = try gpa.create(Conn); errdefer gpa.destroy(c); if (bad) { gpa.destroy(c); std.process.exit(1); } try work(); return c; }
+        \\fn panics(gpa: Allocator, bad: bool) !*Conn { const c = try gpa.create(Conn); errdefer gpa.destroy(c); if (bad) { gpa.destroy(c); @panic("bad"); } try work(); return c; }
+    ,
+        \\1:110 gpa.free(c) <- it returns e
+        \\2:122 gpa.free(c) <- it returns one
         \\
     );
 }

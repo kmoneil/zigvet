@@ -20,8 +20,8 @@
 //! the declaration when nothing after it in its block flushes it
 //! (`fw.interface.flush()`, `w.flush()` through such a local, or the
 //! writer's own `fw.flush()` or `fw.end()`, in a `defer` or not) or hands
-//! it on: `&fw`, `&fw.interface` or such a local passed to a call, stored,
-//! or returned.
+//! it on: `fw` itself, `&fw`, `&fw.interface` or such a local passed to a
+//! call, stored, or returned (`return .{ .fw = fw };`, #484).
 //!
 //! A writer the function does flush, on one way out and not on another, is
 //! reported at the `return` that leaves without it (#424):
@@ -54,11 +54,10 @@ const Allocator = std.mem.Allocator;
 
 const children = @import("children.zig");
 const expect = @import("expect.zig");
+const paths = @import("paths.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
-const syntax = @import("syntax.zig");
 const types = @import("types.zig");
-const unlock = @import("unlock.zig");
 
 /// Appends a finding for every buffered writer written to and never
 /// flushed or handed on, and for each `return` that leaves one unflushed
@@ -72,17 +71,9 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
         try block.declared();
         if (block.writers.items.len == 0) continue;
         try block.read();
-        try block.report(findings, t.parents);
+        try block.report(findings);
     }
 }
-
-/// A writer by its name, the locals that point at its interface, and the
-/// buffer it was given, as written.
-const Writer = struct {
-    name: []const u8,
-    aliases: []const []const u8,
-    buffer: []const u8,
-};
 
 /// A buffered writer a block declares, and what the block does with it
 /// after.
@@ -105,10 +96,12 @@ const Made = struct {
 };
 
 /// A name one of a block's writers goes by: its own, or that of a local
-/// made with `&fw.interface`, and where the name is declared.
+/// made with `&fw.interface`, where the name is declared, and the last
+/// token of the block that declares it.
 const Named = struct {
     name: []const u8,
     token: Ast.TokenIndex,
+    end: Ast.TokenIndex,
     writer: u32,
     alias: bool,
 
@@ -123,8 +116,9 @@ const Named = struct {
     }
 
     /// What `name` names where token `at` uses it: the last of that name
-    /// declared before it. `names` is sorted, and searched by halves: the
-    /// names are text from outside, so nothing is hashed.
+    /// declared before it, unless its block has ended: the name is then
+    /// something else's (#484). `names` is sorted, and searched by halves:
+    /// the names are text from outside, so nothing is hashed.
     fn find(names: []const Named, name: []const u8, at: Ast.TokenIndex) ?Named {
         var low: usize = 0;
         var high = names.len;
@@ -137,8 +131,9 @@ const Named = struct {
             };
             if (sooner) low = mid + 1 else high = mid;
         }
-        if (low == 0 or !std.mem.eql(u8, names[low - 1].name, name)) return null;
-        return names[low - 1];
+        if (low == 0) return null;
+        const named = names[low - 1];
+        return if (at <= named.end and std.mem.eql(u8, named.name, name)) named else null;
     }
 };
 
@@ -183,7 +178,7 @@ const Block = struct {
         const tree = b.tree;
         const nodes = b.types.withinEach(b.statements[b.writers.items[0].at + 1 ..], .and_defers);
         for (b.writers.items, 0..) |made, k| {
-            try b.names.append(b.arena, .{ .name = made.name, .token = made.token, .writer = @intCast(k), .alias = false });
+            try b.names.append(b.arena, .{ .name = made.name, .token = made.token, .end = std.math.maxInt(Ast.TokenIndex), .writer = @intCast(k), .alias = false });
         }
         std.mem.sortUnstable(Named, b.names.items, {}, Named.before);
         const own = b.names.items.len;
@@ -193,7 +188,14 @@ const Block = struct {
             const alias = tree.fullVarDecl(node) orelse continue;
             const of = interfacePointer(tree, alias.ast.init_node.unwrap() orelse continue) orelse continue;
             const named = Named.find(b.names.items[0..own], tree.tokenSlice(tree.nodeMainToken(of)), tree.nodeMainToken(of)) orelse continue;
-            try b.names.append(b.arena, .{ .name = tree.tokenSlice(alias.ast.mut_token + 1), .token = alias.ast.mut_token + 1, .writer = named.writer, .alias = true });
+            const around = b.types.parents[@backingInt(node)].unwrap() orelse continue;
+            try b.names.append(b.arena, .{
+                .name = tree.tokenSlice(alias.ast.mut_token + 1),
+                .token = alias.ast.mut_token + 1,
+                .end = tree.lastToken(around),
+                .writer = named.writer,
+                .alias = true,
+            });
         }
         std.mem.sortUnstable(Named, b.names.items, {}, Named.before);
         // The outermost `defer` a node is in, by its first and last token:
@@ -211,62 +213,54 @@ const Block = struct {
                 },
                 else => {},
             }
-            b.touch(node, first <= main and main <= last);
+            if (b.useOf(node)) |used| b.mark(used, first <= main and main <= last);
         }
     }
 
-    /// Notes what `node` does with a writer of the block, as `use` reads
-    /// it for one writer: a write or a flush through its interface, its
-    /// own `flush` or `end`, or handing it on.
-    fn touch(b: *Block, node: Node.Index, in_defer: bool) void {
+    /// What is done with a writer of the block where `node` is its name,
+    /// or that of a local that points at its interface: a write or a flush
+    /// through the interface, its own `flush` or `end`, which sets the
+    /// file's length too, or handing it on, by value or by its address.
+    fn useOf(b: *const Block, node: Node.Index) ?Used {
         const tree = b.tree;
+        const named = b.nameOf(node) orelse return null;
+        const parent = b.parentOf(node);
+        if (tree.nodeTag(parent) == .assign and tree.nodeData(parent).node_and_node[0] == node) return null;
+        var used: Used = .{ .writer = named.writer, .what = .handed, .node = node };
+        if (tree.nodeTag(parent) != .field_access) return used;
+        // `w.print`, `fw.interface` or `fw.end`.
+        if (named.alias) return b.calledOn(used, node);
+        if (std.mem.eql(u8, tree.tokenSlice(tree.nodeData(parent).node_and_token[1]), "interface")) {
+            const around = b.parentOf(parent);
+            if (tree.nodeTag(around) != .address_of) return b.calledOn(used, parent);
+            // `const w = &fw.interface;`: the writer by another name.
+            return if (tree.fullVarDecl(b.parentOf(around)) == null) used else null;
+        }
+        used = b.calledOn(used, node) orelse return null;
+        if (used.what == .flush) return used;
+        const method = tree.tokenSlice(tree.nodeData(parent).node_and_token[1]);
+        if (!std.mem.eql(u8, method, "end")) return null;
+        used.what = .flush;
+        return used;
+    }
+
+    /// `used` as a call of a method on `receiver` makes it, a flush or a
+    /// write. Null when `receiver` is not what a method is called on.
+    fn calledOn(b: *const Block, used: Used, receiver: Node.Index) ?Used {
+        const tree = b.tree;
+        const access = b.parentOf(receiver);
+        if (tree.nodeTag(access) != .field_access) return null;
+        const node = b.parentOf(access);
         var buffer: [1]Node.Index = undefined;
-        if (tree.fullCall(&buffer, node)) |call| return b.called(call, node, in_defer);
-        switch (tree.nodeTag(node)) {
-            .@"return" => if (tree.nodeData(node).opt_node.unwrap()) |value| {
-                b.hand(value, node, in_defer);
-                const named = b.nameOf(value) orelse return;
-                if (!named.alias) b.mark(named.writer, .handed, node, in_defer);
-            },
-            .assign => b.hand(tree.nodeData(node).node_and_node[1], node, in_defer),
-            else => {
-                var init_buffer: [2]Node.Index = undefined;
-                const init = tree.fullStructInit(&init_buffer, node) orelse return;
-                for (init.ast.fields) |field| b.hand(field, node, in_defer);
-            },
-        }
+        const call = tree.fullCall(&buffer, node) orelse return null;
+        if (call.ast.fn_expr != access) return null;
+        const flushes = std.mem.eql(u8, tree.tokenSlice(tree.nodeData(access).node_and_token[1]), "flush");
+        return .{ .writer = used.writer, .what = if (flushes) .flush else .write, .node = node };
     }
 
-    /// For `touch`, a call: what it is handed, and what it is called on.
-    fn called(b: *Block, call: Ast.full.Call, node: Node.Index, in_defer: bool) void {
-        const tree = b.tree;
-        for (call.ast.params) |param| b.hand(param, node, in_defer);
-        if (tree.nodeTag(call.ast.fn_expr) != .field_access) return;
-        const receiver, const method_token = tree.nodeData(call.ast.fn_expr).node_and_token;
-        const method = tree.tokenSlice(method_token);
-        const through: Use = if (std.mem.eql(u8, method, "flush")) .flush else .write;
-        if (b.nameOf(receiver)) |named| {
-            if (named.alias) return b.mark(named.writer, through, node, in_defer);
-            // `fw.flush()`, a `File.Writer`'s own, and `fw.end()`.
-            if (through == .flush or std.mem.eql(u8, method, "end")) b.mark(named.writer, .flush, node, in_defer);
-            return;
-        }
-        const named = b.nameOf(interfaceOf(tree, receiver) orelse return) orelse return;
-        if (!named.alias) b.mark(named.writer, through, node, in_defer);
-    }
-
-    /// Notes the writer `value` hands on, if it is one: `&fw`,
-    /// `&fw.interface`, or a local that points at its interface.
-    fn hand(b: *Block, value: Node.Index, node: Node.Index, in_defer: bool) void {
-        const tree = b.tree;
-        if (tree.nodeTag(value) == .address_of) {
-            const operand = tree.nodeData(value).node;
-            const named = b.nameOf(interfaceOf(tree, operand) orelse operand) orelse return;
-            if (!named.alias) b.mark(named.writer, .handed, node, in_defer);
-            return;
-        }
-        const named = b.nameOf(value) orelse return;
-        if (named.alias) b.mark(named.writer, .handed, node, in_defer);
+    /// The node `node` is a part of. Every node of a block has one.
+    fn parentOf(b: *const Block, node: Node.Index) Node.Index {
+        return b.types.parents[@backingInt(node)].unwrap() orelse .root;
     }
 
     /// What `node`, a name, names among the block's writers and the
@@ -277,14 +271,13 @@ const Block = struct {
         return Named.find(b.names.items, tree.tokenSlice(tree.nodeMainToken(node)), tree.nodeMainToken(node));
     }
 
-    fn mark(b: *Block, writer: u32, what: Use, node: Node.Index, in_defer: bool) void {
-        const made = &b.writers.items[writer];
-        switch (what) {
-            .none => {},
+    fn mark(b: *Block, used: Used, in_defer: bool) void {
+        const made = &b.writers.items[used.writer];
+        switch (used.what) {
             .write => made.written = true,
             .flush, .handed => {
                 made.settled = true;
-                if (in_defer) made.deferred = true else if (what == .flush and made.flushed == null) made.flushed = node;
+                if (in_defer) made.deferred = true else if (used.what == .flush and made.flushed == null) made.flushed = used.node;
             },
         }
     }
@@ -293,11 +286,11 @@ const Block = struct {
     /// nothing flushes or hands on, and each `return` that leaves one
     /// unflushed which the function flushes by hand elsewhere, and in no
     /// `defer` (#424).
-    fn report(b: *Block, findings: *std.ArrayList(Finding), parents: []const Node.OptionalIndex) Allocator.Error!void {
+    fn report(b: *Block, findings: *std.ArrayList(Finding)) Allocator.Error!void {
         var walked: usize = 0;
         for (b.writers.items, 0..) |made, k| {
             if (!made.written) continue;
-            var ways: Ways = .{ .arena = b.arena, .tree = b.tree, .writer = .{ .name = made.name, .aliases = &.{}, .buffer = made.buffer } };
+            var ways: Ways = .{ .arena = b.arena, .tree = b.tree, .block = b, .writer = @intCast(k), .made = made };
             if (!made.settled) {
                 try ways.never(findings, made.token);
                 continue;
@@ -305,18 +298,8 @@ const Block = struct {
             const flushed = made.flushed orelse continue;
             if (made.deferred or !b.returns or walked == walked_writers) continue;
             walked += 1;
-            ways.writer.aliases = try b.aliasesOf(@intCast(k));
-            try ways.report(findings, parents, b.statements[made.at + 1 ..], flushed);
+            try ways.report(findings, b.statements[made.at + 1 ..], flushed);
         }
-    }
-
-    /// The locals that point at the interface of writer `writer`.
-    fn aliasesOf(b: *const Block, writer: u32) Allocator.Error![]const []const u8 {
-        var aliases: std.ArrayList([]const u8) = .empty;
-        for (b.names.items) |named| {
-            if (named.alias and named.writer == writer) try aliases.append(b.arena, named.name);
-        }
-        return aliases.items;
     }
 };
 
@@ -347,7 +330,10 @@ const Path = struct {
 const Ways = struct {
     arena: Allocator,
     tree: *const Ast,
-    writer: Writer,
+    block: *const Block,
+    /// Its place among the block's writers.
+    writer: u32,
+    made: Made,
     /// Each `return` reached with something written and not flushed since.
     unflushed: std.ArrayList(Node.Index) = .empty,
 
@@ -357,112 +343,78 @@ const Ways = struct {
     /// branches of an `if`, the prongs of a `switch`) each start from
     /// `before`, and after it any of them may have run, so a flush in one
     /// counts for what follows. Each node is read once. Not what a
-    /// `defer` runs, nor nested functions and types. `handling` is the
-    /// error `node` handles, if it is in a `catch` or an `else |err|`: a
-    /// `return` there that hands the error on is the error's way out, and
-    /// one after the writer itself failed has nothing it could flush.
-    fn after(w: *Ways, node: Node.Index, before: Path, handling: Handling) Allocator.Error!Path {
+    /// `defer` runs, nor nested functions and types. `broken` is whether
+    /// `node` handles an error of the writer itself, after which a
+    /// `return` has nothing it could flush.
+    fn after(w: *Ways, node: Node.Index, before: Path, broken: bool) Allocator.Error!Path {
         const tree = w.tree;
         const tag = tree.nodeTag(node);
         if (children.isNested(tag) or tag == .@"defer" or tag == .@"errdefer") return before;
-        var here = before;
-        const token = tree.nodeMainToken(node);
-        switch (use(tree, node, w.writer.name, w.writer.aliases)) {
-            .none => {},
-            .write => here.wrote = token,
-            .flush, .handed => here.settled = token,
-        }
+        var here = w.used(node, before);
         var nodes: std.ArrayList(Node.Index) = .empty;
         try children.append(w.arena, tree, node, &nodes);
         var buffer: [2]Node.Index = undefined;
         if (tree.blockStatements(&buffer, node) != null) {
-            for (nodes.items) |statement| here = try w.after(statement, here, handling);
+            for (nodes.items) |statement| here = try w.after(statement, here, broken);
             return here;
         }
-        const handler: ?Node.Index, const handled = w.handlerOf(node, handling);
         var all = here;
-        for (nodes.items) |child| all = all.either(try w.after(child, here, if (child == handler) handled else handling));
-        if (tag == .@"return" and all.pending() and !handling.leaves(tree, node)) try w.unflushed.append(w.arena, node);
+        for (nodes.items) |child| {
+            // `w.print(...) catch return;`: the write itself failed.
+            const failed = tag == .@"catch" and child == tree.nodeData(node).node_and_node[1] and !std.meta.eql(all, here);
+            all = all.either(try w.after(child, here, broken or failed));
+        }
+        if (tag == .@"return" and all.pending() and !broken) try w.unflushed.append(w.arena, node);
         return all;
+    }
+
+    /// `before`, and what `node` itself does with the writer.
+    fn used(w: *const Ways, node: Node.Index, before: Path) Path {
+        const use = w.block.useOf(node) orelse return before;
+        if (use.writer != w.writer) return before;
+        const at = w.tree.nodeMainToken(node);
+        return switch (use.what) {
+            .write => .{ .wrote = at, .settled = before.settled },
+            .flush, .handed => .{ .wrote = before.wrote, .settled = at },
+        };
     }
 
     /// Appends the finding for a writer written to that nothing flushes
     /// or hands on, at `token`, its name where it is declared.
     fn never(w: *const Ways, findings: *std.ArrayList(Finding), token: Ast.TokenIndex) Allocator.Error!void {
-        const name = w.writer.name;
+        const name = w.made.name;
         try findings.append(w.arena, .{
             .offset = w.tree.tokenStart(token),
             .hint = try w.arena.print("flush it after the last write: `try {s}.interface.flush();`, or `{s}.end()` for a file", .{ name, name }),
             .detail = .{ .flush = .{
                 .writer = name,
-                .buffer = w.writer.buffer,
+                .buffer = w.made.buffer,
             } },
         });
     }
 
     /// Appends a finding for each `return` among `later`, the statements
     /// after the writer is made, that leaves it unflushed, but one of an
-    /// error. `flushed` is the flush another way out has.
-    fn report(w: *Ways, findings: *std.ArrayList(Finding), parents: []const Node.OptionalIndex, later: []const Node.Index, flushed: Node.Index) Allocator.Error!void {
+    /// error or that hands on one caught (`return err;`, `return fail(err,
+    /// &diag);`). `flushed` is the flush another way out has.
+    fn report(w: *Ways, findings: *std.ArrayList(Finding), later: []const Node.Index, flushed: Node.Index) Allocator.Error!void {
         const tree = w.tree;
         var state: Path = .{};
-        for (later) |statement| state = try w.after(statement, state, .{});
+        for (later) |statement| state = try w.after(statement, state, false);
         if (w.unflushed.items.len == 0) return;
         const flush_source = tree.getNodeSource(flushed);
         for (w.unflushed.items) |node| {
-            if (unlock.returnsError(tree, parents, node)) continue;
+            if (paths.returnsError(w.block.types, node) or paths.handsOnError(w.block.types, node)) continue;
             try findings.append(w.arena, .{
                 .offset = tree.tokenStart(tree.nodeMainToken(node)),
                 .hint = try w.arena.print("flush before this `return` too, or once for every way out in a `defer` right after the writer is made: `defer {s} catch {{}};`", .{flush_source}),
                 .detail = .{ .flush = .{
-                    .writer = w.writer.name,
-                    .buffer = w.writer.buffer,
+                    .writer = w.made.name,
+                    .buffer = w.made.buffer,
                     .flushed = flush_source,
                 } },
             });
         }
-    }
-
-    /// The part of `node` that handles an error, and the error it
-    /// handles: what follows a `catch`, or the `else |err|` of an `if` or
-    /// a `while`, inside `outer`.
-    fn handlerOf(w: *const Ways, node: Node.Index, outer: Handling) struct { ?Node.Index, Handling } {
-        const tree = w.tree;
-        if (tree.nodeTag(node) == .@"catch") {
-            const tried, const handler = tree.nodeData(node).node_and_node;
-            const token = tree.nodeMainToken(node);
-            return .{
-                handler,
-                .{
-                    .caught = if (tree.tokenTag(token + 1) == .pipe) tree.tokenSlice(token + 2) else outer.caught,
-                    // `w.print(...) catch return;`: the write itself failed.
-                    .broken = outer.broken or use(tree, tried, w.writer.name, w.writer.aliases) != .none,
-                },
-            };
-        }
-        const error_token = if (tree.fullIf(node)) |full| full.error_token else if (tree.fullWhile(node)) |full| full.error_token else null;
-        const token = error_token orelse return .{ null, outer };
-        const handler = if (tree.fullIf(node)) |full| full.ast.else_expr else tree.fullWhile(node).?.ast.else_expr;
-        return .{ handler.unwrap(), .{ .caught = tree.tokenSlice(token), .broken = outer.broken } };
-    }
-};
-
-/// The error being handled where a node is: the name it was caught by, if
-/// it has one, and whether it came from the writer itself.
-const Handling = struct {
-    caught: ?[]const u8 = null,
-    broken: bool = false,
-
-    /// Whether the `return` at `node` is this error's way out: the writer
-    /// is what failed, or the value returned names the error caught
-    /// (`return err;`, `return fail(err, &diag);`).
-    fn leaves(h: Handling, tree: *const Ast, node: Node.Index) bool {
-        if (h.broken) return true;
-        const name = h.caught orelse return false;
-        for (tree.firstToken(node)..tree.lastToken(node) + 1) |token| {
-            if (tree.tokenTag(@intCast(token)) == .identifier and std.mem.eql(u8, tree.tokenSlice(@intCast(token)), name)) return true;
-        }
-        return false;
     }
 };
 
@@ -510,61 +462,13 @@ fn interfaceOf(tree: *const Ast, node: Node.Index) ?Node.Index {
     return if (tree.nodeTag(of) == .identifier) of else null;
 }
 
-const Use = enum { none, write, flush, handed };
-
-/// What `node` does with the writer `name`, or one of `aliases`, the
-/// locals that point at its interface.
-fn use(tree: *const Ast, node: Node.Index, name: []const u8, aliases: []const []const u8) Use {
-    var buffer: [1]Node.Index = undefined;
-    if (tree.fullCall(&buffer, node)) |call| {
-        for (call.ast.params) |param| if (isHandle(tree, param, name, aliases)) return .handed;
-        if (tree.nodeTag(call.ast.fn_expr) != .field_access) return .none;
-        const receiver, const method_token = tree.nodeData(call.ast.fn_expr).node_and_token;
-        const method = tree.tokenSlice(method_token);
-        // `fw.flush()`, a `File.Writer`'s own, and `fw.end()`, which
-        // flushes and sets the file's length.
-        if (syntax.isName(tree, receiver, name)) {
-            return if (std.mem.eql(u8, method, "flush") or std.mem.eql(u8, method, "end")) .flush else .none;
-        }
-        if (!isInterface(tree, receiver, name, aliases)) return .none;
-        return if (std.mem.eql(u8, method, "flush")) .flush else .write;
-    }
-    switch (tree.nodeTag(node)) {
-        .@"return" => {
-            const value = tree.nodeData(node).opt_node.unwrap() orelse return .none;
-            if (isHandle(tree, value, name, aliases) or syntax.isName(tree, value, name)) return .handed;
-        },
-        .assign => if (isHandle(tree, tree.nodeData(node).node_and_node[1], name, aliases)) return .handed,
-        else => {},
-    }
-    var init_buffer: [2]Node.Index = undefined;
-    if (tree.fullStructInit(&init_buffer, node)) |init| {
-        for (init.ast.fields) |field| if (isHandle(tree, field, name, aliases)) return .handed;
-    }
-    return .none;
-}
-
-/// Whether `node` reaches the writer's interface: `name.interface`, or one
-/// of `aliases`.
-fn isInterface(tree: *const Ast, node: Node.Index, name: []const u8, aliases: []const []const u8) bool {
-    if (tree.nodeTag(node) == .field_access) {
-        const of, const field = tree.nodeData(node).node_and_token;
-        return std.mem.eql(u8, tree.tokenSlice(field), "interface") and syntax.isName(tree, of, name);
-    }
-    for (aliases) |alias| if (syntax.isName(tree, node, alias)) return true;
-    return false;
-}
-
-/// Whether `node` hands the writer on: `&name`, `&name.interface`, or one
-/// of `aliases`.
-fn isHandle(tree: *const Ast, node: Node.Index, name: []const u8, aliases: []const []const u8) bool {
-    if (tree.nodeTag(node) == .address_of) {
-        const operand = tree.nodeData(node).node;
-        return syntax.isName(tree, operand, name) or isInterface(tree, operand, name, &.{});
-    }
-    for (aliases) |alias| if (syntax.isName(tree, node, alias)) return true;
-    return false;
-}
+/// What is done with the block's writer `writer`, and the call that does
+/// it, or the name where it is handed on.
+const Used = struct {
+    writer: u32,
+    what: enum { write, flush, handed },
+    node: Node.Index,
+};
 
 /// Runs the rule over `source` and compares one line per finding,
 /// `line:col writer buffer`, in source order.
@@ -707,4 +611,28 @@ test "not reported: flushed, ended, handed on, unbuffered, never written, an All
         \\fn reader(io: Io, file: File) !u8 { var buf: [64]u8 = undefined; var fr: File.Reader = .init(file, io, &buf); return fr.interface.takeByte(); }
         \\fn limited(r: *Reader) !u8 { var buf: [8]u8 = undefined; var l: std.Io.Reader.Limited = .init(r, .limited(4), &buf); return l.interface.takeByte(); }
     , "");
+}
+
+test "not reported: moved by value, a name the next block uses again, an error a prong captured (#484)" {
+    try expectFlush(
+        \\fn moved(io: Io, file: File, buf: []u8) !Log { var fw = file.writerStreaming(io, buf); try fw.interface.writeAll("h"); return .{ .fw = fw }; }
+        \\fn stored(log: *Log, io: Io, file: File, buf: []u8) !void { var fw = file.writerStreaming(io, buf); try fw.interface.writeAll("h"); log.fw = fw; }
+        \\fn pointed(io: Io, file: File, buf: []u8) !void { var fw = file.writerStreaming(io, buf); try fw.interface.writeAll("h"); const p = &fw; try p.interface.flush(); }
+        \\fn reused(io: Io, f: File, more: bool) !u8 { var buf: [64]u8 = undefined; var a = f.writer(io, &buf); { const w = &a.interface; try w.writeAll("one"); try w.flush(); } { const w = &text.writer; try w.writeAll("two"); if (more) return 1; } return 0; }
+        \\fn prong(io: Io, f: File) !u8 { var buf: [64]u8 = undefined; var a = f.writer(io, &buf); try a.interface.writeAll("one"); step() catch |err| switch (err) { error.Two => {}, else => |e| return e }; try a.interface.flush(); return 0; }
+        \\fn handedOn(io: Io, f: File) !u8 { var buf: [64]u8 = undefined; var a = f.writer(io, &buf); try a.interface.writeAll("one"); step() catch |err| switch (err) { error.Two => {}, else => |e| return fail(e) }; try a.interface.flush(); return 0; }
+    , "");
+}
+
+test "a writer made again, one whose field is read, and a return that names no error caught (#484)" {
+    try expectFlush(
+        \\fn again(io: Io, f: File) !void { var buf: [64]u8 = undefined; var a = f.writer(io, &buf); try a.interface.writeAll("one"); a = f.writer(io, &buf); }
+        \\fn field(io: Io, f: File) !void { var buf: [64]u8 = undefined; var a = f.writer(io, &buf); try a.interface.writeAll("one"); a.file.close(io); }
+        \\fn code(io: Io, f: File) !u8 { var buf: [64]u8 = undefined; var a = f.writer(io, &buf); try a.interface.writeAll("one"); step() catch |err| { log(err); return 1; }; try a.interface.flush(); return 0; }
+    ,
+        \\1:68 a &buf
+        \\2:68 a &buf
+        \\3:153 a &buf returns without a.interface.flush()
+        \\
+    );
 }

@@ -16,13 +16,21 @@ file src/flush.zig
 +            if (made.deferred or !b.returns) continue;
 
 == a writer a defer flushes has every way out covered (#424)
--                if (in_defer) made.deferred = true else if (what == .flush and made.flushed == null) made.flushed = node;
-+                if (false and in_defer) made.deferred = true else if (what == .flush and made.flushed == null) made.flushed = node;
+-                if (in_defer) made.deferred = true else if (used.what == .flush and made.flushed == null) made.flushed = used.node;
++                if (false and in_defer) made.deferred = true else if (used.what == .flush and made.flushed == null) made.flushed = used.node;
 
 == a return that hands on the error it caught is the error's way out (#424)
--        if (tag == .@"return" and all.pending() and !handling.leaves(tree, node)) try w.unflushed.append(w.arena, node);
-+        if (tag == .@"return" and all.pending()) try w.unflushed.append(w.arena, node);
+-            if (paths.returnsError(w.block.types, node) or paths.handsOnError(w.block.types, node)) continue;
++            if (paths.returnsError(w.block.types, node)) continue;
 
 == a return of an error is not a way out that wanted the flush (#424)
--            if (unlock.returnsError(tree, parents, node)) continue;
-+            if (false and unlock.returnsError(tree, parents, node)) continue;
+-            if (paths.returnsError(w.block.types, node) or paths.handsOnError(w.block.types, node)) continue;
++            if (paths.handsOnError(w.block.types, node)) continue;
+
+== a return after the writer itself failed has nothing it could flush (#424)
+-        if (tag == .@"return" and all.pending() and !broken) try w.unflushed.append(w.arena, node);
++        if (tag == .@"return" and all.pending()) try w.unflushed.append(w.arena, node);
+
+== a name whose block has ended is something else's (#484)
+-        return if (at <= named.end and std.mem.eql(u8, named.name, name)) named else null;
++        return if (std.mem.eql(u8, named.name, name)) named else null;

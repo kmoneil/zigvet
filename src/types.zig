@@ -384,6 +384,25 @@ pub const Types = struct {
         return t.tree.fullVarDecl(decl).?.ast.type_node.unwrap();
     }
 
+    /// Whether the name `use` is a local's: declared in a block around it,
+    /// before it.
+    pub fn isLocal(t: Types, use: Node.Index) bool {
+        const name = t.tree.tokenSlice(t.tree.nodeMainToken(use));
+        var child = use;
+        var up = t.parents[@backingInt(use)].unwrap();
+        while (up) |parent| : ({
+            child = parent;
+            up = t.parents[@backingInt(parent)].unwrap();
+        }) {
+            var buffer: [2]Node.Index = undefined;
+            switch (t.tree.nodeTag(parent)) {
+                .fn_decl, .test_decl => return false,
+                else => if (t.tree.blockStatements(&buffer, parent) != null and t.localBefore(parent, child, name) != null) return true,
+            }
+        }
+        return false;
+    }
+
     /// The container-level `const` or `var` `name` declared in a container
     /// around `node`.
     pub fn declaredVariable(t: Types, node: Node.Index, name: []const u8) ?Node.Index {
