@@ -152,6 +152,7 @@ const Rule = struct {
     tree: *const Ast,
     findings: *std.ArrayList(Finding),
     types: types.Types,
+    deinit_fields: torn.DeinitFields = .{},
 
     /// The field of a local that an errdefer's `deferred` frees, when it
     /// frees no name (#429): `it.name` of `errdefer gpa.free(it.name);`
@@ -212,7 +213,7 @@ const Rule = struct {
     fn unwrapped(r: *Rule, errdefer_node: Node.Index, operand: Node.Index) Allocator.Error!bool {
         const tree = r.tree;
         const optional = r.optionalOf(operand) orelse return false;
-        if (!callersKeep(tree, r.types.parents, optional) or !torn.freedByDeinit(tree, optional)) return false;
+        if (!callersKeep(tree, r.types.parents, optional) or !try r.deinit_fields.has(r.arena, tree, optional)) return false;
         const holder = tree.getNodeSource(optional);
         const armed = tree.nodeMainToken(errdefer_node);
         const body = r.types.bodyAround(errdefer_node) orelse return false;

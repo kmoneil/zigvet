@@ -76,8 +76,8 @@ file src/orphan.zig
 +        if (true or std.mem.eql(u8, tree.tokenSlice(param.name_token orelse continue), root_name)) return true;
 
 == a guarded defer only when what it runs names the parameter (#308)
--        if (namesToken(tree, runs, name)) return true;
-+        if (namesToken(tree, runs, name) or tree.nodeTag(runs) != .@"errdefer") return true;
+-        if (t.mentions(runs, name)) return true;
++        if (t.mentions(runs, name) or t.tree.nodeTag(runs) != .@"errdefer") return true;
 
 == a callee another file checked declares, read there (#371)
 -        return e.takes(arena, t, call.ast.fn_expr, index, field);
@@ -100,12 +100,12 @@ file src/orphan.zig
 +            1 => e.find(place.file, place.names[0], tree.tokenSlice(name), index, field),
 
 == in another file, a release armed for a failure only when it names the parameter (#371)
--            if (namesToken(tree, release.runs, name)) return r.append(taker);
-+            if (true or namesToken(tree, release.runs, name)) return r.append(taker);
+-        if (f.released.contains(name)) return r.append(taker);
++        if (true or f.released.contains(name)) return r.append(taker);
 
 == in another file, a parameter kept whole before anything can fail (#371)
--        if (keptIn(tree, f.proto, f.first, name, null)) return r.append(taker);
-+        if (false and keptIn(tree, f.proto, f.first, name, null)) return r.append(taker);
+-        if (keptIn(tree, f.proto, statements, name, null)) return r.append(taker);
++        if (false and keptIn(tree, f.proto, statements, name, null)) return r.append(taker);
 
 == in another file, a field kept only in a place reached from another parameter (#371)
 -            if (!outlives(tree, f.proto, place, name)) continue;

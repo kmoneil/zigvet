@@ -60,12 +60,12 @@ file src/capped.zig
 +        if (false and decl.ast.init_node.unwrap() != child) return null;
 
 == a use of that local, not of another of its name
--        if (decl.ast.mut_token != local.ast.mut_token) continue;
-+        if (false and decl.ast.mut_token != local.ast.mut_token) continue;
+-            if (decl.ast.mut_token != local.ast.mut_token) continue;
++            if (false and decl.ast.mut_token != local.ast.mut_token) continue;
 
 == a use not at comptime, nor in @TypeOf
--        if (atComptime(t, use)) continue;
-+        if (false and atComptime(t, use)) continue;
+-            if (atComptime(t, use)) continue;
++            if (false and atComptime(t, use)) continue;
 
 # A local whose float type is inferred from a float builtin (#345).
 file src/ints.zig
@@ -77,8 +77,8 @@ file src/ints.zig
 file src/capped.zig
 
 == an array's length a bound alone: typed usize, as an operand it widens (#364)
--        .field_access => return if (typed) arrayLen(t, n, depth) else .none,
-+        .field_access => return arrayLen(t, n, depth),
+-        .field_access => return if (typed) try arrayLen(z, n, depth) else .none,
++        .field_access => return arrayLen(z, n, depth),
 
 == an array's .len, not another field of it
 -    if (!std.mem.eql(u8, tree.tokenSlice(field), "len")) return .none;
@@ -108,7 +108,7 @@ file src/capped.zig
 file src/capped.zig
 
 == arithmetic on constants a constant, worked out at comptime
--        else => return folded(t, n, typed, depth),
+-        else => return folded(z, n, typed, depth),
 +        else => return .none,
 
 == a side not a constant leaves the arithmetic none, an operand the file may show unsigned
@@ -116,8 +116,8 @@ file src/capped.zig
 +    if (false and (a == .none or b == .none)) return .none;
 
 == a side typed keeps the arithmetic typed: as an operand it widens
--    const a = constant(t, lhs, typed, depth + 1);
-+    const a = constant(t, lhs, true, depth + 1);
+-    const a = try constant(z, lhs, typed, depth + 1);
++    const a = try constant(z, lhs, true, depth + 1);
 
 == a least on the right of -, / or >> gives no constant
 -    if (b == .at_least and shrinks) return .other;
@@ -130,3 +130,7 @@ file src/capped.zig
 == below zero, not wrapped round
 -        .sub => std.math.sub(u64, x, y) catch null,
 +        .sub => x -% y,
+
+== a struct sized again at another depth, where it may be too deep to size (#465)
+-        if (z.structs.get(.{ n, depth })) |size| return size;
++        if (z.structs.get(.{ n, 1 })) |size| return size;

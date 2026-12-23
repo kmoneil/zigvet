@@ -342,22 +342,18 @@ fn takenOnFailure(arena: Allocator, t: Types, elsewhere: ?Elsewhere, call: Ast.f
     const name = while (params.next()) |param| : (at += 1) {
         if (at == index + offset) break tree.tokenSlice(param.name_token orelse return false);
     } else return false;
-    return releasedOnFailure(tree, body, name) or keptFirst(tree, proto, body, name, field);
+    return releasedOnFailure(t, body, name) or keptFirst(tree, proto, body, name, field);
 }
 
 /// Whether `body` releases the parameter `name` when it fails: an
 /// `errdefer` names it, or a `defer` guarded by a flag the function sets
 /// once it has kept it (`defer if (!kept) gpa.free(url);`, #308) names it
 /// in what it runs.
-fn releasedOnFailure(tree: *const Ast, body: Node.Index, name: []const u8) bool {
-    const first = tree.firstToken(body);
-    const last = tree.lastToken(body);
-    for (0..tree.nodes.len) |i| {
-        const node: Node.Index = @fromBackingInt(@intCast(i));
-        const runs = armed(tree, node) orelse continue;
-        const from = tree.firstToken(node);
-        if (from < first or from > last) continue;
-        if (namesToken(tree, runs, name)) return true;
+fn releasedOnFailure(t: Types, body: Node.Index, name: []const u8) bool {
+    var nodes = t.within(body, .everything);
+    while (nodes.next()) |node| {
+        const runs = armed(t.tree, node) orelse continue;
+        if (t.mentions(runs, name)) return true;
     }
     return false;
 }
@@ -437,14 +433,6 @@ fn outlives(tree: *const Ast, proto: Ast.full.FnProto, place: Node.Index, name: 
     return false;
 }
 
-/// Whether a token of `node` is `name`.
-fn namesToken(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    for (tree.firstToken(node)..tree.lastToken(node) + 1) |token| {
-        if (std.mem.eql(u8, tree.tokenSlice(@intCast(token)), name)) return true;
-    }
-    return false;
-}
-
 /// The name `element` is given in a struct initializer: `url` of
 /// `.url = value`. Null for a tuple's or an array's element.
 fn fieldOf(tree: *const Ast, element: Node.Index) ?[]const u8 {
@@ -486,7 +474,9 @@ pub fn takers(gpa: Allocator, arena: Allocator, tree: *const Ast) Allocator.Erro
     }
     std.mem.sort(Release, releases.items, {}, Release.lessThan);
     var found: std.ArrayList(Taker) = .empty;
-    var reader: Reader = .{ .arena = arena, .tree = tree, .releases = releases.items, .found = &found };
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    var reader: Reader = .{ .arena = arena, .scratch = &scratch, .tree = tree, .releases = releases.items, .found = &found };
     try reader.read(.root, "");
     for (tree.rootDecls()) |member| {
         const decl = tree.fullVarDecl(member) orelse continue;
@@ -516,6 +506,8 @@ const Release = struct {
 /// Reads a file's functions for `takers`.
 const Reader = struct {
     arena: Allocator,
+    /// Holds what is read of one function.
+    scratch: *std.heap.ArenaAllocator,
     tree: *const Ast,
     /// The file's releases, in source order.
     releases: []const Release,
@@ -532,8 +524,7 @@ const Reader = struct {
             var proto_buffer: [1]Node.Index = undefined;
             const proto = tree.fullFnProto(&proto_buffer, proto_node).?;
             const name = tree.tokenSlice(proto.name_token orelse continue);
-            var statements_buffer: [2]Node.Index = undefined;
-            const f: Fn = .{ .proto = proto, .releases = r.releasesIn(body), .first = beforeFailure(tree, &statements_buffer, body) };
+            const f = try r.readFn(proto, body);
             var params = proto.iterate(tree);
             var at: usize = 0;
             while (params.next()) |param| : (at += 1) {
@@ -543,14 +534,40 @@ const Reader = struct {
         }
     }
 
-    /// What `readParam` reads of a function, read once for all its
-    /// parameters: its releases, and its statements before anything in it
-    /// can fail.
+    /// What `readParam` asks of a function, read once for all its
+    /// parameters.
     const Fn = struct {
         proto: Ast.full.FnProto,
-        releases: []const Release,
-        first: []const Node.Index,
+        /// Every name in what its releases run.
+        released: std.StringHashMapUnmanaged(void) = .empty,
+        /// Its assignments before anything in it can fail, by the name
+        /// that each one's value is, or is a field of.
+        kept: std.StringHashMapUnmanaged(std.ArrayList(Node.Index)) = .empty,
     };
+
+    /// Reads the function of `proto` and `body`, until the next is read.
+    fn readFn(r: Reader, proto: Ast.full.FnProto, body: Node.Index) Allocator.Error!Fn {
+        const tree = r.tree;
+        _ = r.scratch.reset(.retain_capacity);
+        const scratch = r.scratch.allocator();
+        var f: Fn = .{ .proto = proto };
+        for (r.releasesIn(body)) |release| {
+            for (tree.firstToken(release.runs)..tree.lastToken(release.runs) + 1) |i| {
+                const token: Ast.TokenIndex = @intCast(i);
+                if (tree.tokenTag(token) == .identifier) try f.released.put(scratch, tree.tokenSlice(token), {});
+            }
+        }
+        var buffer: [2]Node.Index = undefined;
+        for (beforeFailure(tree, &buffer, body)) |statement| {
+            if (tree.nodeTag(statement) != .assign) continue;
+            var value = ints.unparen(tree, tree.nodeData(statement).node_and_node[1]);
+            if (tree.nodeTag(value) == .field_access) value = ints.unparen(tree, tree.nodeData(value).node_and_token[0]);
+            if (tree.nodeTag(value) != .identifier) continue;
+            const entry = try f.kept.getOrPutValue(scratch, tree.tokenSlice(tree.nodeMainToken(value)), .empty);
+            try entry.value_ptr.append(scratch, statement);
+        }
+        return f;
+    }
 
     /// The releases in `body`.
     fn releasesIn(r: Reader, body: Node.Index) []const Release {
@@ -563,12 +580,10 @@ const Reader = struct {
     /// whole, or else one for each field of it it keeps.
     fn readParam(r: Reader, f: Fn, name: []const u8, taker: Taker) Allocator.Error!void {
         const tree = r.tree;
-        for (f.releases) |release| {
-            if (namesToken(tree, release.runs, name)) return r.append(taker);
-        }
-        if (keptIn(tree, f.proto, f.first, name, null)) return r.append(taker);
-        for (f.first) |statement| {
-            if (tree.nodeTag(statement) != .assign) continue;
+        if (f.released.contains(name)) return r.append(taker);
+        const statements = (f.kept.get(name) orelse return).items;
+        if (keptIn(tree, f.proto, statements, name, null)) return r.append(taker);
+        for (statements) |statement| {
             const place, const value = tree.nodeData(statement).node_and_node;
             const field = paramField(tree, value, name) orelse continue;
             if (!outlives(tree, f.proto, place, name)) continue;

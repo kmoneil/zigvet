@@ -68,6 +68,7 @@ const Types = types.Types;
 /// with `arena`.
 pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
     const tree = t.tree;
+    var sizer: Sizer = .{ .arena = arena, .t = t };
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         switch (tree.nodeTag(node)) {
@@ -76,12 +77,12 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         }
         if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@min")) continue;
         if (atComptime(t, node)) continue;
-        const min = Min.of(t, node) orelse continue;
-        if (min.overflow(t, node)) |past| {
+        const min = try Min.of(&sizer, node) orelse continue;
+        if (try min.overflow(&sizer, node)) |past| {
             try findings.append(arena, try found(arena, tree, min, past, null));
             continue;
         }
-        try onLocal(arena, t, min, findings);
+        try onLocal(&sizer, min, findings);
     }
 }
 
@@ -89,19 +90,26 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
 /// use of the local that `min`'s call is all of with no type written: the
 /// local has the call's narrow type, so the arithmetic on it is computed
 /// there as it is straight on the call (#350).
-fn onLocal(arena: Allocator, t: Types, min: Min, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+fn onLocal(z: *Sizer, min: Min, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const t = z.t;
     const tree = t.tree;
-    const local = inferredLocal(t, min.call) orelse return;
+    const decl_node = inferredLocal(t, min.call) orelse return;
+    const local = tree.fullVarDecl(decl_node).?;
     const name = tree.tokenSlice(local.ast.mut_token + 1);
-    for (0..tree.nodes.len) |i| {
-        const use: Node.Index = @fromBackingInt(@intCast(i));
-        if (tree.nodeTag(use) != .identifier) continue;
-        if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(use)), name)) continue;
-        const decl = constDecl(t, use) orelse continue;
-        if (decl.ast.mut_token != local.ast.mut_token) continue;
-        if (atComptime(t, use)) continue;
-        const past = min.overflow(t, use) orelse continue;
-        try findings.append(arena, try found(arena, tree, min, past, name));
+    var buffer: [2]Node.Index = undefined;
+    const statements = tree.blockStatements(&buffer, t.parents[@backingInt(decl_node)].unwrap() orelse return) orelse return;
+    var mentioning = t.mentioning(statements, name);
+    while (mentioning.next()) |place| {
+        var nodes = t.within(statements[place], .everything);
+        while (nodes.next()) |use| {
+            if (tree.nodeTag(use) != .identifier) continue;
+            if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(use)), name)) continue;
+            const decl = constDecl(t, use) orelse continue;
+            if (decl.ast.mut_token != local.ast.mut_token) continue;
+            if (atComptime(t, use)) continue;
+            const past = try min.overflow(z, use) orelse continue;
+            try findings.append(z.arena, try found(z.arena, tree, min, past, name));
+        }
     }
 }
 
@@ -147,7 +155,7 @@ fn hint(arena: Allocator, tree: *const Ast, min: Min, local: ?[]const u8) Alloca
 /// parentheses, when it writes no type: the local then has the call's
 /// narrow type. A typed one widens. Its uses are found by `constDecl`,
 /// which leaves a `var` out.
-fn inferredLocal(t: Types, call: Node.Index) ?Ast.full.VarDecl {
+fn inferredLocal(t: Types, call: Node.Index) ?Node.Index {
     const tree = t.tree;
     var child = call;
     var up = t.parents[@backingInt(call)].unwrap();
@@ -159,7 +167,7 @@ fn inferredLocal(t: Types, call: Node.Index) ?Ast.full.VarDecl {
         const decl = tree.fullVarDecl(parent) orelse return null;
         if (decl.ast.init_node.unwrap() != child) return null;
         if (decl.ast.type_node != .none) return null;
-        return decl;
+        return parent;
     }
     return null;
 }
@@ -177,11 +185,11 @@ const Min = struct {
 
     /// `call`, a `@min`, when one of its arguments is a constant and one
     /// is not, and each that is not is shown unsigned.
-    fn of(t: Types, call: Node.Index) ?Min {
+    fn of(z: *Sizer, call: Node.Index) Allocator.Error!?Min {
         var buffer: [2]Node.Index = undefined;
         var args: Args = .{};
-        for (t.tree.builtinCallParams(&buffer, call).?) |param| {
-            if (!args.add(t, param)) return null;
+        for (z.t.tree.builtinCallParams(&buffer, call).?) |param| {
+            if (!try args.add(z, param)) return null;
         }
         const most = @min(args.bound orelse return null, args.largest);
         if (most == 0) return null;
@@ -203,8 +211,9 @@ const Min = struct {
         /// to an unsigned type, or may: a float, a negative number or one
         /// past 64 bits, or an argument the file does not show unsigned,
         /// which may be signed or a float (#359).
-        fn add(a: *Args, t: Types, param: Node.Index) bool {
-            switch (constant(t, param, true, 0)) {
+        fn add(a: *Args, z: *Sizer, param: Node.Index) Allocator.Error!bool {
+            const t = z.t;
+            switch (try constant(z, param, true, 0)) {
                 .value => |value| a.bound = @min(a.bound orelse value, value),
                 .other, .at_least => return false,
                 .none => {
@@ -235,7 +244,8 @@ const Min = struct {
     /// that has its type, first passes that type, through parentheses and
     /// `+`, `*` or `<<` by a constant, and the least value of the call
     /// from which it does.
-    fn overflow(m: Min, t: Types, start: Node.Index) ?Past {
+    fn overflow(m: Min, z: *Sizer, start: Node.Index) Allocator.Error!?Past {
+        const t = z.t;
         const most = m.top();
         var steps: [8]Step = undefined;
         var count: usize = 0;
@@ -247,7 +257,7 @@ const Min = struct {
         }) {
             if (t.tree.nodeTag(parent) == .grouped_expression) continue;
             if (count == steps.len) return null;
-            steps[count] = m.step(t, parent, child) orelse return null;
+            steps[count] = try m.step(z, parent, child) orelse return null;
             count += 1;
             if (apply(steps[0..count], m.largest) > most) {
                 return .{ .node = parent, .from = first(steps[0..count], m.largest, most), .shifted = steps[count - 1].tag == .shl, .least = leastStep(steps[0..count]) };
@@ -259,15 +269,15 @@ const Min = struct {
     /// `parent`, around `child`, as a step of the arithmetic on the call:
     /// `+`, `*` or `<<` by a constant the call's type can hold, the call's
     /// side shifted. Null for anything else.
-    fn step(m: Min, t: Types, parent: Node.Index, child: Node.Index) ?Step {
-        const tree = t.tree;
+    fn step(m: Min, z: *Sizer, parent: Node.Index, child: Node.Index) Allocator.Error!?Step {
+        const tree = z.t.tree;
         const tag = tree.nodeTag(parent);
         if (tag != .add and tag != .mul and tag != .shl) return null;
         const lhs, const rhs = tree.nodeData(parent).node_and_node;
         // `k << @min(...)` shifts the constant, a comptime_int.
         if (tag == .shl and lhs != child) return null;
         const operand = if (lhs == child) rhs else lhs;
-        const k: u64, const least = switch (constant(t, operand, false, 0)) {
+        const k: u64, const least = switch (try constant(z, operand, false, 0)) {
             .value => |value| .{ value, false },
             .at_least => |value| .{ value, true },
             else => return null,
@@ -419,7 +429,8 @@ const Constant = union(enum) {
 /// container around it declares `const` with one, typed (only when
 /// `typed`, and only as an unsigned integer) or not, or arithmetic on
 /// constants (`max_threads - 1`).
-fn constant(t: Types, node: Node.Index, typed: bool, depth: u8) Constant {
+fn constant(z: *Sizer, node: Node.Index, typed: bool, depth: u8) Allocator.Error!Constant {
+    const t = z.t;
     const tree = t.tree;
     if (depth > 4) return .none;
     const n = ints.unparen(tree, node);
@@ -435,12 +446,12 @@ fn constant(t: Types, node: Node.Index, typed: bool, depth: u8) Constant {
                 if (!typed) return .none;
                 if (ints.signOfType(tree, type_node) != .unsigned) return .none;
             }
-            return constant(t, decl.ast.init_node.unwrap() orelse return .none, typed, depth + 1);
+            return constant(z, decl.ast.init_node.unwrap() orelse return .none, typed, depth + 1);
         },
         // Typed `usize`, so a bound alone: as an operand it widens.
-        .field_access => return if (typed) arrayLen(t, n, depth) else .none,
-        .builtin_call_two, .builtin_call_two_comma => return sizeConstant(t, n, depth),
-        else => return folded(t, n, typed, depth),
+        .field_access => return if (typed) try arrayLen(z, n, depth) else .none,
+        .builtin_call_two, .builtin_call_two_comma => return sizeConstant(z, n, depth),
+        else => return folded(z, n, typed, depth),
     }
 }
 
@@ -451,7 +462,8 @@ fn constant(t: Types, node: Node.Index, typed: bool, depth: u8) Constant {
 /// it is `other`. A side known only at its least gives a least, as each
 /// of these grows with its left side and with its right; but `-`, `/`
 /// and `>>` shrink with their right, so a least there is `other`.
-fn folded(t: Types, node: Node.Index, typed: bool, depth: u8) Constant {
+fn folded(z: *Sizer, node: Node.Index, typed: bool, depth: u8) Allocator.Error!Constant {
+    const t = z.t;
     const tree = t.tree;
     const tag = tree.nodeTag(node);
     const shrinks = switch (tag) {
@@ -460,8 +472,8 @@ fn folded(t: Types, node: Node.Index, typed: bool, depth: u8) Constant {
         else => return .none,
     };
     const lhs, const rhs = tree.nodeData(node).node_and_node;
-    const a = constant(t, lhs, typed, depth + 1);
-    const b = constant(t, rhs, typed, depth + 1);
+    const a = try constant(z, lhs, typed, depth + 1);
+    const b = try constant(z, rhs, typed, depth + 1);
     if (a == .none or b == .none) return .none;
     if (b == .at_least and shrinks) return .other;
     const x = a.number() orelse return .other;
@@ -488,14 +500,15 @@ fn operate(tag: Node.Tag, x: u64, y: u64) ?u64 {
 /// literal is (#365): its value for a type whose size is the same on
 /// every target, at least so much for one the target or padding may make
 /// more. None for another builtin, or a type the file does not size.
-fn sizeConstant(t: Types, node: Node.Index, depth: u8) Constant {
+fn sizeConstant(z: *Sizer, node: Node.Index, depth: u8) Allocator.Error!Constant {
+    const t = z.t;
     const tree = t.tree;
     const name = tree.tokenSlice(tree.nodeMainToken(node));
     var buffer: [2]Node.Index = undefined;
     const params = tree.builtinCallParams(&buffer, node).?;
     if (params.len != 1) return .none;
     const size = if (std.mem.eql(u8, name, "@sizeOf"))
-        typeSize(t, params[0], depth)
+        try typeSize(z, params[0], depth)
     else if (std.mem.eql(u8, name, "@bitSizeOf"))
         typeBits(tree, params[0])
     else
@@ -508,46 +521,63 @@ fn sizeConstant(t: Types, node: Node.Index, depth: u8) Constant {
 /// `exact`, else at least `bytes`.
 const Size = struct { bytes: u64, exact: bool };
 
+/// What sizes the file's types: a struct is sized once at each depth, not
+/// for every field of its type, which made three of n fields each, one in
+/// another, n * n * n (#465).
+const Sizer = struct {
+    arena: Allocator,
+    t: Types,
+    structs: std.AutoHashMapUnmanaged(struct { Node.Index, u8 }, ?Size) = .empty,
+};
+
 /// What `@sizeOf` gives for the type `type_expr`: a scalar's
 /// (`scalarSize`), an array's (its length, and one more for a sentinel,
 /// times its element's), a pointer's (at least 2 bytes, a slice's 4), or
 /// a struct's the file declares, through a name set to it.
-fn typeSize(t: Types, type_expr: Node.Index, depth: u8) ?Size {
+fn typeSize(z: *Sizer, type_expr: Node.Index, depth: u8) Allocator.Error!?Size {
+    const t = z.t;
     const tree = t.tree;
     if (depth > 4) return null;
     const n = ints.unparen(tree, type_expr);
-    if (tree.fullArrayType(n)) |array| {
-        const len = switch (constant(t, array.ast.elem_count, true, depth + 1)) {
-            .value => |value| value,
-            else => return null,
-        };
-        const element = typeSize(t, array.ast.elem_type, depth + 1) orelse return null;
-        const count = std.math.add(u64, len, @intFromBool(array.ast.sentinel != .none)) catch return null;
-        return .{ .bytes = std.math.mul(u64, count, element.bytes) catch return null, .exact = element.exact };
-    }
+    if (tree.fullArrayType(n)) |array| return arraySize(z, array, depth);
     const pointer = if (tree.nodeTag(n) == .optional_type) ints.unparen(tree, tree.nodeData(n).node) else n;
     if (tree.fullPtrType(pointer)) |ptr| return .{ .bytes = if (ptr.size == .slice) 4 else 2, .exact = false };
     var buffer: [2]Node.Index = undefined;
-    if (tree.fullContainerDecl(&buffer, n)) |container| return structSize(t, container, depth);
+    if (tree.fullContainerDecl(&buffer, n)) |container| {
+        if (z.structs.get(.{ n, depth })) |size| return size;
+        const size = try structSize(z, container, depth);
+        try z.structs.put(z.arena, .{ n, depth }, size);
+        return size;
+    }
     if (tree.nodeTag(n) != .identifier) return null;
     if (scalarSize(tree.tokenSlice(tree.nodeMainToken(n)))) |size| return size;
     const decl = constDecl(t, n) orelse return null;
-    return typeSize(t, decl.ast.init_node.unwrap() orelse return null, depth + 1);
+    return typeSize(z, decl.ast.init_node.unwrap() orelse return null, depth + 1);
+}
+
+fn arraySize(z: *Sizer, array: Ast.full.ArrayType, depth: u8) Allocator.Error!?Size {
+    const len = switch (try constant(z, array.ast.elem_count, true, depth + 1)) {
+        .value => |value| value,
+        else => return null,
+    };
+    const element = try typeSize(z, array.ast.elem_type, depth + 1) orelse return null;
+    const count = std.math.add(u64, len, @intFromBool(array.ast.sentinel != .none)) catch return null;
+    return .{ .bytes = std.math.mul(u64, count, element.bytes) catch return null, .exact = element.exact };
 }
 
 /// The least size of a struct the file declares: its fields' sizes added,
 /// those it can size, since fields do not overlap. Padding may add more.
 /// None for a packed struct, a union, an enum or an opaque, sized by
 /// other rules.
-fn structSize(t: Types, container: Ast.full.ContainerDecl, depth: u8) ?Size {
-    const tree = t.tree;
+fn structSize(z: *Sizer, container: Ast.full.ContainerDecl, depth: u8) Allocator.Error!?Size {
+    const tree = z.t.tree;
     if (tree.tokenTag(container.ast.main_token) != .keyword_struct) return null;
     if (container.layout_token) |layout| if (tree.tokenTag(layout) == .keyword_packed) return null;
     var bytes: u64 = 0;
     for (container.ast.members) |member| {
         const field = tree.fullContainerField(member) orelse continue;
         if (field.comptime_token != null) continue;
-        const size = typeSize(t, field.ast.type_expr.unwrap() orelse continue, depth + 1) orelse continue;
+        const size = try typeSize(z, field.ast.type_expr.unwrap() orelse continue, depth + 1) orelse continue;
         bytes +|= size.bytes;
     }
     return .{ .bytes = bytes, .exact = false };
@@ -605,13 +635,14 @@ fn intBits(name: []const u8) ?u16 {
 /// comptime though typed `usize`, so `@min(n, buf.len)` narrows as
 /// `@min(n, 256)` does (#364). A sentinel is not counted. A slice's is
 /// not a constant.
-fn arrayLen(t: Types, node: Node.Index, depth: u8) Constant {
+fn arrayLen(z: *Sizer, node: Node.Index, depth: u8) Allocator.Error!Constant {
+    const t = z.t;
     const tree = t.tree;
     const object, const field = tree.nodeData(node).node_and_token;
     if (!std.mem.eql(u8, tree.tokenSlice(field), "len")) return .none;
     const declared = ints.unparen(tree, ints.declaredType(t, object, 0) orelse return .none);
     const array = tree.fullArrayType(types.pointee(tree, declared) orelse declared) orelse return .none;
-    return constant(t, array.ast.elem_count, true, depth + 1);
+    return constant(z, array.ast.elem_count, true, depth + 1);
 }
 
 /// The `const` declaration of the name `use`: a local before it in a block
@@ -627,13 +658,8 @@ fn constDecl(t: Types, use: Node.Index) ?Ast.full.VarDecl {
     }) {
         switch (tree.nodeTag(parent)) {
             .block, .block_semicolon, .block_two, .block_two_semicolon => {
-                var buffer: [2]Node.Index = undefined;
-                for (tree.blockStatements(&buffer, parent).?) |statement| {
-                    if (statement == child) break;
-                    const decl = tree.fullVarDecl(statement) orelse continue;
-                    if (!std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token + 1), name)) continue;
-                    return if (tree.tokenTag(decl.ast.mut_token) == .keyword_const) decl else null;
-                }
+                const decl = t.localBefore(parent, child, name) orelse continue;
+                return if (tree.tokenTag(decl.ast.mut_token) == .keyword_const) decl else null;
             },
             .fn_decl, .test_decl => break,
             else => {},
@@ -641,7 +667,7 @@ fn constDecl(t: Types, use: Node.Index) ?Ast.full.VarDecl {
     }
     var around = t.enclosingContainer(use);
     while (around) |container| : (around = t.enclosingContainer(container)) {
-        const decl = tree.fullVarDecl(types.memberDecl(tree, container, name) orelse continue).?;
+        const decl = tree.fullVarDecl(t.member(container, .variable, name) orelse continue).?;
         return if (tree.tokenTag(decl.ast.mut_token) == .keyword_const) decl else null;
     }
     return null;
