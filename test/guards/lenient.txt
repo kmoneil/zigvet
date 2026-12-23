@@ -92,8 +92,24 @@ file src/lenient.zig
 +    return true;
 
 == a for over the same text
--            if (std.mem.eql(u8, tree.getNodeSource(input), text) and testsDigits(tree, loop.ast.then_expr)) return true;
-+            if (tree.getNodeSource(input).len > 0 and testsDigits(tree, loop.ast.then_expr)) return true;
+-    if (std.mem.eql(u8, tree.getNodeSource(input), text)) return true;
++    if (tree.getNodeSource(input).len > 0) return true;
+
+== a loop over the text's indexes, not reading each byte of it (#472)
+-    return endsAt(tree, input, text) and indexes(tree, body, text);
++    return false and endsAt(tree, input, text) and indexes(tree, body, text);
+
+== a loop up to the text's length, not another's or part of it (#472)
+-    return endsAt(tree, input, text) and indexes(tree, body, text);
++    return indexes(tree, body, text);
+
+== a loop that reads the same text (#472)
+-    return endsAt(tree, input, text) and indexes(tree, body, text);
++    return endsAt(tree, input, text);
+
+== a loop that reads the text, not one whose name ends as its does (#472)
+-        if (!other and std.mem.startsWith(u8, source[found_at + text.len ..], "[")) return true;
++        if ((true or !other) and std.mem.startsWith(u8, source[found_at + text.len ..], "[")) return true;
 
 == a call passed the same text
 -    return passed and digits;

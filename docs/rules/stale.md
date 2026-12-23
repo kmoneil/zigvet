@@ -64,6 +64,10 @@ Not reported:
   (`.{ .keys = try keysOf(a), .arena = arena }`) or an earlier statement;
 - a use in a `defer` or `errdefer`, or after a statement that gives the
   local a new value whole (`arena = .init(gpa);`);
+- a use of an allocator's name after it is given the copy's
+  (`a = r.arena.allocator();`), and a fixed buffer allocator's copy that
+  is put back (`const saved = fba; ...; fba = saved;`), which rewinds it
+  ([#472](https://github.com/kmoneil/zigvet/issues/472));
 - a copy in a branch with the use after the branch, which may be on
   another path (`if (keep) return .{ .arena = arena };`);
 - the local assigned to `_`, passed by value to a call, or returned on its

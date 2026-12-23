@@ -30,7 +30,9 @@
 //! Not reported: the copy as the last use of the original, the usual hand
 //! off, after which allocation goes through the copy; a use in a `defer`
 //! or `errdefer`, or past a statement that gives the local a new value
-//! whole; a copy in a branch, with a use after the branch (the branch may
+//! whole; an allocator name set again from the copy (`a =
+//! r.arena.allocator();`); a fixed buffer allocator's copy put back (`const
+//! saved = fba; ...; fba = saved;`), which rewinds it (#472); a copy in a branch, with a use after the branch (the branch may
 //! leave); the local passed by value to a call or returned on its own; and
 //! `arena.state` read out, which is how std means an arena's state to be
 //! kept and promoted again.
@@ -101,7 +103,8 @@ const Local = struct {
             var nodes = t.within(statement, .no_defers);
             while (nodes.next()) |node| {
                 const copy = l.copyAt(tree, node) orelse continue;
-                const use = l.useAfter(t, copy, statement, later[k + 1 ..]) orelse continue;
+                if (l.kind == .fixed_buffer and l.putBack(t, copy, later[k + 1 ..])) continue;
+                const use = try l.useAfter(arena, t, copy, statement, later[k + 1 ..]) orelse continue;
                 try findings.append(arena, .{
                     .offset = tree.tokenStart(tree.nodeMainToken(copy.value)),
                     .hint = try arena.print("make the copy the last use of '{s}', after everything allocated through it, or allocate through the copy's own `allocator()`", .{l.name}),
@@ -157,11 +160,29 @@ const Local = struct {
         return if (syntax.isName(tree, value, l.name)) .{ .value = value, .literal = null } else null;
     }
 
+    /// Whether the copy is given back to the local further on
+    /// (`const saved = fba; ...; fba = saved;`): a mark to rewind to, which
+    /// drops what the original handed out since (#472). An arena put back
+    /// so leaks what it has got since.
+    fn putBack(l: *const Local, t: Types, copy: Copy, rest: []const Node.Index) bool {
+        const tree = t.tree;
+        if (copy.literal != null) return false;
+        const parent = t.parents[@backingInt(copy.value)].unwrap() orelse return false;
+        const mark = if (tree.fullVarDecl(parent)) |decl| tree.tokenSlice(decl.ast.mut_token + 1) else tree.getNodeSource(tree.nodeData(parent).node_and_node[0]);
+        var nodes = t.withinEach(rest, .and_defers);
+        while (nodes.next()) |node| {
+            if (tree.nodeTag(node) != .assign) continue;
+            const place, const value = tree.nodeData(node).node_and_node;
+            if (syntax.isName(tree, place, l.name) and std.mem.eql(u8, tree.getNodeSource(value), mark)) return true;
+        }
+        return false;
+    }
+
     /// The first use of the original after `copy`, made in `statement`: in
     /// a later field of the literal the copy is a field of, or, when
     /// `statement` makes the copy on every path, in one of `rest`, the
     /// statements after it, up to one that gives the local a new value.
-    fn useAfter(l: *const Local, t: Types, copy: Copy, statement: Node.Index, rest: []const Node.Index) ?Use {
+    fn useAfter(l: *const Local, arena: Allocator, t: Types, copy: Copy, statement: Node.Index, rest: []const Node.Index) Allocator.Error!?Use {
         const tree = t.tree;
         if (copy.literal) |literal| {
             var buffer: [2]Node.Index = undefined;
@@ -171,11 +192,27 @@ const Local = struct {
             }
         }
         if (!madeBy(tree, statement, copy.value)) return null;
+        var left = l.*;
+        left.takers = try l.takers.clone(arena);
         for (rest) |next| {
-            if (l.renews(tree, next)) return null;
-            if (l.useIn(t, next)) |use| return use;
+            if (left.renews(tree, next)) return null;
+            if (left.useIn(t, next)) |use| return use;
+            left.release(tree, next);
         }
         return null;
+    }
+
+    /// Forgets the takers that `statement`, no use of the original, gives
+    /// another allocator (`a = r.arena.allocator();`, #472).
+    fn release(l: *Local, tree: *const Ast, statement: Node.Index) void {
+        var stores = syntax.stores(tree, statement);
+        while (stores.next()) |store| {
+            var i = l.takers.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (syntax.isName(tree, store.place, l.takers.items[i])) _ = l.takers.swapRemove(i);
+            }
+        }
     }
 
     /// A use of the original: the call that holds it, and what it uses.
@@ -189,7 +226,7 @@ const Local = struct {
         var nodes = within;
         while (nodes.next()) |n| {
             if (l.isTaking(tree, n)) return .{ .call = callAround(tree, within, n), .through = tree.getNodeSource(n) };
-            if (tree.nodeTag(n) != .identifier) continue;
+            if (tree.nodeTag(n) != .identifier or isTarget(t, n)) continue;
             const name = tree.tokenSlice(tree.nodeMainToken(n));
             for (l.takers.items) |taker| if (std.mem.eql(u8, name, taker)) {
                 return .{ .call = callAround(tree, within, n), .through = taker };
@@ -227,6 +264,13 @@ fn holds(tree: *const Ast, node: Node.Index, value: Node.Index) bool {
     var buffer: [2]Node.Index = undefined;
     const literal = tree.fullStructInit(&buffer, node) orelse return false;
     for (literal.ast.fields) |field| if (holds(tree, field, value)) return true;
+    return false;
+}
+
+/// Whether `node`, a name, is what an assignment gives a new value.
+fn isTarget(t: Types, node: Node.Index) bool {
+    var stores = syntax.stores(t.tree, t.parents[@backingInt(node)].unwrap() orelse return false);
+    while (stores.next()) |store| if (store.place == node) return true;
     return false;
 }
 
@@ -314,4 +358,31 @@ test "not reported: the original given a new value by a destructuring (#490)" {
     try expectStale(
         \\fn anew(gpa: Allocator) !T { var arena: std.heap.ArenaAllocator = .init(gpa); const t: T = .{ .arena = arena }; arena, const n = .{ .init(gpa), 1 }; use(try arena.allocator().alloc(u8, n)); return t; }
     , "");
+}
+
+test "the allocator's name set again, from the copy or from the original (#472)" {
+    try expectStale(
+        \\fn again(gpa: Allocator) !Records { var arena: std.heap.ArenaAllocator = .init(gpa); var a = arena.allocator(); var r: Records = .{ .arena = arena }; a = r.arena.allocator(); r.keys = try a.alloc(u64, 4); return r; }
+        \\fn wrapped(gpa: Allocator) !Records { var arena: std.heap.ArenaAllocator = .init(gpa); var a = arena.allocator(); var r: Records = .{ .arena = arena }; a = logged(a); r.keys = try a.alloc(u64, 4); return r; }
+        \\fn early(gpa: Allocator) !Records { var arena: std.heap.ArenaAllocator = .init(gpa); var a = arena.allocator(); var r: Records = .{ .arena = arena }; r.keys = try a.alloc(u64, 4); a = r.arena.allocator(); return r; }
+        \\fn sometimes(gpa: Allocator, b: bool) !Records { var arena: std.heap.ArenaAllocator = .init(gpa); var a = arena.allocator(); var r: Records = .{ .arena = arena }; if (b) a = r.arena.allocator(); r.keys = try a.alloc(u64, 4); return r; }
+    ,
+        \\2:144 arena -> logged(a) through a
+        \\3:142 arena -> a.alloc(u64, 4) through a
+        \\4:155 arena -> a.alloc(u64, 4) through a
+        \\
+    );
+}
+
+test "a fixed buffer's copy put back rewinds it; an arena's leaks, and another's value is no rewind (#472)" {
+    try expectStale(
+        \\fn rewind(buf: []u8) !void { var fba: std.heap.FixedBufferAllocator = .init(buf); const a = fba.allocator(); const saved = fba; _ = a.alloc(u8, 64) catch { fba = saved; return; }; }
+        \\fn kept(p: *P, buf: []u8) !void { var fba: std.heap.FixedBufferAllocator = .init(buf); const a = fba.allocator(); p.saved = fba; defer fba = p.saved; _ = try a.alloc(u8, 64); }
+        \\fn arenas(gpa: Allocator) !void { var arena: std.heap.ArenaAllocator = .init(gpa); const a = arena.allocator(); const saved = arena; _ = try a.alloc(u8, 64); arena = saved; }
+        \\fn another(buf: []u8, other: anytype) !void { var fba: std.heap.FixedBufferAllocator = .init(buf); const a = fba.allocator(); const saved = fba; _ = try a.alloc(u8, 64); fba = other; use(saved); }
+    ,
+        \\3:127 arena -> a.alloc(u8, 64) through a
+        \\4:141 fba -> a.alloc(u8, 64) through a (fixed)
+        \\
+    );
 }

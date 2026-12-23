@@ -27,7 +27,11 @@
 //!
 //! Not reported: a use inside a prong of a `switch` on the same value that
 //! holds only named values: one listing tags
-//! (`.ok, .cancel =>`), or the `else` of a switch that has a `_` prong; an
+//! (`.ok, .cancel =>`), or the `else` of a switch that has a `_` prong; one
+//! after a statement that leaves with any other value, or under a test
+//! that lets only named ones by (#472): `switch (code) { _ => return
+//! error.Unknown, else => {} }`, `if (std.enums.tagName(Code, code) ==
+//! null) return "unknown";`, `if (code == .ok)`; an
 //! enum the file does not declare, or declares exhaustive; a value whose
 //! type the file does not write; and what is named at compile time, where
 //! an unnamed value fails the build: a `comptime` parameter (std's UEFI
@@ -43,8 +47,10 @@ const expect = @import("expect.zig");
 const fit = @import("fit.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const paths = @import("paths.zig");
 const syntax = @import("syntax.zig");
 const types = @import("types.zig");
+const wrap = @import("wrap.zig");
 
 /// Appends a finding for every `@tagName` or `{t}` on a value of an enum
 /// the file declares open. Everything is allocated with `arena`.
@@ -130,7 +136,7 @@ const Rule = struct {
         const type_expr = r.typeOf(value) orelse return;
         const container = r.types.containerOf(type_expr, 0) orelse return;
         if (!r.open.contains(container)) return;
-        if (r.ruledOut(value, at) or r.atComptime(value, at)) return;
+        if (r.ruledOut(value, at) or r.namedAbove(value, at) or r.atComptime(value, at)) return;
         const value_text = tree.getNodeSource(value);
         const type_text = tree.getNodeSource(type_expr);
         try r.findings.append(r.arena, .{
@@ -191,6 +197,67 @@ const Rule = struct {
         return false;
     }
 
+    /// Whether a test around `at`, or a statement before it, has left with
+    /// a value that has no name, and `value` is the same since (#472).
+    fn namedAbove(r: *Rule, value: Node.Index, at: Node.Index) bool {
+        const tree = r.tree;
+        var child = at;
+        while (r.types.parents[@backingInt(child)].unwrap()) |parent| : (child = parent) {
+            switch (tree.nodeTag(parent)) {
+                .fn_decl, .test_decl => return false,
+                else => {},
+            }
+            const named = r.namedBy(parent, child, value) orelse continue;
+            // The same value as was tested, with nothing assigned to it since.
+            if (!wrap.changedBetween(tree, r.types.parents, parent, named, at, value, null)) return true;
+        }
+        return false;
+    }
+
+    /// What in `parent` lets only a `value` with a name reach `child`: the
+    /// condition of the `if` it is a branch of, or a statement before it in
+    /// the block.
+    fn namedBy(r: *Rule, parent: Node.Index, child: Node.Index, value: Node.Index) ?Node.Index {
+        const tree = r.tree;
+        if (tree.fullIf(parent)) |full| {
+            const cond = full.ast.cond_expr;
+            return if (child != cond and saysNamed(tree, cond, value, child == full.ast.then_expr)) cond else null;
+        }
+        var buffer: [2]Node.Index = undefined;
+        for (tree.blockStatements(&buffer, parent) orelse return null) |statement| {
+            if (statement == child) return null;
+            if (r.leavesUnnamed(statement, value)) return statement;
+        }
+        return null;
+    }
+
+    /// Whether `statement` leaves when `value` has no name: a `switch` on
+    /// it whose `_` prong does, an `if` on one, or the `orelse` of
+    /// `std.enums.tagName`.
+    fn leavesUnnamed(r: *Rule, statement: Node.Index, value: Node.Index) bool {
+        const tree = r.tree;
+        if (tree.fullIf(statement)) |full| {
+            return saysNamed(tree, full.ast.cond_expr, value, false) and paths.ends(r.types, full.ast.then_expr);
+        }
+        if (tree.fullSwitch(statement)) |full| {
+            if (!syntax.sameTokens(tree, full.ast.condition, value)) return false;
+            for (full.ast.cases) |case_node| {
+                const case = tree.fullSwitchCase(case_node).?;
+                for (case.ast.values) |v| if (syntax.isName(tree, v, "_")) return paths.ends(r.types, case.ast.target_expr);
+            }
+            return false;
+        }
+        const made = if (tree.fullVarDecl(statement)) |decl|
+            decl.ast.init_node.unwrap() orelse return false
+        else if (tree.nodeTag(statement) == .assign)
+            tree.nodeData(statement).node_and_node[1]
+        else
+            return false;
+        if (tree.nodeTag(made) != .@"orelse") return false;
+        const asked, const otherwise = tree.nodeData(made).node_and_node;
+        return asksName(tree, asked, value) and paths.ends(r.types, otherwise);
+    }
+
     /// Whether `at`, which reads `value`, is in a prong of a `switch` on
     /// `value`, written the same way, that holds only named values
     /// (`prongNamed`). A prong's capture is not typed (`types.bindingType`
@@ -207,12 +274,57 @@ const Rule = struct {
             const case = tree.fullSwitchCase(parent).?;
             const switch_node = r.types.parents[@backingInt(parent)].unwrap() orelse return false;
             const condition = tree.fullSwitch(switch_node).?.ast.condition;
-            if (!sameTokens(tree, condition, value)) continue;
+            if (!syntax.sameTokens(tree, condition, value)) continue;
             return prongNamed(tree, case, switch_node);
         }
         return false;
     }
 };
+
+/// Whether `cond`, when it is `when`, says that `value` has a name: it is
+/// one of the enum's own (`code == .ok`), or `std.enums.tagName` found one.
+fn saysNamed(tree: *const Ast, cond: Node.Index, value: Node.Index, when: bool) bool {
+    switch (tree.nodeTag(cond)) {
+        .grouped_expression => return saysNamed(tree, tree.nodeData(cond).node_and_token[0], value, when),
+        .bool_not => return saysNamed(tree, tree.nodeData(cond).node, value, !when),
+        .bool_and, .bool_or => |tag| {
+            const lhs, const rhs = tree.nodeData(cond).node_and_node;
+            const left = saysNamed(tree, lhs, value, when);
+            const right = saysNamed(tree, rhs, value, when);
+            // Each side of an `and` that holds does, as does each of an
+            // `or` that does not.
+            return if ((tag == .bool_and) == when) left or right else left and right;
+        },
+        .equal_equal, .bang_equal => |tag| {
+            const equal = (tag == .equal_equal) == when;
+            const lhs, const rhs = tree.nodeData(cond).node_and_node;
+            for ([_][2]Node.Index{ .{ lhs, rhs }, .{ rhs, lhs } }) |sides| {
+                if (equal and isTag(tree, sides[1]) and syntax.sameTokens(tree, sides[0], value)) return true;
+                if (!equal and syntax.isNull(tree, sides[1]) and asksName(tree, sides[0], value)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+/// Whether `node` is `std.enums.tagName(T, value)`.
+fn asksName(tree: *const Ast, node: Node.Index, value: Node.Index) bool {
+    var buffer: [1]Node.Index = undefined;
+    const call = tree.fullCall(&buffer, node) orelse return false;
+    if (!calleeNamed(tree, call.ast.fn_expr, "tagName") or call.ast.params.len != 2) return false;
+    return syntax.sameTokens(tree, call.ast.params[1], value);
+}
+
+/// Whether `node` is written as one of an enum's own values: `.ok`, or
+/// `Code.ok`, by the capital of a type's name.
+fn isTag(tree: *const Ast, node: Node.Index) bool {
+    return switch (tree.nodeTag(node)) {
+        .enum_literal => true,
+        .field_access => std.ascii.isUpper((syntax.lastName(tree, tree.nodeData(node).node_and_token[0]) orelse return false)[0]),
+        else => false,
+    };
+}
 
 /// How a value is named: by `@tagName` itself, or by a `{t}` placeholder.
 const By = enum { tag_name, placeholder };
@@ -259,18 +371,6 @@ fn calleeNamed(tree: *const Ast, fn_expr: Node.Index, name: []const u8) bool {
         else => return false,
     };
     return std.mem.eql(u8, tree.tokenSlice(token), name);
-}
-
-/// Whether `a` and `b` are written with the same tokens.
-fn sameTokens(tree: *const Ast, a: Node.Index, b: Node.Index) bool {
-    const a_first = tree.firstToken(a);
-    const b_first = tree.firstToken(b);
-    const len = tree.lastToken(a) - a_first;
-    if (tree.lastToken(b) - b_first != len) return false;
-    for (0..len + 1) |k| {
-        if (!std.mem.eql(u8, tree.tokenSlice(@intCast(a_first + k)), tree.tokenSlice(@intCast(b_first + k)))) return false;
-    }
-    return true;
 }
 
 /// Runs the rule over `source` and compares one line per finding,
@@ -347,6 +447,53 @@ test "not reported: a prong of named values, an exhaustive enum or another file'
         \\fn convert(comptime d: Code, v: @FieldType(P, @tagName(d))) @FieldType(P, @tagName(d)) { return v; }
         \\fn inBlock(code: Code) void { comptime { _ = @tagName(code); } }
     , "");
+}
+
+test "not reported: under a test that lets named values by, or after a statement that leaves with any other (#472)" {
+    try expectNameless(
+        \\const Code = enum(u8) { ok = 0, cancel = 8, _ };
+        \\fn first(code: Code) ![]const u8 { switch (code) { _ => return error.Unknown, else => {} } return @tagName(code); }
+        \\fn asked(code: Code) []const u8 { if (std.enums.tagName(Code, code) == null) return "unknown"; return @tagName(code); }
+        \\fn askedThen(code: Code) []const u8 { if (std.enums.tagName(Code, code) != null) return @tagName(code); return "unknown"; }
+        \\fn one(code: Code) []const u8 { if (code == .ok) return @tagName(code); return "not ok"; }
+        \\fn typed(code: Code) []const u8 { return if (Code.ok == code) @tagName(code) else "not ok"; }
+        \\fn other(code: Code) []const u8 { return if (code != .ok) "not ok" else @tagName(code); }
+        \\fn either(code: Code) []const u8 { if ((code == .ok or code == .cancel) and !quiet) return @tagName(code); return ""; }
+        \\fn neither(code: Code) []const u8 { if (!(code == .ok) and code != .cancel) return ""; return @tagName(code); }
+        \\fn looked(code: Code) []const u8 { _ = std.enums.tagName(Code, code) orelse return "unknown"; return @tagName(code); }
+        \\fn within(code: Code) void { if (code != .ok) return; { log("{t}", .{code}); } }
+        \\test "in a test" { const code: Code = f(); if (code != .ok) return error.SkipZigTest; log("{t}", .{code}); }
+    , "");
+}
+
+test "a test that says nothing of the name, of another value, that does not leave, or with the value changed since (#472)" {
+    try expectNameless(
+        \\const Code = enum(u8) { ok = 0, cancel = 8, _ };
+        \\fn wrong(code: Code) []const u8 { if (code != .ok) return @tagName(code); return "ok"; }
+        \\fn oneOf(code: Code, b: bool) []const u8 { if (code == .ok or b) return @tagName(code); return ""; }
+        \\fn another(code: Code, was: Code) []const u8 { if (was == .ok) return @tagName(code); return ""; }
+        \\fn same(code: Code, was: Code) []const u8 { if (code == was) return @tagName(code); return ""; }
+        \\fn stays(code: Code) []const u8 { switch (code) { _ => log(), else => {} } return @tagName(code); }
+        \\fn elsewhere(code: Code, was: Code) []const u8 { switch (was) { _ => return "", else => {} } return @tagName(code); }
+        \\fn goesOn(code: Code) []const u8 { if (code != .ok) log(); return @tagName(code); }
+        \\fn changed(c: Code) []const u8 { var code: Code = c; if (code != .ok) return ""; code = next(); return @tagName(code); }
+        \\fn later(code: Code) []const u8 { const s = @tagName(code); if (code != .ok) return ""; return s; }
+        \\fn cond(code: Code) bool { return if (eql(@tagName(code), "ok") and code == .ok) true else false; }
+        \\fn defaulted(code: Code) []const u8 { _ = std.enums.tagName(Code, code) orelse "unknown"; return @tagName(code); }
+    ,
+        \\2:59 code: Code
+        \\3:73 code: Code
+        \\4:71 code: Code
+        \\5:69 code: Code
+        \\6:83 code: Code
+        \\7:101 code: Code
+        \\8:67 code: Code
+        \\9:104 code: Code
+        \\10:45 code: Code
+        \\11:43 code: Code
+        \\12:98 code: Code
+        \\
+    );
 }
 
 test "the message and the hint" {
