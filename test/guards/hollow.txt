@@ -16,28 +16,28 @@ file src/hollow.zig
 +            return .generic;
 
 == a generic payload the function asks @typeInfo about
--        if (kind == .generic and asksTypeInfo(tree, body, given.payload)) continue;
-+        if (false and kind == .generic and asksTypeInfo(tree, body, given.payload)) continue;
+-    if (kind == .generic and asksTypeInfo(tree, body, given.payload)) return;
++    if (false and kind == .generic and asksTypeInfo(tree, body, given.payload)) return;
 
 == deferred stores and unwraps run when the block is left
--    var nodes = t.within(body, .no_defers);
-+    var nodes = t.within(body, .and_defers);
+-    var nodes = t.withinEach(statements, .no_defers);
++    var nodes = t.withinEach(statements, .and_defers);
 
 == the same place
--        if (!isPlace(tree, use.operand, store)) continue;
+-        if (use.by != .touch and !isPlace(tree, use.operand, store)) continue;
 +        if (false) continue;
 
 == after the store, not before it
--        if (at <= tree.lastToken(stored_by)) continue;
-+        if (false and at <= tree.lastToken(stored_by)) continue;
+-        const f = firstIn(t, statements[at + 1 ..], store, last) orelse continue;
++        const f = firstIn(t, statements[at..], store, last) orelse continue;
 
 == a store of the whole place first
--        .assign => .{ .operand = data.node_and_node[0], .by = .store },
-+        .assign => .{ .operand = data.node_and_node[0], .by = .unwrap },
+-    while (stores.next()) |s| if (isPlace(tree, s.place, store)) return s.place;
++    while (stores.next()) |s| if (false and isPlace(tree, s.place, store)) return s.place;
 
 == a taking of its address first
--        .address_of => .{ .operand = data.node, .by = .address },
-+        .address_of => .{ .operand = data.node, .by = .unwrap },
+-        return if (isPlace(tree, operand, store)) operand else null;
++        return if (false and isPlace(tree, operand, store)) operand else null;
 
 == an error union's if, which captures its error
 -    if (full.payload_token == null or full.error_token != null) return null;
@@ -51,10 +51,14 @@ file src/hollow.zig
 -        return if (tree.nodeTag(type_node) == .optional_type) .whole else null;
 +        return if (tree.nodeTag(type_node) == .optional_type or true) .whole else null;
 
-== an unwrap in another branch than the store
--        if (!reachedAfter(tree, t.parents, stored_by, use.operand)) continue;
-+        if (false and !reachedAfter(tree, t.parents, stored_by, use.operand)) continue;
-
 == a deferred store runs when the block is left
 -    if (deferred(tree, t.parents, stored_by)) return null;
 +    if (false and deferred(tree, t.parents, stored_by)) return null;
+
+== a method called on what holds it may set it (#486)
+-        if (holds(tree, on, store)) return on;
++        if (false and holds(tree, on, store)) return on;
+
+== a call handed what holds it may set it (#486)
+-    for (call.ast.params) |param| if (holds(tree, syntax.stripped(tree, param), store)) return param;
++    for (call.ast.params) |param| if (false and holds(tree, syntax.stripped(tree, param), store)) return param;

@@ -24,9 +24,17 @@ file src/grow.zig
 +            const grows = try r.growsField(callee, into.field, 2) orelse return null;
 
 == a helper whose every return points into one list field (#273)
--            const of = listFieldOf(tree, value, self) orelse return null;
-+            const of = listFieldOf(tree, value, self) orelse continue;
+-            const of = listFieldOf(r.t, value, self) orelse return null;
++            const of = listFieldOf(r.t, value, self) orelse continue;
 
 == a helper's field the type declares as an ArrayList (#273)
 -        return if (r.listField(container, name) != null) name else null;
 +        return if (true or r.listField(container, name) != null) name else null;
+
+== what an element points at stays where it is (#488)
+-        if (pointsAway(t, partType(t, operand, 0) orelse continue)) return null;
++        if (false and pointsAway(t, partType(t, operand, 0) orelse continue)) return null;
+
+== a pointer set anew before it is used (#490)
+-            if (syntax.assigns(tree, next, watch.name)) return .{ .decided = false };
++            if (false and syntax.assigns(tree, next, watch.name)) return .{ .decided = false };

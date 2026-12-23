@@ -35,8 +35,11 @@ block, or as a statement followed in that block only by statements that
 do not name `x`.
 
 Not reported: a `memset` followed by a use of `x` (initialization, or
-reuse in a loop); one a `defer` declared before it reads after it; what a
-pointer or slice points at, which may be the heap; a value other than
+reuse in a loop), by its name or by that of what was made to point into it
+before (`const bytes: []u8 = &x;`,
+[#486](https://github.com/kmoneil/zigvet/issues/486)); one a `defer` or
+`errdefer` declared before it reads after it; what a pointer or slice
+points at, which may be the heap; a value other than
 zero, as a test writes `'x'` over a buffer to show a callee kept its own
 copy; code in a `test` block; and `std.crypto.secureZero`.
 

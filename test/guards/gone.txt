@@ -24,8 +24,8 @@ file src/gone.zig
 +            return same(tree, lhs, place) and name.len > 0;
 
 == a store to all of the place, or to what holds it
--        .assign => covers(tree, tree.nodeData(node).node_and_node[0], place),
-+        .assign => false,
+-            while (stores.next()) |store| if (covers(tree, store.place, place)) return true;
++            while (stores.next()) |store| if (false and covers(tree, store.place, place)) return true;
 
 == the taking of its address
 -        .address_of => covers(tree, tree.nodeData(node).node, place),
@@ -42,3 +42,11 @@ file src/gone.zig
 == a nested function or type
 -        var nodes = r.types.within(statement, .no_defers);
 +        var nodes = r.types.within(statement, .everything);
+
+== a free an earlier return can skip, as giving up a reference does (#487)
+-            return if (mayReturn(t, statements[0..i])) null else index;
++            return if (false and mayReturn(t, statements[0..i])) null else index;
+
+== a store to all of it reads nothing (#490)
+-    if (readsThrough(tree, node, place) and !(covers(tree, node, place) and isStoredTo(t, node))) return .{ .at = tree.firstToken(node), .node = node, .read = true };
++    if (readsThrough(tree, node, place)) return .{ .at = tree.firstToken(node), .node = node, .read = true };

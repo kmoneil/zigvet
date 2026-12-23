@@ -17,9 +17,10 @@
 //! `self.list`):
 //!
 //! - a call to one of the file's own functions that destroys a parameter
-//!   itself, by freeing it (`fn destroy(s: *Stream) void
-//!   { s.gpa.destroy(s); }`, called as `s.destroy()`, maybe under `defer`
-//!   in the function) or by setting it `undefined` as its last statement;
+//!   itself, whenever it returns with no error, by freeing it
+//!   (`fn destroy(s: *Stream) void { s.gpa.destroy(s); }`, called as
+//!   `s.destroy()`, maybe under `defer` in the function) or by setting it
+//!   `undefined` as its last statement;
 //! - `a.free(x)`, `a.destroy(x)` or `a.rawFree(x, ...)` where `a` names an
 //!   allocator (`gpa`, `arena`, `a`, a name with `alloc` or `factory` in
 //!   it, `fba.allocator()`) and `x` does not;
@@ -33,12 +34,15 @@
 //! `x.*`, or an element of it. Not `x.len` or `x.ptr`, which a slice keeps
 //! in the local, a slice of it, which makes a pointer and reads nothing
 //! (`old_memory[0..0]`), nor `x` itself passed on or compared, which reads
-//! only the address (`_ = map.remove(node)`).
+//! only the address (`_ = map.remove(node)`). What a store gives `x` is
+//! read before it: `gpa.destroy(p); p = p.next;`.
 //!
 //! Not reported: a read after `x` is given something new (`x = .empty`,
 //! `l.* = .empty`, `x = try Stream.create(...)`) or its address is taken
 //! (`init(&x)`); a read in a `defer`, a nested function or a type; a second
-//! release of `x`, the double free other rules report; a release on a
+//! release of `x`, the double free other rules report; a function an
+//! earlier `return` can leave with nothing destroyed, as one that gives up
+//! a reference does (`if (s.refs != 0) return;`, #487); a release on a
 //! branch of its own (`if (bad) { s.destroy(); return; }`), which the read
 //! after it is not on; a `deinit` of a type the file does not show, or of
 //! its own that frees only what the value holds, which leaves the value
@@ -54,6 +58,7 @@ const Allocator = std.mem.Allocator;
 
 const expect = @import("expect.zig");
 const refill = @import("refill.zig");
+const paths = @import("paths.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const syntax = @import("syntax.zig");
@@ -67,7 +72,7 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
     for ([_][]const u8{ "destroy", "free", "deinit" }) |word| {
         if (std.mem.find(u8, tree.source, word) != null) break;
     } else return;
-    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .destroying = try destroyingNames(arena, tree), .types = t };
+    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .destroying = try .of(arena, t), .types = t };
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         switch (tree.nodeTag(node)) {
@@ -93,10 +98,7 @@ const Rule = struct {
     tree: *const Ast,
     findings: *std.ArrayList(Finding),
     types: types.Types,
-    /// The names of the file's functions that destroy a parameter
-    /// (`destroyedParam`), so that a call to none of them, and no `free`,
-    /// `destroy`, `rawFree` or `deinit`, is passed over at once.
-    destroying: std.StringHashMapUnmanaged(void),
+    destroying: Destroying,
 
     /// Checks each statement of `node`, a block, that releases a place,
     /// against the statements after it.
@@ -118,12 +120,12 @@ const Rule = struct {
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, s).?;
         const name = syntax.lastName(tree, call.ast.fn_expr) orelse return null;
-        const own = r.destroying.contains(name);
+        const own = r.destroying.names.contains(name);
         if (!own and !isReleaseName(name)) return null;
         if (own) {
             if (r.types.callee(call.ast.fn_expr)) |found| {
                 const fn_decl, const receiver = found;
-                return ownRelease(tree, s, call, destroyedParam(tree, fn_decl) orelse return null, receiver);
+                return ownRelease(tree, s, call, r.destroying.params.get(fn_decl) orelse return null, receiver);
             }
         }
         return r.byStd(s);
@@ -153,7 +155,10 @@ const Rule = struct {
     /// comes first.
     fn after(r: *Rule, release: Release, rest: []const Node.Index) Allocator.Error!void {
         const tree = r.tree;
-        const first = for (rest) |statement| {
+        // Nothing after the last statement that names it can read it, and
+        // most are never named again.
+        const last = r.types.mentioning(rest, syntax.lastName(tree, release.place) orelse return).last() orelse return;
+        const first = for (rest[0 .. last + 1]) |statement| {
             if (r.firstUse(statement, release.place)) |use| break use;
         } else return;
         if (!first.read) return;
@@ -174,11 +179,10 @@ const Rule = struct {
     /// through it, stores to it whole or takes its address, or releases it
     /// again. Not in a `defer`, a nested function or a type.
     fn firstUse(r: *Rule, statement: Node.Index, place: Node.Index) ?Use {
-        const tree = r.tree;
         var first: ?Use = null;
         var nodes = r.types.within(statement, .no_defers);
         while (nodes.next()) |node| {
-            const use = useOf(tree, node, place) orelse continue;
+            const use = useOf(r.types, node, place) orelse continue;
             if (first == null or use.at < first.?.at) first = use;
         }
         return first;
@@ -213,20 +217,29 @@ fn ownRelease(tree: *const Ast, node: Node.Index, call: Ast.full.Call, param: us
     return .{ .call = node, .place = placeOf(tree, argument) orelse return null };
 }
 
-/// The names of the file's functions that destroy a parameter, as
-/// `destroyedParam` finds them.
-fn destroyingNames(arena: Allocator, tree: *const Ast) Allocator.Error!std.StringHashMapUnmanaged(void) {
-    var names: std.StringHashMapUnmanaged(void) = .empty;
-    for (tree.nodes.items(.tag), 0..) |tag, i| {
-        if (tag != .fn_decl) continue;
-        const fn_decl: Node.Index = @fromBackingInt(@intCast(i));
-        if (destroyedParam(tree, fn_decl) == null) continue;
-        var buffer: [1]Node.Index = undefined;
-        const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
-        try names.put(arena, tree.tokenSlice(proto.name_token orelse continue), {});
+/// The file's functions that destroy a parameter, as `destroyedParam`
+/// finds them: their names, so that a call to none of them, and no `free`,
+/// `destroy`, `rawFree` or `deinit`, is passed over at once, and which
+/// parameter each destroys.
+const Destroying = struct {
+    names: std.StringHashMapUnmanaged(void) = .empty,
+    params: std.AutoHashMapUnmanaged(Node.Index, usize) = .empty,
+
+    fn of(arena: Allocator, t: types.Types) Allocator.Error!Destroying {
+        const tree = t.tree;
+        var destroying: Destroying = .{};
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            if (tag != .fn_decl) continue;
+            const fn_decl: Node.Index = @fromBackingInt(@intCast(i));
+            const param = destroyedParam(t, fn_decl) orelse continue;
+            var buffer: [1]Node.Index = undefined;
+            const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
+            try destroying.names.put(arena, tree.tokenSlice(proto.name_token orelse continue), {});
+            try destroying.params.put(arena, fn_decl, param);
+        }
+        return destroying;
     }
-    return names;
-}
+};
 
 /// Whether `name` is one `releaseCall` takes.
 fn isReleaseName(name: []const u8) bool {
@@ -303,9 +316,21 @@ const namespaced_containers: std.StaticStringMap([]const u8) = .initComptime(.{
 
 /// What `node` does with `place`, if anything: reads through it, or ends
 /// the search (`ends`).
-fn useOf(tree: *const Ast, node: Node.Index, place: Node.Index) ?Use {
-    const read = if (readsThrough(tree, node, place)) true else if (ends(tree, node, place)) false else return null;
-    return .{ .at = tree.firstToken(node), .node = node, .read = read };
+fn useOf(t: types.Types, node: Node.Index, place: Node.Index) ?Use {
+    const tree = t.tree;
+    // `self.* = .{};` stores to all of it and reads nothing.
+    if (readsThrough(tree, node, place) and !(covers(tree, node, place) and isStoredTo(t, node))) return .{ .at = tree.firstToken(node), .node = node, .read = true };
+    if (!ends(tree, node, place)) return null;
+    // A store comes after its value is read: `p = p.next.?` reads `p`.
+    const stores = tree.nodeTag(node) == .assign or tree.nodeTag(node) == .assign_destructure;
+    return .{ .at = if (stores) tree.lastToken(node) else tree.firstToken(node), .node = node, .read = false };
+}
+
+/// Whether `node` is a place the statement it is in stores to.
+fn isStoredTo(t: types.Types, node: Node.Index) bool {
+    var stores = syntax.stores(t.tree, t.parents[@backingInt(node)].unwrap() orelse return false);
+    while (stores.next()) |store| if (store.place == node) return true;
+    return false;
 }
 
 /// Whether `node` reads through `place`: `p.id`, a method called on it,
@@ -329,7 +354,11 @@ fn readsThrough(tree: *const Ast, node: Node.Index, place: Node.Index) bool {
 /// the taking of its address (`covers`), or releases it again.
 fn ends(tree: *const Ast, node: Node.Index, place: Node.Index) bool {
     return switch (tree.nodeTag(node)) {
-        .assign => covers(tree, tree.nodeData(node).node_and_node[0], place),
+        .assign, .assign_destructure => {
+            var stores = syntax.stores(tree, node);
+            while (stores.next()) |store| if (covers(tree, store.place, place)) return true;
+            return false;
+        },
         .address_of => covers(tree, tree.nodeData(node).node, place),
         .call_one, .call_one_comma, .call, .call_comma => {
             _, const operand = refill.releaseCall(tree, node) orelse return false;
@@ -339,9 +368,12 @@ fn ends(tree: *const Ast, node: Node.Index, place: Node.Index) bool {
     };
 }
 
-/// The parameter of `fn_decl` it destroys itself, as `Rule.destroyed`
-/// describes.
-fn destroyedParam(tree: *const Ast, fn_decl: Node.Index) ?usize {
+/// The parameter of `fn_decl` it destroys itself, whenever it returns
+/// with no error: a statement of its body frees it whole, and none before
+/// that returns, as one that gives up a reference does
+/// (`if (s.refs != 0) return;`, #487).
+fn destroyedParam(t: types.Types, fn_decl: Node.Index) ?usize {
+    const tree = t.tree;
     var buffer: [1]Node.Index = undefined;
     const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
     var block: [2]Node.Index = undefined;
@@ -353,10 +385,21 @@ fn destroyedParam(tree: *const Ast, fn_decl: Node.Index) ?usize {
         var params = proto.iterate(tree);
         var index: usize = 0;
         while (params.next()) |param| : (index += 1) {
-            if (std.mem.eql(u8, tree.tokenSlice(param.name_token orelse continue), name)) return index;
+            if (!std.mem.eql(u8, tree.tokenSlice(param.name_token orelse continue), name)) continue;
+            return if (mayReturn(t, statements[0..i])) null else index;
         }
     }
     return null;
+}
+
+/// Whether one of `statements` can return anything but an error.
+fn mayReturn(t: types.Types, statements: []const Node.Index) bool {
+    if (statements.len == 0) return false;
+    var nodes = t.withinEach(statements, .no_defers);
+    while (nodes.next()) |node| {
+        if (t.tree.nodeTag(node) == .@"return" and !paths.returnsError(t, node)) return true;
+    }
+    return false;
 }
 
 /// The name `statement` frees whole: `p` of `a.destroy(p)` or
@@ -586,4 +629,36 @@ test "the message and the hint" {
         \\read what is needed before the release, or release it after the last read: a `defer` right after it is made keeps it there
         \\
     , out.written());
+}
+
+test "not reported: a method that gives up a reference, which an earlier return keeps (#487)" {
+    try expectGone(
+        \\const R = struct { refs: u32, id: u32, gpa: Allocator,
+        \\    fn unref(s: *R) void { s.refs -= 1; if (s.refs != 0) return; s.gpa.destroy(s); }
+        \\    fn drop(s: *R) void { if (s.refs > 0) { s.refs -= 1; return; } defer s.gpa.destroy(s); }
+        \\    fn read(s: *R) u32 { s.unref(); return s.id; }
+        \\    fn dropped(s: *R) u32 { s.drop(); return s.id; }
+        \\};
+        \\fn pair(gpa: Allocator, buf: []u8) !void { gpa.free(buf); buf, n = try next(gpa); buf[0] = 1; }
+        \\fn held(s: *S, gpa: Allocator) !void { gpa.free(s.buf); s.*, n = try next(gpa); s.buf[0] = 1; }
+    , "");
+}
+
+test "a method that destroys once it returns no error, a value read by the store that replaces it (#487, #490)" {
+    try expectGone(
+        \\const R = struct { refs: u32, id: u32, gpa: Allocator,
+        \\    fn close(s: *R) !void { if (s.refs > 1) return error.Busy; s.gpa.destroy(s); }
+        \\    fn late(s: *R) void { s.gpa.destroy(s); if (debug) return; log(); }
+        \\    fn read(s: *R) !u32 { try s.close(); return s.id; }
+        \\    fn after(s: *R) u32 { s.late(); return s.id; }
+        \\};
+        \\fn walk(gpa: Allocator, first: *N) void { var p = first; while (true) { gpa.destroy(p); p = p.next; } }
+        \\fn other(gpa: Allocator, buf: []u8) !void { gpa.free(buf); n, m = try next(gpa); buf[0] = 1; }
+    ,
+        \\4:49 s.id after s.close() (line 4)
+        \\5:44 s.id after s.late() (line 5)
+        \\7:93 p.next after gpa.destroy(p) (line 7)
+        \\8:82 buf[0] after gpa.free(buf) (line 8)
+        \\
+    );
 }

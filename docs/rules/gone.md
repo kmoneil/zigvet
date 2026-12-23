@@ -53,8 +53,9 @@ A release that is a statement of the block, alone, under `try` or as
 `_ = ...`, of a place that is a name or a field of one (`s`, `self.list`):
 
 - a call to one of the file's own functions that destroys a parameter
-  itself: it frees it (`s.gpa.destroy(s)`, maybe under `defer`), or sets it
-  `undefined` as its last statement (`self.* = undefined;`);
+  itself, whenever it returns with no error: it frees it
+  (`s.gpa.destroy(s)`, maybe under `defer`), or sets it `undefined` as its
+  last statement (`self.* = undefined;`);
 - `a.free(x)`, `a.destroy(x)` or `a.rawFree(x, ...)`, where `a` names an
   allocator (`gpa`, `arena`, `a`, a name with `alloc` or `factory` in it,
   `fba.allocator()`) and `x` does not;
@@ -70,7 +71,8 @@ A release that is a statement of the block, alone, under `try` or as
 It is reported at the first read through the place in a later statement
 of the block, a field of it (`s.id`, `list.items`, a method called on it),
 `s.*` or an element of it, before anything gives the place something new.
-The report names the release and its line.
+What a store gives it is read first, so `gpa.destroy(p); p = p.next;` is
+reported. The report names the release and its line.
 
 Not reported:
 
@@ -82,6 +84,9 @@ Not reported:
   (`init(&list)`);
 - a read in a `defer`, a nested function or a type;
 - a second release, the double free other rules report;
+- a function an earlier `return` can leave with nothing destroyed, as one
+  that gives up a reference does (`if (s.refs != 0) return;`,
+  [#487](https://github.com/kmoneil/zigvet/issues/487));
 - a release on a branch of its own (`if (bad) { s.destroy(); return; }`),
   which the read after it is not on;
 - a `deinit` of a type the file does not show, or of its own that frees
