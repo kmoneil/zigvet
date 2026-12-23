@@ -44,8 +44,11 @@
 //! `<=`, `>` or `>=`, or passed to `@min`, `@max` or `clamp`. Nor is a
 //! value made from an integer with `@floatFromInt`, which is as short as
 //! the integer, a local made with a remainder (`@mod`, `@rem` or `%`),
-//! which is less than what it divides by, or a constant whose value is a
-//! literal.
+//! which is less than what it divides by, one cut down by a mask or a
+//! shift to the right (`x & 0xff`, `x >> 24`), a constant whose value is a
+//! literal, in the function or in a container around it, or a value
+//! printed in a prong of a `switch` on it that names its values
+//! (`0...99 => ...`) (#485).
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -54,6 +57,7 @@ const Allocator = std.mem.Allocator;
 
 const children = @import("children.zig");
 const expect = @import("expect.zig");
+const ints = @import("ints.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const types = @import("types.zig");
@@ -82,6 +86,12 @@ const Rule = struct {
     tree: *const Ast,
     findings: *std.ArrayList(Finding),
     types: Types,
+    /// Who calls the file's functions, made at the first question.
+    callers: ?Callers = null,
+    /// The parameters asked about, to whether callers pick their type.
+    picked: std.AutoHashMapUnmanaged(Param, bool) = .empty,
+    /// The functions and tests read for what bounds a value there.
+    bounds: std.AutoHashMapUnmanaged(Node.Index, Bounds) = .empty,
 
     /// Whether `node`, a `catch`, is `catch unreachable` on a call.
     fn assertsAway(r: *const Rule, node: Node.Index) bool {
@@ -155,7 +165,7 @@ const Rule = struct {
         while (it.next()) |placeholder| {
             const index = placeholder.argument orelse return null;
             if (index >= args.len or !placeholder.decimal) continue;
-            const number = r.numberOf(args[index], placeholder.optional) orelse continue;
+            const number = try r.numberOf(args[index], placeholder.optional) orelse continue;
             try numbers.append(r.arena, .{ .placeholder = placeholder, .arg = args[index], .number = number, .worst = number.worst(placeholder) });
         }
         return .{ .literal = it.literal, .numbers = numbers.items };
@@ -263,9 +273,12 @@ const Rule = struct {
     /// What `node` prints as: a float or integer type as the file writes
     /// it, unwrapped from an optional for `{?d}`, or with no type written,
     /// the caller's choice when `chosen` says it is.
-    fn numberOf(r: *Rule, node: Node.Index, optional: bool) ?Number {
+    fn numberOf(r: *Rule, node: Node.Index, optional: bool) Allocator.Error!?Number {
         const tree = r.tree;
-        var type_expr = r.types.typeOf(node, 0) orelse return if (r.chosen(node, 0)) .chosen else null;
+        var type_expr = r.types.typeOf(node, 0) orelse {
+            const param = r.typedBy(node, 0) orelse return null;
+            return if (try r.callerPicks(param)) .chosen else null;
+        };
         if (optional) {
             if (tree.nodeTag(type_expr) != .optional_type) return null;
             type_expr = tree.nodeData(type_expr).node;
@@ -276,20 +289,19 @@ const Rule = struct {
         return .{ .int = Int.parse(name) orelse return null };
     }
 
-    /// Whether the type of `node` is the caller's choice: an anytype
-    /// parameter whose callers pick its type, or what is reached from one,
-    /// by a field (`user.id`, `args.@"0"`), by what an `if`, `while`, `for`
+    /// The anytype parameter the type of `node` comes from: `node` itself,
+    /// or what it is reached from, by a field (`user.id`, `args.@"0"`), by what an `if`, `while`, `for`
     /// or `switch` captures from it (`if (ctx.user) |u|`), or by a local
     /// made from it with no type written (`const id = user.id;`). Found by
     /// walking out from it, as Zig allows no shadowing.
-    fn chosen(r: *const Rule, node: Node.Index, depth: u8) bool {
+    fn typedBy(r: *const Rule, node: Node.Index, depth: u8) ?Param {
         const tree = r.tree;
-        if (depth > 8) return false;
+        if (depth > 8) return null;
         var root = node;
         while (tree.nodeTag(root) != .identifier) switch (tree.nodeTag(root)) {
             .field_access, .grouped_expression, .unwrap_optional => root = tree.nodeData(root).node_and_token[0],
             .deref, .address_of => root = tree.nodeData(root).node,
-            else => return false,
+            else => return null,
         };
         const name = tree.tokenSlice(tree.nodeMainToken(root));
         var child = root;
@@ -307,36 +319,36 @@ const Rule = struct {
                         const name_token = param.name_token orelse continue;
                         if (!std.mem.eql(u8, tree.tokenSlice(name_token), name)) continue;
                         // `anytype`: `...` has no name.
-                        if (param.anytype_ellipsis3 == null) return false;
-                        return r.callerPicks(parent, index, depth + 1);
+                        if (param.anytype_ellipsis3 == null) return null;
+                        return .{ .function = parent, .index = index };
                     }
-                    return false;
+                    return null;
                 },
-                .test_decl => return false,
+                .test_decl => return null,
                 .if_simple, .@"if" => {
                     const full = tree.fullIf(parent).?;
                     if (child != full.ast.then_expr) continue;
                     if (types.captureIndex(tree, full.payload_token orelse continue, name) != 0) continue;
-                    return r.chosen(full.ast.cond_expr, depth + 1);
+                    return r.typedBy(full.ast.cond_expr, depth + 1);
                 },
                 .while_simple, .while_cont, .@"while" => {
                     const full = tree.fullWhile(parent).?;
                     if (child != full.ast.then_expr) continue;
                     if (types.captureIndex(tree, full.payload_token orelse continue, name) != 0) continue;
-                    return r.chosen(full.ast.cond_expr, depth + 1);
+                    return r.typedBy(full.ast.cond_expr, depth + 1);
                 },
                 .for_simple, .@"for" => {
                     const full = tree.fullFor(parent).?;
                     if (child != full.ast.then_expr) continue;
                     const index = types.captureIndex(tree, full.payload_token, name) orelse continue;
-                    if (index >= full.ast.inputs.len) return false;
-                    return r.chosen(full.ast.inputs[index], depth + 1);
+                    if (index >= full.ast.inputs.len) return null;
+                    return r.typedBy(full.ast.inputs[index], depth + 1);
                 },
                 .switch_case_one, .switch_case => {
                     const case = tree.fullSwitchCase(parent).?;
                     if (types.captureIndex(tree, case.payload_token orelse continue, name) != 0) continue;
-                    const switch_node = r.types.parents[@backingInt(parent)].unwrap() orelse return false;
-                    return r.chosen(tree.fullSwitch(switch_node).?.ast.condition, depth + 1);
+                    const switch_node = r.types.parents[@backingInt(parent)].unwrap() orelse return null;
+                    return r.typedBy(tree.fullSwitch(switch_node).?.ast.condition, depth + 1);
                 },
                 else => {},
             }
@@ -347,92 +359,296 @@ const Rule = struct {
                 if (statement == child) break;
                 const decl = tree.fullVarDecl(statement) orelse continue;
                 if (!std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token + 1), name)) continue;
-                if (decl.ast.type_node != .none) return false;
-                return r.chosen(decl.ast.init_node.unwrap() orelse return false, depth + 1);
+                if (decl.ast.type_node != .none) return null;
+                return r.typedBy(decl.ast.init_node.unwrap() orelse return null, depth + 1);
             }
         }
-        return false;
+        return null;
     }
 
-    /// Whether the callers of `fn_decl` pick the type of its parameter
-    /// `index`: it is pub, or used other than by a call, or a call to it
-    /// in the file passes there a value whose type is that caller's
-    /// choice. A private function every call to which passes a type the
+    /// Whether the callers of `first`'s function pick its type: the
+    /// function is pub, or named other than to call it, or a call to it in
+    /// the file passes there a value whose type that call's own caller
+    /// picks. A private function every call to which passes a type the
     /// file decides prints only what the file decides.
-    fn callerPicks(r: *const Rule, fn_decl: Node.Index, index: usize, depth: u8) bool {
-        const tree = r.tree;
-        var buffer: [1]Node.Index = undefined;
-        const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
-        if (proto.visib_token != null) return true;
-        const name = tree.tokenSlice(proto.name_token orelse return true);
-        for (0..tree.nodes.len) |i| {
-            const node: Node.Index = @fromBackingInt(@intCast(i));
-            const named = switch (tree.nodeTag(node)) {
-                .identifier => tree.tokenSlice(tree.nodeMainToken(node)),
-                .field_access => tree.tokenSlice(tree.nodeData(node).node_and_token[1]),
-                else => continue,
-            };
-            if (!std.mem.eql(u8, named, name)) continue;
-            var call_buffer: [1]Node.Index = undefined;
-            const parent = r.types.parents[@backingInt(node)].unwrap() orelse continue;
-            const full = tree.fullCall(&call_buffer, parent);
-            if (full == null or full.?.ast.fn_expr != node) {
-                // Named other than to call it: as a value, by name, which
-                // no local can shadow. `x.name` can be anything of that
-                // name.
-                if (tree.nodeTag(node) == .identifier and r.types.declaredFn(node, name) == fn_decl) return true;
+    ///
+    /// Every parameter that leads to `first` is asked once, and the answer
+    /// for each is kept, so a function that calls itself, or many that call
+    /// one another, cost what is written and no more (#462).
+    fn callerPicks(r: *Rule, first: Param) Allocator.Error!bool {
+        if (r.picked.get(first)) |known| return known;
+        const callers = try r.callersOf();
+        // Each parameter asked, to those its type is passed on to.
+        var asked: std.array_hash_map.Auto(Param, std.ArrayList(Param)) = .empty;
+        try asked.put(r.arena, first, .empty);
+        var picked: std.ArrayList(Param) = .empty;
+        var next: usize = 0;
+        while (next < asked.count()) : (next += 1) {
+            const param = asked.keys()[next];
+            if (callers.anyone.contains(param.function)) {
+                try picked.append(r.arena, param);
                 continue;
             }
-            const called, const offset = r.types.callee(node) orelse continue;
-            if (called != fn_decl or index < offset) continue;
-            const args = full.?.ast.params;
-            if (index - offset < args.len and r.chosen(args[index - offset], depth)) return true;
+            const sites = callers.sites.get(param.function) orelse continue;
+            for (sites.items) |site| {
+                const from = r.typedBy(site.argument(r.tree, param.index) orelse continue, 0) orelse continue;
+                if (r.picked.get(from)) |known| {
+                    if (known) try picked.append(r.arena, param);
+                    continue;
+                }
+                const gop = try asked.getOrPut(r.arena, from);
+                if (!gop.found_existing) gop.value_ptr.* = .empty;
+                try gop.value_ptr.append(r.arena, param);
+            }
         }
-        return false;
+        for (asked.keys()) |param| try r.picked.put(r.arena, param, false);
+        while (picked.pop()) |param| {
+            const known = r.picked.getPtr(param).?;
+            if (known.*) continue;
+            known.* = true;
+            try picked.appendSlice(r.arena, asked.get(param).?.items);
+        }
+        return r.picked.get(first).?;
+    }
+
+    /// The callers of each of the file's functions, found at the first
+    /// question.
+    fn callersOf(r: *Rule) Allocator.Error!*const Callers {
+        if (r.callers == null) r.callers = try .init(r.arena, r.types);
+        return &r.callers.?;
     }
 
     /// Whether `arg` is bounded before `call_node` prints it, in the
-    /// function around it: a constant whose value is a literal, made from
-    /// an integer, clamped or with a remainder, or compared or clamped
-    /// itself, directly or through a local made from it.
+    /// function around it: a constant whose value is a literal, there or in
+    /// a container around it; made from an integer, clamped, masked,
+    /// shifted right or with a remainder; compared or clamped itself,
+    /// directly or through a local made from it; or printed in a prong of a
+    /// `switch` on it that names its values.
     fn bounded(r: *Rule, arg: Node.Index, call_node: Node.Index) Allocator.Error!bool {
         const tree = r.tree;
         const text = tree.getNodeSource(arg);
+        if (r.literalConst(arg) or r.inProng(text, call_node)) return true;
         var scope = call_node;
         while (r.types.parents[@backingInt(scope)].unwrap()) |parent| {
             scope = parent;
             if (tree.nodeTag(scope) == .fn_decl or tree.nodeTag(scope) == .test_decl) break;
         }
-        const before = tree.firstToken(call_node);
+        const gop = try r.bounds.getOrPut(r.arena, scope);
+        if (!gop.found_existing) gop.value_ptr.* = try .init(r.arena, r.types, scope);
+        return try gop.value_ptr.from(r.arena, text) < tree.firstToken(call_node);
+    }
 
-        // The names the value goes by: its own, and the locals made from it.
-        var names: std.ArrayList([]const u8) = .empty;
-        try names.append(r.arena, text);
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try descendants(r.arena, tree, scope, &nodes);
-        for (nodes.items) |node| {
-            if (tree.firstToken(node) >= before) continue;
-            const decl = tree.fullVarDecl(node) orelse continue;
-            const init = decl.ast.init_node.unwrap() orelse continue;
-            const name = tree.tokenSlice(decl.ast.mut_token + 1);
-            if (std.mem.eql(u8, name, text)) {
-                if (isLiteral(tree, init) or try holdsCall(r.arena, tree, init, &.{ "@floatFromInt", "@min", "@max", "clamp", "@mod", "@rem", "%" })) return true;
-            } else if (try mentions(r.arena, tree, init, text)) {
-                try names.append(r.arena, name);
-            }
+    /// Whether `arg` is a `const` of a container around it that is set to a
+    /// number literal (`const port: u16 = 80;`).
+    fn literalConst(r: *const Rule, arg: Node.Index) bool {
+        const tree = r.tree;
+        const n = ints.unparen(tree, arg);
+        if (tree.nodeTag(n) != .identifier) return false;
+        const name = tree.tokenSlice(tree.nodeMainToken(n));
+        var around = r.types.enclosingContainer(n);
+        while (around) |container| : (around = r.types.enclosingContainer(container)) {
+            const decl = tree.fullVarDecl(r.types.member(container, .variable, name) orelse continue).?;
+            if (tree.tokenTag(decl.ast.mut_token) != .keyword_const) return false;
+            return isLiteral(tree, decl.ast.init_node.unwrap() orelse return false);
         }
-        for (nodes.items) |node| {
-            if (tree.firstToken(node) >= before) continue;
-            const bound = switch (tree.nodeTag(node)) {
-                .less_than, .greater_than, .less_or_equal, .greater_or_equal => true,
-                else => callsOneOf(tree, node, &.{ "@min", "@max", "clamp" }),
-            };
-            if (!bound) continue;
-            for (names.items) |name| if (try mentions(r.arena, tree, node, name)) return true;
+        return false;
+    }
+
+    /// Whether `call_node` is in a prong of a `switch` on the expression
+    /// written `text` that names the values it is for
+    /// (`0...99 => print(...)`), not in its `else`.
+    fn inProng(r: *const Rule, text: []const u8, call_node: Node.Index) bool {
+        const tree = r.tree;
+        var up = r.types.parents[@backingInt(call_node)].unwrap();
+        while (up) |node| : (up = r.types.parents[@backingInt(node)].unwrap()) {
+            switch (tree.nodeTag(node)) {
+                .fn_decl, .test_decl => return false,
+                .switch_case_one, .switch_case => {},
+                else => continue,
+            }
+            if (tree.fullSwitchCase(node).?.ast.values.len == 0) continue;
+            const on = tree.fullSwitch(r.types.parents[@backingInt(node)].unwrap() orelse return false).?.ast.condition;
+            if (std.mem.eql(u8, tree.getNodeSource(ints.unparen(tree, on)), text)) return true;
         }
         return false;
     }
 };
+
+/// A parameter of one of the file's functions.
+const Param = struct { function: Node.Index, index: usize };
+
+/// What the file does with each function it declares.
+const Callers = struct {
+    /// Those anyone may call: pub, with no name, or named other than to
+    /// call them, as a value.
+    anyone: std.AutoHashMapUnmanaged(Node.Index, void) = .empty,
+    /// The calls to each of the others, by name or as a method.
+    sites: std.AutoHashMapUnmanaged(Node.Index, std.ArrayList(Site)) = .empty,
+
+    const Site = struct {
+        call: Node.Index,
+        /// 1 for a method, whose receiver is its first argument, else 0.
+        offset: usize,
+
+        /// What the call passes as parameter `index`; null for a
+        /// receiver, or when it passes too few.
+        fn argument(site: Site, tree: *const Ast, index: usize) ?Node.Index {
+            var buffer: [1]Node.Index = undefined;
+            const args = tree.fullCall(&buffer, site.call).?.ast.params;
+            if (index < site.offset or index - site.offset >= args.len) return null;
+            return args[index - site.offset];
+        }
+    };
+
+    fn init(arena: Allocator, t: Types) Allocator.Error!Callers {
+        const tree = t.tree;
+        var callers: Callers = .{};
+        for (0..tree.nodes.len) |i| {
+            const node: Node.Index = @fromBackingInt(@intCast(i));
+            switch (tree.nodeTag(node)) {
+                .fn_decl => {
+                    var buffer: [1]Node.Index = undefined;
+                    const proto = tree.fullFnProto(&buffer, tree.nodeData(node).node_and_node[0]).?;
+                    if (proto.visib_token != null or proto.name_token == null) try callers.anyone.put(arena, node, {});
+                },
+                .identifier, .field_access => try callers.use(arena, t, node),
+                else => {},
+            }
+        }
+        return callers;
+    }
+
+    /// Takes in `node`, a name or a field: the callee of a call, or, for a
+    /// name, which no local can shadow, a function named as a value.
+    /// `x.name` can be anything of that name.
+    fn use(callers: *Callers, arena: Allocator, t: Types, node: Node.Index) Allocator.Error!void {
+        const tree = t.tree;
+        const parent = t.parents[@backingInt(node)].unwrap() orelse return;
+        var buffer: [1]Node.Index = undefined;
+        const full = tree.fullCall(&buffer, parent);
+        if (full != null and full.?.ast.fn_expr == node) {
+            const called, const offset = t.callee(node) orelse return;
+            const gop = try callers.sites.getOrPut(arena, called);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            return gop.value_ptr.append(arena, .{ .call = parent, .offset = offset });
+        }
+        if (tree.nodeTag(node) != .identifier) return;
+        const named = t.declaredFn(node, tree.tokenSlice(tree.nodeMainToken(node))) orelse return;
+        try callers.anyone.put(arena, named, {});
+    }
+};
+
+/// Where in one function each value it names is first bounded, read once
+/// for every print in it (#465).
+const Bounds = struct {
+    /// Each name and field (`v`, `params.percent`), to the first comparison
+    /// or clamp that holds it.
+    tested: std.StringHashMapUnmanaged(Ast.TokenIndex) = .empty,
+    /// Each local given a value that is short whatever it is made of, to
+    /// its declaration.
+    short: std.StringHashMapUnmanaged(Ast.TokenIndex) = .empty,
+    /// Each name and field, to the locals whose initializers hold it.
+    made: std.StringHashMapUnmanaged(std.ArrayList(Local)) = .empty,
+    /// The answers given so far.
+    known: std.StringHashMapUnmanaged(Ast.TokenIndex) = .empty,
+
+    const Local = struct { name: []const u8, at: Ast.TokenIndex };
+
+    /// Later than any token: a value with no bound.
+    const never = std.math.maxInt(Ast.TokenIndex);
+
+    fn init(arena: Allocator, t: Types, scope: Node.Index) Allocator.Error!Bounds {
+        const tree = t.tree;
+        var bounds: Bounds = .{};
+        var nodes: std.ArrayList(Node.Index) = .empty;
+        try descendants(arena, tree, scope, &nodes);
+        for (nodes.items) |node| {
+            if (tree.fullVarDecl(node)) |decl| {
+                const value = decl.ast.init_node.unwrap() orelse continue;
+                if (isLiteral(tree, value) or cutDown(tree, value) or try holdsCall(arena, tree, value, &.{ "@floatFromInt", "@min", "@max", "clamp", "@mod", "@rem", "%" }))
+                    try least(arena, &bounds.short, tree.tokenSlice(decl.ast.mut_token + 1), tree.firstToken(node));
+                continue;
+            }
+            switch (tree.nodeTag(node)) {
+                .identifier, .field_access => try bounds.name(arena, t, scope, node),
+                else => {},
+            }
+        }
+        return bounds;
+    }
+
+    /// Takes in `node`, a name or a field, by what holds it in `scope`:
+    /// comparisons and clamps, and the initializers of locals.
+    fn name(bounds: *Bounds, arena: Allocator, t: Types, scope: Node.Index, node: Node.Index) Allocator.Error!void {
+        const tree = t.tree;
+        const text = tree.getNodeSource(node);
+        var child = node;
+        var up = t.parents[@backingInt(node)].unwrap();
+        while (up) |parent| : ({
+            child = parent;
+            up = t.parents[@backingInt(parent)].unwrap();
+        }) {
+            if (parent == scope) return;
+            const tests = switch (tree.nodeTag(parent)) {
+                .less_than, .greater_than, .less_or_equal, .greater_or_equal => true,
+                else => callsOneOf(tree, parent, &.{ "@min", "@max", "clamp" }),
+            };
+            if (tests) try least(arena, &bounds.tested, text, tree.firstToken(parent));
+            const decl = tree.fullVarDecl(parent) orelse continue;
+            if (decl.ast.init_node.unwrap() != child) continue;
+            const local: Local = .{ .name = tree.tokenSlice(decl.ast.mut_token + 1), .at = tree.firstToken(parent) };
+            if (std.mem.eql(u8, local.name, text)) continue;
+            const gop = try bounds.made.getOrPut(arena, text);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(arena, local);
+        }
+    }
+
+    /// The first token from which the value written `text` is bounded:
+    /// itself, or a local made from it, once both are there.
+    fn from(bounds: *Bounds, arena: Allocator, text: []const u8) Allocator.Error!Ast.TokenIndex {
+        if (bounds.known.get(text)) |known| return known;
+        var first = @min(bounds.short.get(text) orelse never, bounds.tested.get(text) orelse never);
+        if (bounds.made.get(text)) |locals| for (locals.items) |local| {
+            first = @min(first, @max(local.at, bounds.tested.get(local.name) orelse never));
+        };
+        try bounds.known.put(arena, text, first);
+        return first;
+    }
+
+    /// Keeps the lesser of `token` and what `map` has for `text`.
+    fn least(arena: Allocator, map: *std.StringHashMapUnmanaged(Ast.TokenIndex), text: []const u8, token: Ast.TokenIndex) Allocator.Error!void {
+        const gop = try map.getOrPut(arena, text);
+        gop.value_ptr.* = if (gop.found_existing) @min(gop.value_ptr.*, token) else token;
+    }
+};
+
+/// Whether `node` is a value a mask or a shift to the right cut down
+/// (`x & 0xff`, `x >> 24`): that itself, through parentheses and casts, or
+/// arithmetic on such values and literals (`(x >> 4 & 0xf) + 1`). Not one
+/// that is an index or an argument there (`table[x & 0xff]`), which says
+/// nothing of the value.
+fn cutDown(tree: *const Ast, node: Node.Index) bool {
+    const n = ints.unparen(tree, node);
+    switch (tree.nodeTag(n)) {
+        .bit_and, .shr => return true,
+        .add, .sub, .mul, .div, .bit_or, .bit_xor => {
+            const lhs, const rhs = tree.nodeData(n).node_and_node;
+            if (!cutDown(tree, lhs) and !isLiteral(tree, lhs)) return false;
+            return (cutDown(tree, rhs) or isLiteral(tree, rhs)) and !(isLiteral(tree, lhs) and isLiteral(tree, rhs));
+        },
+        .builtin_call_two, .builtin_call_two_comma => {
+            var buffer: [2]Node.Index = undefined;
+            const params = tree.builtinCallParams(&buffer, n).?;
+            const name = tree.tokenSlice(tree.nodeMainToken(n));
+            if (params.len == 2 and std.mem.eql(u8, name, "@as")) return cutDown(tree, params[1]);
+            if (params.len != 1) return false;
+            for ([_][]const u8{ "@intCast", "@truncate", "@bitCast" }) |cast| if (std.mem.eql(u8, name, cast)) return cutDown(tree, params[0]);
+            return false;
+        },
+        else => return false,
+    }
+}
 
 /// False when `name` is `base`, true when it is `base` with `Sentinel`
 /// after it, and null otherwise.
@@ -700,19 +916,6 @@ fn callsOneOf(tree: *const Ast, node: Node.Index, names: []const []const u8) boo
     return false;
 }
 
-/// Whether `node` is, or holds, the expression written `text`: a name
-/// (`v`) or a field reached from one (`params.percent`).
-fn mentions(arena: Allocator, tree: *const Ast, node: Node.Index, text: []const u8) Allocator.Error!bool {
-    switch (tree.nodeTag(node)) {
-        .identifier, .field_access => if (std.mem.eql(u8, tree.getNodeSource(node), text)) return true,
-        else => {},
-    }
-    var nodes: std.ArrayList(Node.Index) = .empty;
-    try children.append(arena, tree, node, &nodes);
-    for (nodes.items) |child| if (try mentions(arena, tree, child, text)) return true;
-    return false;
-}
-
 /// Runs the rule over `source` and compares one line per finding,
 /// `line:col placeholder of type value: need > capacity`, in source order,
 /// with `anytype` for a type the caller picks, and the whole line's need
@@ -916,6 +1119,71 @@ test "an integer that fits, bounded, or of a type neither the file nor the calle
         \\pub fn other(x: anytype) usize { return Other.writeInt(x); }
         \\fn unused(v: anytype) usize { var buf: [8]u8 = undefined; return (std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable).len; }
     , "");
+}
+
+test "bounded by a container's constant, a mask, a shift or a switch's range (#485)" {
+    try expectFits(
+        \\const std = @import("std");
+        \\const port: u16 = 80;
+        \\const cold: f64 = -40;
+        \\const Limits = struct { const most: u32 = 99; fn show() void { var buf: [2]u8 = undefined; _ = std.fmt.bufPrint(&buf, "{d}", .{most}) catch unreachable; } };
+        \\fn constant() void { var buf: [4]u8 = undefined; _ = std.fmt.bufPrint(&buf, "{d}", .{port}) catch unreachable; _ = std.fmt.bufPrint(&buf, "{d}", .{(cold)}) catch unreachable; }
+        \\fn masked(x: u32) void { var buf: [3]u8 = undefined; const low: u32 = x & 0xff; _ = std.fmt.bufPrint(&buf, "{d}", .{low}) catch unreachable; }
+        \\fn shifted(x: u32) void { var buf: [3]u8 = undefined; const top: u32 = (x >> 24); _ = std.fmt.bufPrint(&buf, "{d}", .{top}) catch unreachable; }
+        \\fn both(x: u64) void { var buf: [3]u8 = undefined; const mid: u64 = @as(u64, @intCast(x >> 8 & 0xf)) + 1; _ = std.fmt.bufPrint(&buf, "{d}", .{mid}) catch unreachable; }
+        \\fn ranged(x: u32) void { var buf: [2]u8 = undefined; switch (x) { 0...99 => _ = std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable, else => {} } }
+        \\fn listed(p: P) void { var buf: [2]u8 = undefined; switch (p.kind) { 7, 8 => { if (p.on) _ = std.fmt.bufPrint(&buf, "{d}", .{p.kind}) catch unreachable; }, else => {} } }
+        \\const P = struct { kind: u32, on: bool };
+    , "");
+}
+
+test "not bounded so: a constant made at run time, a masked index, a switch's else or another value (#485)" {
+    try expectFits(
+        \\const std = @import("std");
+        \\const table: [256]u32 = undefined;
+        \\const start: u32 = now();
+        \\var port: u16 = 80;
+        \\fn constant() void { var buf: [4]u8 = undefined; _ = std.fmt.bufPrint(&buf, "{d}", .{start}) catch unreachable; _ = std.fmt.bufPrint(&buf, "{d}", .{port}) catch unreachable; }
+        \\fn index(x: u32) void { var buf: [3]u8 = undefined; const v: u32 = table[x & 0xff]; _ = std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable; }
+        \\fn sum(x: u32, y: u32) void { var buf: [3]u8 = undefined; const v: u32 = (x & 0xff) + y; _ = std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable; }
+        \\fn rest(x: u32) void { var buf: [2]u8 = undefined; switch (x) { 0...99 => {}, else => _ = std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable } }
+        \\fn other(x: u32, y: u32) void { var buf: [2]u8 = undefined; switch (y) { 0...99 => _ = std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable, else => {} } }
+    ,
+        \\5:86 {d} of u32 start: 10 > 4
+        \\5:149 {d} of u16 port: 5 > 4
+        \\6:121 {d} of u32 v: 10 > 3
+        \\7:126 {d} of u32 v: 10 > 3
+        \\8:123 {d} of u32 x: 10 > 2
+        \\9:120 {d} of u32 x: 10 > 2
+        \\
+    );
+}
+
+test "who picks an anytype's type: asked once for each parameter, however they call one another (#462)" {
+    try expectFits(
+        \\const std = @import("std");
+        \\fn itself(x: anytype) void { var buf: [8]u8 = undefined; _ = std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable; itself(x); itself(x); itself(x); itself(x); itself(x); itself(x); itself(x); itself(x); itself(x); itself(x); }
+        \\fn even(x: anytype, n: u8) void { var buf: [8]u8 = undefined; _ = std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable; if (n > 0) odd(n - 1, x); }
+        \\fn odd(n: u8, x: anytype) void { if (n > 0) even(x, n - 1); }
+        \\fn start() void { even(@as(u8, 1), 4); itself(@as(u8, 1)); }
+        \\pub fn walk(x: anytype) void { a1(x); }
+        \\fn a1(x: anytype) void { a2(x); }
+        \\fn a2(x: anytype) void { a3(x); }
+        \\fn a3(x: anytype) void { a4(x); a1(x); }
+        \\fn a4(x: anytype) void { a5(x); }
+        \\fn a5(x: anytype) void { a6(x); }
+        \\fn a6(x: anytype) void { a7(x); }
+        \\fn a7(x: anytype) void { a8(x); }
+        \\fn a8(x: anytype) void { a9(x); }
+        \\fn a9(x: anytype) void { var buf: [8]u8 = undefined; _ = std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable; }
+        \\fn shown(x: anytype) void { var buf: [8]u8 = undefined; _ = std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable; }
+        \\const S = struct { fn show(s: S, x: anytype) void { _ = s; shown(x); } };
+        \\pub fn method(s: S, x: anytype) void { s.show(x); }
+    ,
+        \\15:90 {d} of anytype x: 40 > 8
+        \\16:93 {d} of anytype x: 40 > 8
+        \\
+    );
 }
 
 test "Int.longest is the most std.fmt prints" {

@@ -88,7 +88,10 @@ local made from it, earlier in the function counts as a bound, since a
 bound can take many shapes; one made from an integer with
 `@floatFromInt`, which prints no longer than the integer; a local made
 with a remainder (`@mod`, `@rem` or `%`), which is less than what it
-divides by; a constant whose value is a literal; an anytype parameter of a
+divides by, or cut down by a mask or a shift to the right (`x & 0xff`,
+`x >> 24`); a constant whose value is a literal, in the function or in a
+container around it; a value printed in a prong of a `switch` on it that
+names its values (`0...99 => ...`, not `else`); an anytype parameter of a
 private function every call
 to which, in the file, passes a type the file decides (`writeInt(count)`
 with `count: u64`); and a value whose type is not written and the caller
