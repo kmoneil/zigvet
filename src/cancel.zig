@@ -349,7 +349,7 @@ const Rule = struct {
         if (t.callee(callee)) |found| {
             const set = t.aliased(errorSetOf(tree, found[0]) orelse return false);
             if (tree.nodeTag(set) == .error_set_decl) return tree.lastToken(set) - tree.firstToken(set) <= 4 and holdsCanceled(t, set, 0);
-            return namesStd(t, set, &.{ "std", "Io", "Cancelable" }, 0);
+            return t.namesStd(set, &.{ "std", "Io", "Cancelable" }, 0);
         }
         for ([_][]const u8{ "sleep", "checkCancel", "futexWait", "futexWaitTimeout", "lockShared" }) |n| if (std.mem.eql(u8, name, n)) return true;
         return false;
@@ -384,7 +384,7 @@ const Rule = struct {
         if (!client_calls.has(tree.tokenSlice(name))) return null;
         const t = r.types;
         const written = t.typeOf(receiver, 0) orelse return null;
-        return if (namesStd(t, types.pointee(tree, written) orelse written, &.{ "std", "http", "Client" }, 0)) callee else null;
+        return if (t.namesStd(types.pointee(tree, written) orelse written, &.{ "std", "http", "Client" }, 0)) callee else null;
     }
 
     /// Whether `callee` names a function of the file's own whose error set,
@@ -963,7 +963,7 @@ fn holdsCanceled(t: Types, set: Node.Index, depth: u8) bool {
         },
         .identifier => return holdsCanceled(t, t.declaredValue(set) orelse return false, depth + 1),
         .field_access => {
-            if (namesStd(t, set, &.{ "std", "Io", "Cancelable" }, 0)) return true;
+            if (t.namesStd(set, &.{ "std", "Io", "Cancelable" }, 0)) return true;
             // A set a type of the file declares: `Client.InitError`.
             const of, const name = tree.nodeData(set).node_and_token;
             const container = t.containerOf(of, 0) orelse return false;
@@ -996,7 +996,7 @@ fn withoutCanceled(t: Types, set: Node.Index, depth: u8) bool {
             return withoutCanceled(t, lhs, depth + 1) and withoutCanceled(t, rhs, depth + 1);
         },
         .identifier => return withoutCanceled(t, t.declaredValue(set) orelse return false, depth + 1),
-        .field_access => return namesStd(t, set, &.{ "std", "mem", "Allocator", "Error" }, 0),
+        .field_access => return t.namesStd(set, &.{ "std", "mem", "Allocator", "Error" }, 0),
         else => return false,
     }
 }
@@ -1019,32 +1019,6 @@ fn brokenLoop(t: Types, node: Node.Index) ?Node.Index {
         return if (body == child) parent else null;
     }
     return null;
-}
-
-/// Whether `node` writes the declaration of std at `path` (`std`, `http`,
-/// `Client`): `std.http.Client`, `@import("std").http.Client`, or a name a
-/// container around it declares as it or a part of it (`const Client =
-/// std.http.Client;`, `const http = std.http;`).
-fn namesStd(t: Types, node: Node.Index, path: []const []const u8, depth: u8) bool {
-    const tree = t.tree;
-    if (depth > 8) return false;
-    switch (tree.nodeTag(node)) {
-        .field_access => {
-            const lhs, const field = tree.nodeData(node).node_and_token;
-            if (path.len < 2 or !std.mem.eql(u8, tree.tokenSlice(field), path[path.len - 1])) return false;
-            return namesStd(t, lhs, path[0 .. path.len - 1], depth + 1);
-        },
-        .identifier => {
-            if (path.len == 1 and syntax.isName(tree, node, "std")) return true;
-            return namesStd(t, t.declaredValue(node) orelse return false, path, depth + 1);
-        },
-        .builtin_call_two, .builtin_call_two_comma => {
-            if (path.len != 1 or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return false;
-            const arg = tree.nodeData(node).opt_node_and_opt_node[0].unwrap() orelse return false;
-            return tree.nodeTag(arg) == .string_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(arg)), "\"std\"");
-        },
-        else => return false,
-    }
 }
 
 /// Whether `handler` names error.Canceled or calls `recancel`: it has

@@ -481,6 +481,28 @@ pub const Types = struct {
         return t.tree.fullVarDecl(decl).?.ast.init_node.unwrap();
     }
 
+    /// Whether `node` writes the declaration of std at `path` (`std`, `http`,
+    /// `Client`): `std.http.Client`, `@import("std").http.Client`, or a
+    /// `const` that is it or a part of it (`const Client = std.http.Client;`,
+    /// `const http = std.http;`).
+    pub fn namesStd(t: Types, node: Node.Index, path: []const []const u8, depth: u8) bool {
+        const tree = t.tree;
+        if (depth > 8) return false;
+        switch (tree.nodeTag(node)) {
+            .field_access => {
+                const lhs, const field = tree.nodeData(node).node_and_token;
+                if (path.len < 2 or !std.mem.eql(u8, tree.tokenSlice(field), path[path.len - 1])) return false;
+                return t.namesStd(lhs, path[0 .. path.len - 1], depth + 1);
+            },
+            .identifier => {
+                if (path.len == 1 and syntax.isName(tree, node, "std")) return true;
+                return t.namesStd(t.constInit(node) orelse return false, path, depth + 1);
+            },
+            .builtin_call_two, .builtin_call_two_comma => return path.len == 1 and importsStd(tree, node),
+            else => return false,
+        }
+    }
+
     /// The type `type_expr` stands for, when it is a name the file gives a
     /// pointer, an array or an optional type, itself or through other
     /// names: `*Node` for `Ref` with `const Ref = *Node;`. Else
@@ -960,6 +982,13 @@ const Changing = struct {
         c.ready = true;
     }
 };
+
+/// Whether the builtin call `node` is `@import("std")`.
+fn importsStd(tree: *const Ast, node: Node.Index) bool {
+    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return false;
+    const arg = tree.nodeData(node).opt_node_and_opt_node[0].unwrap() orelse return false;
+    return tree.nodeTag(arg) == .string_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(arg)), "\"std\"");
+}
 
 /// The name of `fn_decl`, empty for one declared with none
 /// (`fn (x: u8) void {}`), which parses and which only the compiler

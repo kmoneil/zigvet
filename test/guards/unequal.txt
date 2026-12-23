@@ -1,0 +1,50 @@
+# unequal's guards (#508): each what keeps a report out, and the edit that
+# takes it away. Run with scripts/guardcheck.sh; with any one of them
+# gone, a test must fail.
+file src/unequal.zig
+
+== only std's expectEqual, not the file's own or another's
+-        if (t.namesStd(callee, &.{ "std", "testing", name }, 0)) return name;
++        if (t.namesStd(callee, &.{ "std", "testing", name }, 0) or t.tree.nodeTag(callee) == .field_access or t.tree.nodeTag(callee) == .identifier) return name;
+
+== a call that is tried or returned, not one meant to fail
+-        if (!isTried(t, node)) continue;
++        if (!isTried(t, node) and i == 0) continue;
+
+== of two arguments
+-        if (call.ast.params.len != 2) continue;
++        if (call.ast.params.len < 2) continue;
+
+== an error, and not a value of another type
+-    return kindOf(t, valueType(t, n, 0) orelse return false, 0) == .err;
++    return kindOf(t, valueType(t, n, 0) orelse return false, 0) != .optional;
+
+== an error against another error
+-        .err, .unknown => null,
++        .unknown => null,
++        .err => of,
+
+== a type the file does not show
+-        .err, .unknown => null,
++        .err => null,
++        .unknown => of,
+
+== a call that may fail gives an error union, which holds an error
+-    if (!tried and types.canFail(tree, fn_decl)) return null;
++    if (tried and !types.canFail(tree, fn_decl)) return null;
+
+== a name captured is an error only where a catch or an else captures it
+-        if (captured) |token| if (std.mem.eql(u8, tree.tokenSlice(token), name)) return true;
++        if (captured) |token| if (token > 0 or std.mem.eql(u8, tree.tokenSlice(token), name)) return true;
+
+== the else that captures the error, not the branch before it
+-            .@"if" => if (tree.fullIf(parent).?.ast.else_expr == child.toOptional()) tree.fullIf(parent).?.error_token else null,
++            .@"if" => tree.fullIf(parent).?.error_token,
+
+== the hint: a type is written only where its name says the same
+-    return t.declaredVariable(use, name) == declared;
++    return t.declaredVariable(use, name) == declared or name.len > 0;
+
+== the hint: an optional of what is no error is not written for one
+-    if (kindOf(t, payload, 0) == .other) {
++    if (kindOf(t, payload, 0) == .other and tree.nodeTag(other) == .root) {

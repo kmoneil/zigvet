@@ -14,7 +14,7 @@ const quoted = @import("quoted.zig");
 
 /// Every rule, by the one lowercase word that names it in reports and in
 /// allow comments.
-pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot, unseen, shallow, mixed, untested };
+pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot, unseen, shallow, mixed, untested, unequal };
 
 /// Where a value made on the stack leaves the function that made it, or,
 /// for `outer_local` and `branch_local`, the turn of the loop or the
@@ -107,6 +107,7 @@ pub const Finding = struct {
         shallow: Shallow,
         mixed: Mixed,
         untested: Untested,
+        unequal: Unequal,
         allow: Allow,
     };
 
@@ -702,6 +703,19 @@ pub const Finding = struct {
         optional: []const u8,
     };
 
+    pub const Unequal = struct {
+        /// The function called: `expectEqual`.
+        callee: []const u8,
+        /// The argument that is an error, as written: `want`.
+        err: []const u8,
+        /// The one that is not: `parser.failure`.
+        other: []const u8,
+        /// Its type, as written: `?Error`.
+        type: []const u8,
+        /// Whether it may hold the same error: an optional of an error.
+        both: bool,
+    };
+
     pub const Unseen = struct {
         /// What is reported, as written: the `@hasDecl`, or a call of the
         /// generic function it is in.
@@ -797,6 +811,7 @@ pub const Finding = struct {
             .shallow => .shallow,
             .mixed => .mixed,
             .untested => .untested,
+            .unequal => .unequal,
             .allow => null,
         };
     }
@@ -1023,6 +1038,7 @@ fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .unseen => |u| try writeUnseen(w, u),
         .shallow => |s| try w.print("`{s}` frees the box `{s}` points to, not what `{s}` put in `{s}`: when {s} here, that leaks", .{ s.release, s.box, s.fill, s.place, s.fails }),
         .untested => |u| try w.print("nothing is expected when `{s}` is null: the `if` has no `else` and its body only expects, so the test passes with none of it run", .{u.optional}),
+        .unequal => |u| try writeUnequal(w, u),
         .mixed => |m| try w.print("Zig groups this as `{s}`: `&`, `^` and `|` share one precedence, left to right, where C, Rust and Python bind `&` tighter than `^` and `^` tighter than `|`, and read `{s}`", .{ m.zig, m.c }),
         .remainder => |r| try w.print("`{s}` is `@mod({s}, {s})` by hand, and its product overflows for `{s}` near its type's minimum, where `@mod` gives the answer: a panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast", .{ r.expression, r.dividend, r.divisor, r.dividend }),
         .allow => |a| switch (a) {
@@ -1077,6 +1093,11 @@ fn writeLent(w: *Writer, e: Finding.Escape) Writer.Error!void {
 
 /// moot's message: the saturating case, the test that rules it out, and
 /// what each build mode does with the two.
+fn writeUnequal(w: *Writer, u: Finding.Unequal) Writer.Error!void {
+    try w.print("`{s}` is an error and `{s}` a `{s}`, which `{s}` never finds equal: it takes the two as one type, an error union, with the error as its error and the other as its payload, and fails ", .{ u.err, u.other, u.type, u.callee });
+    try w.writeAll(if (u.both) "even when both hold the same error" else "whatever they hold");
+}
+
 fn writeMoot(w: *Writer, m: Finding.Moot) Writer.Error!void {
     const stop = if (m.up) "its type's maximum" else "0";
     if (m.unreachable_if) {

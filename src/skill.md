@@ -7,19 +7,18 @@ description: Finds Zig code that compiles clean in every build mode and is still
 
 zigvet reads Zig source with the compiler's own parser, with no build or
 configuration, and reports code the compiler accepts in every build
-mode that is almost certainly a bug. It reads Zig's standard library and
-compiler in under a second, so run it after every change.
+mode that is almost certainly a bug. It reads Zig's standard library in
+under a second, so run it after every change.
 
-Every rule is a bug that passes tests: it goes wrong on an error path
+Nearly every rule is a bug that passes tests: it goes wrong on an error path
 tests seldom take, in memory nothing has written over yet, or in a
 release build only. A passing test is no sign a finding is wrong.
 
 ## The loop
 
 Run it from the project's root, over everything that holds Zig:
-`zigvet .`, or `zigvet build.zig src`. Silence and exit 0 mean nothing
-was found.
-Each finding says where, which rule, and what is wrong, and on the next
+`zigvet .`, or `zigvet build.zig src`. Silence and exit 0 mean it found
+nothing. Each finding says where, which rule, and what is wrong, and on the next
 line how to fix it:
 
 ```console
@@ -28,19 +27,19 @@ src/auth.zig:2:28: escape: anonymous array made here leaves scopes through retur
     hint: make it comptime-known (`comptime` on the runtime elements) or a container-level const
 ```
 
-Read the rule's part (`zigvet skill escape` prints this one's: what it
-catches, an example and the fix), change the code, and run zigvet again
+Read the rule's part (`zigvet skill escape` prints this one's, with an
+example and the fix), change the code, and run zigvet again
 until it is silent. Fix the bug the finding names, not the shape the rule
 saw: code moved about until the report goes away still has the bug.
 
-`--summary` ends the run with a line on stderr saying how many files were
-checked and what each rule found.
+`--summary` ends the run with a line on stderr: how many files it
+checked, and each rule's count.
 
 ## The rules
 
 Each rule is one lowercase word, the name a report and an allow comment
-use. `zigvet skill escape kept` prints two rules' parts. zigvet's tests
-run every example: the first trips its rule, and the fix reports nothing.
+use. `zigvet skill escape kept` prints two rules' parts. Every example is
+tested: the first trips its rule, and the fix reports nothing.
 
 - escape: a pointer or slice into stack memory leaves the function that
   made it.
@@ -129,6 +128,8 @@ run every example: the first trips its rule, and the fix reports nothing.
 - skipped: an `errdefer` that prints, run by a test's skip; a
   skip said as `return;`.
 - untested: in a test, an `expect` alone under `if (optional) |v|`.
+- unequal: `expectEqual` of an error and an optional, which never
+  passes.
 
 ### escape
 
@@ -1766,6 +1767,40 @@ test "logging in gives the session a new cookie" {
 }
 ```
 
+### unequal
+
+`expectEqual` of an error and of something that is not one. It takes both
+as one type, and for an error and an optional that is an error union: the
+error is its error, the optional its payload, and the two are never
+equal. Here the test fails with "expected error.Invalid, found
+error.Invalid".
+
+```zig
+const std = @import("std");
+
+const Parser = struct { failure: ?anyerror = null };
+
+test "the error is kept" {
+    const p: Parser = .{ .failure = error.Invalid };
+    try std.testing.expectEqual(error.Invalid, p.failure);
+}
+```
+
+Write the error as the optional's type, as here, or unwrap the optional
+(`p.failure.?`) where a null is a mistake of its own. A call that can fail
+gives an error union, and is compared with an error as it stands.
+
+```zig
+const std = @import("std");
+
+const Parser = struct { failure: ?anyerror = null };
+
+test "the error is kept" {
+    const p: Parser = .{ .failure = error.Invalid };
+    try std.testing.expectEqual(@as(?anyerror, error.Invalid), p.failure);
+}
+```
+
 ## When a finding looks wrong
 
 Take it as a bug until shown otherwise, and show it with a test that
@@ -1829,8 +1864,7 @@ test_step.dependOn(&lint.step);
 ```
 
 `setCwd` makes paths print from the project's root, as an editor and a
-CI annotation want them. A command with no output files runs every time
-rather than being cached.
+CI annotation want them. With no output files, it runs every time.
 
 With nothing installed, as a package pinned to a release tag:
 `zig fetch --save git+https://github.com/kmoneil/zigvet#v<version>`, then
@@ -1842,7 +1876,7 @@ lint.setCwd(b.path("."));
 lint.addArgs(&.{ "build.zig", "src" });
 ```
 
-In CI, `zigvet --format github src` puts each finding on the pull
+In CI, `zigvet --format github src` puts findings on the pull
 request's diff.
 
 ## Reading the output
@@ -1885,8 +1919,8 @@ what it could read.
   types the file declares, not what the compiler infers. A shape spread
   across files or behind a helper may not be seen, so no finding is not
   proof of no bug.
-- `zigvet --help` prints every flag, `zigvet skill` this guide
-  without the rules' parts, `zigvet skill --all` the whole of it, and
+- `zigvet --help` prints every flag, `zigvet skill` this guide,
+  `zigvet skill --all` the rules' parts as well, and
   `zigvet skill --install <dir>` writes `<dir>/zigvet/SKILL.md`, which
   has an agent run `zigvet skill`. To check a directory named `skill`,
   name it `./skill`.
