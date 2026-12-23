@@ -57,14 +57,29 @@ container-level constant set to one, or a field of the context that the
 fuzz call writes as one
 (`std.testing.fuzz(Context{ .gpa = std.heap.page_allocator }, ...)`).
 
-What holds the memory is the local the call's result is bound to, or else
-the receiver it is called on (`seen` of `seen.append`). The call is
-reported unless the target gives it back: a call there, deferred or not
+What holds the memory is the local or place the call's result is stored
+in, a field of an initializer it is written in (`t.b` of
+`const t: T = .{ .b = try gpa.dupe(u8, s) };`), the receiver it is called
+on (`seen` of `seen.append`), or the container it is put into. The call is
+reported unless the target gives that back: a call there, deferred or not
 (an `errdefer` runs only on failure), that frees, destroys, deinits, resets
 or clears what holds it (`gpa.free(copy)`, `list.deinit(gpa)`,
 `arena.reset(.retain_capacity)`, or `list.clearRetainingCapacity()`, whose
-capacity stops growing at the largest input). A call in the arguments of
-one that is reported is left to that one.
+capacity stops growing at the largest input), or each item of the container
+(`for (list.items) |x| gpa.free(x);`), itself or in a function of the file
+it hands them to ([#492](https://github.com/kmoneil/zigvet/issues/492)). A
+local that is stored in something, or put into it, is given back with it. A
+call in the arguments of one that is reported is left to that one.
+
+A call that hands the allocator to a function takes memory when that
+function keeps what it takes with it. One of the file's own is read, with
+the parameter as the allocator, and so is one of another file checked in
+the same run: `try validate(std.heap.page_allocator, s)`, with a `validate`
+that frees its copy, takes none. A function of the standard library is
+taken to keep it, and so is a method with the name of one of its
+containers' (`ctx.seen.append(gpa, x)`) where nothing shows the type.
+Nothing is said of a function that cannot be read, nor of what is in
+`std.testing`: `checkAllAllocationFailures` looks for leaks itself.
 
 Not reported: memory from `std.testing.allocator`, or from an arena or
 other allocator made on it, which the runner checks after each input;
@@ -72,14 +87,10 @@ memory made once and kept for every later input, in the branch that fills
 a container-level `var` the first time it is found empty and stores into it
 (`keywords orelse made: { ...; keywords = parsed; ... }`,
 `if (cache == null) { cache = ...; }` with `null` on either side, or the
-`else` of `if (cache != null)`); a call that hands the allocator to one of
-the file's own functions that gives back all it takes with it, read one
-level with the parameter as the allocator
-(`try validate(std.heap.page_allocator, s)`, with a `validate` that frees
-its copy); the `test` block that calls `fuzz`, which runs once; a function
-the target calls that takes from such an allocator itself, rather than one
-it is handed; and a container that carries its own allocator, grown without
-naming one.
+`else` of `if (cache != null)`); the `test` block that calls `fuzz`, which
+runs once; a function the target calls that takes from such an allocator
+itself, rather than one it is handed; and a container that carries its own
+allocator, grown without naming one.
 
 ## Targets behind a wrapper
 

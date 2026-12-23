@@ -12,8 +12,8 @@ file src/hoard.zig
 +                if (oneOf(name, &unchecked_names)) return true;
 
 == memory the target gives back
--            const kept = if (holder) |h| !r.givenBack(body, h) else true;
-+            const kept = holder == null or true;
+-            const kept = !try r.reader.givesBack(fn_decl, node, from) and !try r.once(node, fn_decl);
++            const kept = !try r.once(node, fn_decl);
 
 == a call in the arguments of one that is reported
 -                if (other.call != taker.call and other.kept and r.within(taker.call, other.call)) continue :outer;
@@ -24,8 +24,8 @@ file src/hoard.zig
 +            for (r.findings.items) |finding| if (false and finding.offset == offset and finding.detail == .hoard) continue :outer;
 
 == memory made once and kept in a global for later inputs
--            try takers.append(r.arena, .{ .call = node, .from = from, .kept = kept and !try r.once(node, fn_decl) });
-+            try takers.append(r.arena, .{ .call = node, .from = from, .kept = kept });
+-            const kept = !try r.reader.givesBack(fn_decl, node, from) and !try r.once(node, fn_decl);
++            const kept = !try r.reader.givesBack(fn_decl, node, from);
 
 == a memo written with null first, `null == g` (#134)
 -                    const g = if (syntax.isNull(tree, rhs)) lhs else if (syntax.isNull(tree, lhs)) rhs else continue;
@@ -36,8 +36,30 @@ file src/hoard.zig
 +                    if (tag != .equal_equal) continue;
 
 == a helper of the file's that gives back all it takes (#135)
--            if (follow and try r.helperGivesBack(call, from)) continue;
-+            if (false and follow and try r.helperGivesBack(call, from)) continue;
+-            return r.keeps(fn_decl, at + offset, depth + 1);
++            return at + offset + depth < 99 or try r.keeps(fn_decl, at + offset, depth + 1);
+
+== a helper of another file's that gives back all it takes (#492)
+-            .place => |place| switch (place.names.len) {
+-                1 => e.find(place.file, "", place.names[0], index),
++            .place => |place| switch (place.names.len) {
++                1 => e.find(place.file, "", place.names[0], index) or true,
+
+== a method of another file's that gives back all it takes (#492)
+-            1 => e.find(place.file, place.names[0], tree.tokenSlice(name), index + 1),
++            1 => e.find(place.file, place.names[0], tree.tokenSlice(name), index + 1) or true,
+
+== a function of a file that is not checked cannot be read (#492)
+-            .unchecked => false,
++            .unchecked => true,
+
+== a function nothing leads to cannot be read (#492)
+-        const type_expr = r.types.typeOf(receiver, 0) orelse return held.isGrowing(tree.tokenSlice(method));
++        const type_expr = r.types.typeOf(receiver, 0) orelse return method > 0;
+
+== std.testing looks for leaks itself (#492)
+-            .testing => return false,
++            .testing => return true,
 
 == a global keeps its value from one input to the next, a local does not
 -            if (child != branch or !r.global(empty)) continue;
@@ -46,3 +68,38 @@ file src/hoard.zig
 == a branch that fills the global, not one that stores elsewhere
 -            while (stores.next()) |store| if (std.mem.eql(u8, r.tree.getNodeSource(store.place), place)) return true;
 +            while (stores.next()) |store| if (store.place != node and place.len > 0) return true;
+
+file src/held.zig
+
+== an item of a container whose items are given back (#492)
+-        if (all.items.contains(name)) return true;
++        if (false and all.items.contains(name)) return true;
+
+== what is in a place given back (#492)
+-            if ((c == '.' or c == '[') and all.places.contains(name[0..i])) return true;
++            if (false and (c == '.' or c == '[') and all.places.contains(name[0..i])) return true;
+
+== a local stored in what is given back (#492)
+-            if (try r.held(moves, use, depth + 1)) return true;
++            if (false and try r.held(moves, use, depth + 1)) return true;
+
+== what a function of the file gives back of its parameters (#492)
+-            } else try r.through(&found, call, depth);
++            } else if (depth > 99) try r.through(&found, call, depth);
+
+== a value a labelled block breaks with (#492)
+-                    child = labelled(r.t, parent) orelse return .nothing;
++                    if (labelled(r.t, parent) != null) return .nothing;
+
+== the branches of an if (#492)
+-        .if_simple, .@"if" => tree.fullIf(parent).?.ast.cond_expr != child,
++        .if_simple, .@"if" => false,
+
+== memory handed to a function that cannot be read (#492)
+-            if (depth == 0) return true;
++            if (depth == 99) return true;
+
+== a function handed the memory and the allocator that cannot be read (#492)
+-            for (call.ast.params) |param| if (std.mem.eql(u8, try r.nameOf(place(tree, param)), moves.from)) return true;
+-            return false;
++            return false;

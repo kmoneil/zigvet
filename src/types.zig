@@ -1012,7 +1012,7 @@ pub fn captureIndex(tree: *const Ast, first: Ast.TokenIndex, name: []const u8) ?
 
 /// Which of `|a, *b|`, starting at `first`, is `name`, and whether it is
 /// held by pointer.
-fn captureAt(tree: *const Ast, first: Ast.TokenIndex, name: []const u8) ?struct { index: usize, by_pointer: bool } {
+pub fn captureAt(tree: *const Ast, first: Ast.TokenIndex, name: []const u8) ?struct { index: usize, by_pointer: bool } {
     var token = first;
     var index: usize = 0;
     while (true) : (index += 1) {

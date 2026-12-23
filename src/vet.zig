@@ -68,6 +68,9 @@ pub const Across = struct {
     /// For hoard: the wrappers around a fuzz call the files declare, and
     /// how this file's names reach them.
     wrapped: ?hoard.Wrapped = null,
+    /// For hoard: the functions the files declare that keep memory they
+    /// take from an allocator they are handed.
+    keepers: ?hoard.Elsewhere = null,
     /// For twice: what the files declare that a release in this one may
     /// lead to, and how this file's names reach them.
     elsewhere: ?twice.Elsewhere = null,
@@ -149,7 +152,7 @@ pub fn findings(arena: Allocator, tree: *const Ast, across: Across) Allocator.Er
     try flush.check(arena, t, &all);
     try cached.check(arena, t, &all);
     try leak.check(arena, t, &all);
-    try hoard.check(arena, t, &all, across.wrapped);
+    try hoard.check(arena, t, &all, across.wrapped, across.keepers);
     try positional.check(arena, t, &all);
     try race.check(arena, t, &all);
     try wrap.check(arena, t, &all);
