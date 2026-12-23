@@ -14,7 +14,7 @@ const quoted = @import("quoted.zig");
 
 /// Every rule, by the one lowercase word that names it in reports and in
 /// allow comments.
-pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot, unseen, shallow, mixed, untested, unequal };
+pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot, unseen, shallow, mixed, untested, unequal, digits };
 
 /// Where a value made on the stack leaves the function that made it, or,
 /// for `outer_local` and `branch_local`, the turn of the loop or the
@@ -108,6 +108,7 @@ pub const Finding = struct {
         mixed: Mixed,
         untested: Untested,
         unequal: Unequal,
+        digits: Digits,
         allow: Allow,
     };
 
@@ -706,6 +707,21 @@ pub const Finding = struct {
         optional: []const u8,
     };
 
+    pub const Digits = struct {
+        /// The step, as written: `n = n * 10 + (c - '0')`.
+        step: []const u8,
+        /// The number: `n`.
+        number: []const u8,
+        /// Its type, as written: `usize`.
+        type: []const u8,
+        /// The text the digits are read from, as written: `text`. Null for
+        /// characters a call gives.
+        text: ?[]const u8,
+        /// The fewest digits that overflow the type: 20 for a `u64`. Null
+        /// where the file does not show its width.
+        from: ?u64,
+    };
+
     pub const Unequal = struct {
         /// The function called: `expectEqual`.
         callee: []const u8,
@@ -815,6 +831,7 @@ pub const Finding = struct {
             .mixed => .mixed,
             .untested => .untested,
             .unequal => .unequal,
+            .digits => .digits,
             .allow => null,
         };
     }
@@ -1042,6 +1059,7 @@ fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .shallow => |s| try w.print("`{s}` frees the box `{s}` points to, not what `{s}` put in `{s}`: when {s} here, that leaks", .{ s.release, s.box, s.fill, s.place, s.fails }),
         .untested => |u| try w.print("nothing is expected when `{s}` is null: the `if` has no `else` and its body only expects, so the test passes with none of it run", .{u.optional}),
         .unequal => |u| try writeUnequal(w, u),
+        .digits => |d| try writeDigits(w, d),
         .mixed => |m| try w.print("Zig groups this as `{s}`: `&`, `^` and `|` share one precedence, left to right, where C, Rust and Python bind `&` tighter than `^` and `^` tighter than `|`, and read `{s}`", .{ m.zig, m.c }),
         .remainder => |r| try w.print("`{s}` is `@mod({s}, {s})` by hand, and its product overflows for `{s}` near its type's minimum, where `@mod` gives the answer: a panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast", .{ r.expression, r.dividend, r.divisor, r.dividend }),
         .allow => |a| switch (a) {
@@ -1094,13 +1112,25 @@ fn writeLent(w: *Writer, e: Finding.Escape) Writer.Error!void {
     try w.print("`{s}` is kept by `{s}` past its turn of the loop, but `{s}` writes over it on its next call to `next()`{s}", .{ e.what, e.via, e.lender, after });
 }
 
-/// moot's message: the saturating case, the test that rules it out, and
-/// what each build mode does with the two.
+/// digits' message: the step, the text it reads, and how many digits its
+/// number has room for.
+fn writeDigits(w: *Writer, d: Finding.Digits) Writer.Error!void {
+    if (d.text) |text| {
+        try w.print("`{s}` reads as many digits as `{s}` holds", .{ d.step, text });
+    } else try w.print("`{s}` reads digits for as long as they come", .{d.step});
+    try w.print(", with nothing in the loop to bound them, and `{s}`, a `{s}`, can overflow from ", .{ d.number, d.type });
+    if (d.from) |from| try w.print("{d} of them", .{from}) else try w.writeAll("enough of them");
+    try w.writeAll(": a panic in Debug and ReleaseSafe, a wrong number in ReleaseFast, for whoever writes the text");
+}
+
+/// unequal's message: the two arguments, and what they are taken as.
 fn writeUnequal(w: *Writer, u: Finding.Unequal) Writer.Error!void {
     try w.print("`{s}` is an error and `{s}` a `{s}`, which `{s}` never finds equal: it takes the two as one type, an error union, with the error as its error and the other as its payload, and fails ", .{ u.err, u.other, u.type, u.callee });
     try w.writeAll(if (u.both) "even when both hold the same error" else "whatever they hold");
 }
 
+/// moot's message: the saturating case, the test that rules it out, and
+/// what each build mode does with the two.
 fn writeMoot(w: *Writer, m: Finding.Moot) Writer.Error!void {
     const stop = if (m.up) "its type's maximum" else "0";
     if (m.unreachable_if) {

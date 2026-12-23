@@ -753,6 +753,7 @@ test {
     _ = @import("mixed.zig");
     _ = @import("untested.zig");
     _ = @import("unequal.zig");
+    _ = @import("digits.zig");
     _ = @import("leak.zig");
     _ = @import("owner.zig");
     _ = @import("refill.zig");
