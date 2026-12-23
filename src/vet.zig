@@ -99,7 +99,7 @@ pub fn vetSource(gpa: Allocator, path: []const u8, source: [:0]const u8, across:
 /// many it wrote.
 pub fn vetTree(gpa: Allocator, path: []const u8, tree: *const Ast, across: Across, out: *report.Out) Error!usize {
     if (tree.errors.len > 0) {
-        for (tree.errors) |parse_error| try out.parseError(path, tree.*, parse_error);
+        try out.parseErrors(path, tree);
         return tree.errors.len;
     }
 
@@ -181,22 +181,17 @@ pub fn findings(arena: Allocator, tree: *const Ast, across: Across) Allocator.Er
 
 /// Drops the findings an allow comment covers, adds a report for each allow
 /// comment that covers none, and sorts the lot into source order.
-fn keep(arena: Allocator, source: []const u8, all: []const Finding) Allocator.Error![]Finding {
+fn keep(arena: Allocator, source: []const u8, all: []Finding) Allocator.Error![]Finding {
     const comments = try allow.scan(arena, source);
     const used = try arena.alloc(bool, comments.len);
     @memset(used, false);
+    std.mem.sort(Finding, all, {}, before);
+    var covered: Covered = .{ .where = .{ .source = source } };
     var kept: std.ArrayList(Finding) = .empty;
     for (all) |finding| {
-        if (finding.rule()) |rule| {
-            const line_start = report.lineStart(source, finding.offset);
-            if (allow.covering(source, line_start, rule)) |start| {
-                for (comments, used) |comment, *u| {
-                    if (comment.start == start) u.* = true;
-                }
-                continue;
-            }
-        }
-        try kept.append(arena, finding);
+        if (if (comments.len > 0) covered.by(finding) else null) |start| {
+            if (std.sort.binarySearch(allow.Comment, comments, start, allow.Comment.order)) |i| used[i] = true;
+        } else try kept.append(arena, finding);
     }
     for (comments, used) |comment, u| {
         if (!u) try kept.append(arena, allow.unused(comment));
@@ -204,6 +199,27 @@ fn keep(arena: Allocator, source: []const u8, all: []const Finding) Allocator.Er
     std.mem.sort(Finding, kept.items, {}, before);
     return kept.items;
 }
+
+/// The allow comments that cover the findings of a file, asked in source
+/// order: each line is found from the one before, and what is above it is
+/// read once for a rule, however many findings the line has (#465).
+const Covered = struct {
+    where: report.Locator,
+    /// Where the line last asked about starts, and what covers it, for the
+    /// rules asked for.
+    line: usize = 0,
+    rules: std.EnumMap(report.Rule, ?usize) = .empty,
+
+    /// Where the comment that covers `finding` starts, if one does.
+    fn by(c: *Covered, finding: Finding) ?usize {
+        const rule = finding.rule() orelse return null;
+        const line = c.where.at(finding.offset).line_start;
+        if (line != c.line) c.rules = .empty;
+        c.line = line;
+        if (!c.rules.contains(rule)) c.rules.put(rule, allow.covering(c.where.source, line, rule));
+        return c.rules.getAssertContains(rule);
+    }
+};
 
 fn before(_: void, a: Finding, b: Finding) bool {
     return a.offset < b.offset;
@@ -304,7 +320,7 @@ test "keep puts findings in source order" {
     const first = std.mem.findScalar(u8, source, '&').?;
     const second = std.mem.findScalarPos(u8, source, first + 1, '&').?;
     const detail: Finding.Detail = .{ .escape = .{ .what = "anonymous array", .function = "f", .sink = .@"return" } };
-    const all = [_]Finding{
+    var all = [_]Finding{
         .{ .offset = second, .hint = "", .detail = detail },
         .{ .offset = first, .hint = "", .detail = detail },
     };

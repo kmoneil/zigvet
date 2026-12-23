@@ -533,21 +533,30 @@ const Rule = struct {
         const decl = tree.fullVarDecl(decl_node) orelse return null;
         if (tree.tokenTag(decl.ast.mut_token) == .keyword_const) return init;
         // A `var`: no assignment to it, or to a field of it, in between.
-        const name = tree.tokenSlice(decl.ast.mut_token + 1);
-        const from = tree.lastToken(decl_node);
-        const to = tree.firstToken(node);
-        for (tree.nodes.items(.tag), 0..) |tag, i| {
-            switch (tag) {
-                .assign => {},
-                else => continue,
+        return if (r.assigned(decl_node, tree.tokenSlice(decl.ast.mut_token + 1), tree.firstToken(node))) null else init;
+    }
+
+    /// Whether something between `decl`, a local's declaration, and the
+    /// token `to` assigns to the local, `name`, or to a field of it.
+    fn assigned(r: *Rule, decl: Node.Index, name: []const u8, to: Ast.TokenIndex) bool {
+        const tree = r.tree;
+        const from = tree.lastToken(decl);
+        var buffer: [2]Node.Index = undefined;
+        const block = r.types.parents[@backingInt(decl)].unwrap() orelse return true;
+        const statements = tree.blockStatements(&buffer, block) orelse return true;
+        var mentioning = r.types.mentioning(statements, name);
+        while (mentioning.next()) |place| {
+            if (tree.firstToken(statements[place]) >= to) break;
+            var nodes = r.types.within(statements[place], .everything);
+            while (nodes.next()) |assign| {
+                if (tree.nodeTag(assign) != .assign) continue;
+                const at = tree.nodeMainToken(assign);
+                if (at <= from or at >= to) continue;
+                const root = kept.rootOf(tree, tree.nodeData(assign).node_and_node[0]) orelse continue;
+                if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(root)), name)) return true;
             }
-            const assign: Node.Index = @fromBackingInt(@intCast(i));
-            const at = tree.nodeMainToken(assign);
-            if (at <= from or at >= to) continue;
-            const root = kept.rootOf(tree, tree.nodeData(assign).node_and_node[0]) orelse continue;
-            if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(root)), name)) return null;
         }
-        return init;
+        return false;
     }
 
     /// What `fn_decl` frees when it fails: each parameter, or field of

@@ -236,14 +236,136 @@ const Stored = union(enum) {
 /// evaluated: an optional not null, an error union not an error.
 const Mark = enum { optional, error_union };
 
-/// The mark `mark` among `stored` of the place `read` names, made by the
-/// initializer of `target`. An earlier destructuring target has been stored
-/// whole, so a test of it reads what was stored, not the mark.
-fn markOf(read: Path, mark: Mark, stored: []const Stored, target: Path) ?Stored {
-    for (stored) |s| if (s == .header and s.header.field == null and s.header.mark == mark and
-        read.eql(s.header.place) and target.eql(s.header.target)) return s;
-    return null;
-}
+/// What an assignment has stored by the time an element is evaluated, in
+/// order, and by the place stored to. Each element of an initializer reads
+/// against all that those before it stored, so a read is followed to its
+/// place a part at a time, not compared with every one of them (#465).
+const Memory = struct {
+    held: std.ArrayList(Held) = .empty,
+    places: std.ArrayList(Place) = .empty,
+    /// By a place and a part of it, that part's place in `places`. A
+    /// variable is a part of `top`.
+    parts: std.HashMapUnmanaged(Step, u32, Steps, std.hash_map.default_max_load_percentage) = .empty,
+
+    const Kind = std.meta.Tag(Stored);
+
+    /// Something stored, and what was stored next at the same place.
+    const Held = struct { what: Stored, next: ?u32 = null };
+
+    const Place = struct {
+        /// The first and the last stored at the place itself.
+        first: ?u32 = null,
+        last: ?u32 = null,
+        /// The first of each kind stored in a part of the place that
+        /// reading the place reads.
+        inside: std.EnumArray(Kind, Inside) = .initFill(.{}),
+    };
+
+    /// `deref` is one stored into `b.*`, which a read of `b`, the pointer,
+    /// does not reach, though one of `b.*` does.
+    const Inside = struct { any: ?u32 = null, deref: ?u32 = null };
+
+    const Step = struct { from: u32, part: Path.Part };
+    const top = std.math.maxInt(u32);
+
+    const Steps = struct {
+        pub fn hash(_: Steps, step: Step) u64 {
+            var hasher: std.hash.Wyhash = .init(step.from);
+            hasher.update(switch (step.part) {
+                .field => "f",
+                .index => "i",
+            });
+            hasher.update(switch (step.part) {
+                .field, .index => |text| text,
+            });
+            return hasher.final();
+        }
+
+        pub fn eql(_: Steps, a: Step, b: Step) bool {
+            return a.from == b.from and a.part.eql(b.part);
+        }
+    };
+
+    fn add(m: *Memory, arena: Allocator, what: Stored) Allocator.Error!void {
+        const index: u32 = @intCast(m.held.items.len);
+        try m.held.append(arena, .{ .what = what });
+        const path, const target = switch (what) {
+            .slot => |slot| .{ slot.path, slot.target },
+            .header => |h| .{ h.place, h.target },
+        };
+        const hits = what == .slot or what.header.declared;
+        var place = try m.partOf(arena, top, .{ .field = path.root });
+        for (path.parts, 0..) |part, i| {
+            if (hits and i >= target.parts.len) {
+                const inside = m.places.items[place].inside.getPtr(what);
+                const first = if (i == target.parts.len and target.deref) &inside.deref else &inside.any;
+                if (first.* == null) first.* = index;
+            }
+            place = try m.partOf(arena, place, part);
+        }
+        const at = &m.places.items[place];
+        if (at.last) |last| m.held.items[last].next = index else at.first = index;
+        at.last = index;
+    }
+
+    /// The part `part` of the place `from`, made if it is new.
+    fn partOf(m: *Memory, arena: Allocator, from: u32, part: Path.Part) Allocator.Error!u32 {
+        const entry = try m.parts.getOrPut(arena, .{ .from = from, .part = part });
+        if (!entry.found_existing) {
+            entry.value_ptr.* = @intCast(m.places.items.len);
+            try m.places.append(arena, .{});
+        }
+        return entry.value_ptr.*;
+    }
+
+    /// The first of kind `kind` that reading `read` reads.
+    fn hitBy(m: *const Memory, read: Path, kind: Kind) ?Stored {
+        var place = m.parts.get(.{ .from = top, .part = .{ .field = read.root } }) orelse return null;
+        var found: ?u32 = null;
+        for (read.parts) |part| {
+            found = earlier(found, m.hitAt(place, read, kind));
+            place = m.parts.get(.{ .from = place, .part = part }) orelse break;
+        } else {
+            const inside = m.places.items[place].inside.get(kind);
+            found = earlier(earlier(found, m.hitAt(place, read, kind)), inside.any);
+            if (read.deref) found = earlier(found, inside.deref);
+        }
+        return m.held.items[found orelse return null].what;
+    }
+
+    /// The first of kind `kind` stored at `place` itself, which `read` is
+    /// or is inside, that reading `read` reads.
+    fn hitAt(m: *const Memory, place: u32, read: Path, kind: Kind) ?u32 {
+        var next = m.places.items[place].first;
+        while (next) |i| : (next = m.held.items[i].next) {
+            const what = m.held.items[i].what;
+            if (what == kind and switch (what) {
+                .slot => |slot| slot.hitBy(read),
+                .header => |h| h.hitBy(read),
+            }) return i;
+        }
+        return null;
+    }
+
+    fn earlier(a: ?u32, b: ?u32) ?u32 {
+        return @min(a orelse return b, b orelse return a);
+    }
+
+    /// The mark `mark` of the place `read` names, made by the initializer
+    /// of `target`. An earlier destructuring target has been stored whole,
+    /// so a test of it reads what was stored, not the mark.
+    fn markOf(m: *const Memory, read: Path, mark: Mark, target: Path) ?Stored {
+        var place = m.parts.get(.{ .from = top, .part = .{ .field = read.root } }) orelse return null;
+        for (read.parts) |part| place = m.parts.get(.{ .from = place, .part = part }) orelse return null;
+        var next = m.places.items[place].first;
+        while (next) |i| : (next = m.held.items[i].next) {
+            const s = m.held.items[i].what;
+            if (s == .header and s.header.field == null and s.header.mark == mark and
+                read.deref == s.header.place.deref and target.eql(s.header.target)) return s;
+        }
+        return null;
+    }
+};
 
 /// A read of a mark: what is tested, and for which mark.
 const Test = struct { operand: Node.Index, mark: Mark };
@@ -283,15 +405,6 @@ fn isNull(tree: *const Ast, node: Node.Index) bool {
     return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "null");
 }
 
-/// The first of `stored` of kind `kind` that reading `read` reads.
-fn hitIn(read: Path, stored: []const Stored, kind: std.meta.Tag(Stored)) ?Stored {
-    for (stored) |s| if (s == kind and switch (s) {
-        .slot => |slot| slot.hitBy(read),
-        .header => |h| h.hitBy(read),
-    }) return s;
-    return null;
-}
-
 const Rule = struct {
     arena: Allocator,
     tree: *const Ast,
@@ -299,6 +412,8 @@ const Rule = struct {
     /// The assignment's left side, as a path and as written.
     target: Path = .{ .root = "", .parts = &.{} },
     target_text: []const u8 = "",
+    /// What the assignment has stored so far.
+    memory: Memory = .{},
     /// What the assignment's initializer reads that it has already stored.
     found: std.ArrayList(Finding) = .empty,
     /// Whether the initializer reads any of what the place held before it
@@ -314,8 +429,7 @@ const Rule = struct {
         const target = try r.path(lhs) orelse return;
         try r.begin(tree.getNodeSource(lhs));
         r.target = target;
-        var stored: std.ArrayList(Stored) = .empty;
-        try r.initializer(target, r.placeType(lhs), rhs, &stored);
+        try r.initializer(target, r.placeType(lhs), rhs);
         // A whole struct given its fields by name, none of them read from
         // what it held, is being made afresh, and reading back a field it
         // has just set (`.allocator = self.arena.allocator()`) is how that
@@ -339,15 +453,14 @@ const Rule = struct {
         const last = tree.lastToken(variables[variables.len - 1]);
         const end = tree.tokenStart(last) + tree.tokenSlice(last).len;
         try r.begin(tree.source[tree.tokenStart(tree.firstToken(variables[0]))..end]);
-        var stored: std.ArrayList(Stored) = .empty;
         for (variables, init.ast.elements) |variable, value| {
             // A target declared here is not in scope, so nothing reads it.
             const target = if (tree.fullVarDecl(variable) == null) try r.path(variable) else null;
             if (target) |t| {
                 r.target = t;
-                try r.element(t, r.placeType(variable), value, &stored);
+                try r.element(t, r.placeType(variable), value);
             } else {
-                try r.reads(value, stored.items);
+                try r.reads(value);
             }
         }
         try findings.appendSlice(r.arena, r.found.items);
@@ -357,15 +470,16 @@ const Rule = struct {
     fn begin(r: *Rule, target_text: []const u8) Allocator.Error!void {
         r.target_text = target_text;
         r.reads_old = false;
+        r.memory = .{};
         r.found.clearRetainingCapacity();
     }
 
     /// Checks each element of `init`, an anonymous initializer stored into
-    /// `target`, against what was stored before it, adding what each stores
-    /// to `stored`. `place_type` is `target`'s type, when the file shows it.
-    fn initializer(r: *Rule, target: Path, place_type: ?Node.Index, init: Node.Index, stored: *std.ArrayList(Stored)) Allocator.Error!void {
+    /// `target`, against what was stored before it, adding what each
+    /// stores. `place_type` is `target`'s type, when the file shows it.
+    fn initializer(r: *Rule, target: Path, place_type: ?Node.Index, init: Node.Index) Allocator.Error!void {
         const tree = r.tree;
-        const of = try r.marks(target, place_type, stored);
+        const of = try r.marks(target, place_type);
         const container = if (of) |t| r.containerOf(t) else null;
         var buffer: [2]Node.Index = undefined;
         if (tree.fullStructInit(&buffer, init)) |s| {
@@ -373,7 +487,7 @@ const Rule = struct {
             // taken for a union, its other fields left alone.
             if (s.ast.fields.len == 1) {
                 const declared = if (container) |c| isTaggedUnion(tree, c) else false;
-                if (declared or container == null) try stored.append(r.arena, .{ .header = .{
+                if (declared or container == null) try r.memory.add(r.arena, .{ .header = .{
                     .place = target,
                     .target = r.target,
                     .field = fieldName(tree, s.ast.fields[0]),
@@ -382,33 +496,31 @@ const Rule = struct {
             }
             for (s.ast.fields) |value| {
                 const name = fieldName(tree, value);
-                const field_type = if (container) |c| types.fieldType(tree, c, name) else null;
-                try r.element(try target.with(r.arena, .{ .field = name }), field_type, value, stored);
+                const field_type = if (container) |c| r.types.fieldTypeOf(c, name) else null;
+                try r.element(try target.with(r.arena, .{ .field = name }), field_type, value);
             }
         } else if (tree.fullArrayInit(&buffer, init)) |a| {
             const element_type = if (of) |t| types.elementOf(tree, t) else null;
             for (a.ast.elements, 0..) |value, i| {
-                try r.element(try target.with(r.arena, .{ .index = try r.arena.print("{d}", .{i}) }), element_type, value, stored);
+                try r.element(try target.with(r.arena, .{ .index = try r.arena.print("{d}", .{i}) }), element_type, value);
             }
         }
     }
 
-    /// Adds `target`'s marks to `stored`, and gives what its type holds
+    /// Adds `target`'s marks to what is stored, and gives what its type holds
     /// past them, or the type itself. It is taken for an optional marked
     /// not null, and an error union marked not an error, whatever the file
     /// declares: one it does not declare is read only by a test of its
     /// mark, which proves it one.
-    fn marks(r: *Rule, target: Path, place_type: ?Node.Index, stored: *std.ArrayList(Stored)) Allocator.Error!?Node.Index {
+    fn marks(r: *Rule, target: Path, place_type: ?Node.Index) Allocator.Error!?Node.Index {
         const optional = if (place_type) |t| optionalChild(r.tree, t) else null;
         const error_union = if (place_type) |t| errorPayload(r.tree, t) else null;
-        try stored.appendSlice(r.arena, &.{
-            .{ .header = .{ .place = target, .target = r.target, .field = null, .mark = .optional, .others = false, .declared = optional != null } },
-            .{ .header = .{ .place = target, .target = r.target, .field = null, .mark = .error_union, .others = false, .declared = error_union != null } },
-        });
+        try r.memory.add(r.arena, .{ .header = .{ .place = target, .target = r.target, .field = null, .mark = .optional, .others = false, .declared = optional != null } });
+        try r.memory.add(r.arena, .{ .header = .{ .place = target, .target = r.target, .field = null, .mark = .error_union, .others = false, .declared = error_union != null } });
         return optional orelse error_union orelse place_type;
     }
 
-    fn element(r: *Rule, slot: Path, slot_type: ?Node.Index, value: Node.Index, stored: *std.ArrayList(Stored)) Allocator.Error!void {
+    fn element(r: *Rule, slot: Path, slot_type: ?Node.Index, value: Node.Index) Allocator.Error!void {
         const new: Stored = .{ .slot = .{ .path = slot, .target = r.target } };
         // `.x = p.x` stores what the slot holds already, so a later read of
         // it reads the same, unless an index along it reads what was
@@ -416,24 +528,24 @@ const Rule = struct {
         // old `j` and reads `a[j]` with the new one.
         if (try r.path(value)) |same| if (same.eql(slot)) {
             const found = r.found.items.len;
-            try r.indexReads(value, stored.items);
-            if (r.found.items.len > found) try stored.append(r.arena, new);
+            try r.indexReads(value);
+            if (r.found.items.len > found) try r.memory.add(r.arena, new);
             return;
         };
         // A nested anonymous initializer is written in place too, a field at
         // a time; anything else is evaluated whole, then stored.
         const init = unparen(r.tree, value);
         if (isAnonymousInit(r.tree.nodeTag(init))) {
-            try r.initializer(slot, slot_type, init, stored);
+            try r.initializer(slot, slot_type, init);
         } else {
-            try r.reads(value, stored.items);
+            try r.reads(value);
         }
-        try stored.append(r.arena, new);
+        try r.memory.add(r.arena, new);
     }
 
-    /// Reports each read in `node` of a place that overlaps one of `stored`,
+    /// Reports each read in `node` of a place that overlaps one stored,
     /// and notes a read of what the place held before it was stored to.
-    fn reads(r: *Rule, node: Node.Index, stored: []const Stored) Allocator.Error!void {
+    fn reads(r: *Rule, node: Node.Index) Allocator.Error!void {
         const tree = r.tree;
         switch (tree.nodeTag(node)) {
             // Evaluated at compile time: reads no memory.
@@ -445,44 +557,44 @@ const Rule = struct {
             // An address reads nothing of the place, though its indexes do.
             .address_of => {
                 const operand = tree.nodeData(node).node;
-                if (try r.path(operand) != null) return r.indexReads(operand, stored);
+                if (try r.path(operand) != null) return r.indexReads(operand);
             },
             else => {},
         }
         const tests = tested(tree, node);
-        if (tests) |t| try r.markTest(t, stored);
+        if (tests) |t| try r.markTest(t);
         if (try r.path(node)) |read| {
-            const header = hitIn(read, stored, .header);
+            const header = r.memory.hitBy(read, .header);
             // A tag is never read back on purpose: the read means what the
             // place held, so the place is not being made afresh.
             if (header != null) r.reads_old = true;
             // A slot is named over a header, as what the syntax proves.
-            if (hitIn(read, stored, .slot) orelse header) |s| {
+            if (r.memory.hitBy(read, .slot) orelse header) |s| {
                 try r.report(node, s);
             } else if (read.inside(r.target)) {
                 r.reads_old = true;
             }
-            return r.indexReads(node, stored);
+            return r.indexReads(node);
         }
         var nodes: std.ArrayList(Node.Index) = .empty;
         try children.append(r.arena, tree, node, &nodes);
         for (nodes.items) |child| {
             if (tests != null and child == tests.?.operand) continue;
-            try r.reads(child, stored);
+            try r.reads(child);
         }
     }
 
     /// Reads the operand of `t`, a test of a mark. A place being
     /// initialized has been marked, and the test reads the mark, named over
     /// any slot stored into the place, as what it reads.
-    fn markTest(r: *Rule, t: Test, stored: []const Stored) Allocator.Error!void {
-        if (try r.path(t.operand)) |read| if (markOf(read, t.mark, stored, r.target)) |mark| {
+    fn markTest(r: *Rule, t: Test) Allocator.Error!void {
+        if (try r.path(t.operand)) |read| if (r.memory.markOf(read, t.mark, r.target)) |mark| {
             // As for a tag: the test means what the place held.
             r.reads_old = true;
             try r.report(t.operand, mark);
-            return r.indexReads(t.operand, stored);
+            return r.indexReads(t.operand);
         };
-        try r.reads(t.operand, stored);
+        try r.reads(t.operand);
     }
 
     /// Adds a finding for `node`, which reads `s`.
@@ -500,7 +612,7 @@ const Rule = struct {
     }
 
     /// The indexes along path `node`, which are reads of their own.
-    fn indexReads(r: *Rule, node: Node.Index, stored: []const Stored) Allocator.Error!void {
+    fn indexReads(r: *Rule, node: Node.Index) Allocator.Error!void {
         const tree = r.tree;
         var n = node;
         while (true) switch (tree.nodeTag(n)) {
@@ -508,7 +620,7 @@ const Rule = struct {
             .deref => n = tree.nodeData(n).node,
             .array_access => {
                 const lhs, const index = tree.nodeData(n).node_and_node;
-                try r.reads(index, stored);
+                try r.reads(index);
                 n = lhs;
             },
             else => break,
@@ -903,4 +1015,71 @@ test "an initializer in parentheses is written in place, as without them" {
         \\4:54 a.* -> a.*, b.*, a.*
         \\
     );
+}
+
+test "Memory: a read finds what comparing it with everything stored finds (#465)" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const paths = try somePaths(arena);
+    var random: std.Random.DefaultPrng = .init(465);
+    var hits: usize = 0;
+    for (0..2000) |_| {
+        const stored, const memory = try someStored(arena, random.random(), paths);
+        for (paths) |read| for ([_]Memory.Kind{ .slot, .header }) |kind| {
+            const expected = for (stored, 0..) |what, i| {
+                if (what == kind and switch (what) {
+                    .slot => |slot| slot.hitBy(read),
+                    .header => |h| h.hitBy(read),
+                }) break memory.held.items[i].what;
+            } else null;
+            hits += @intFromBool(expected != null);
+            try std.testing.expectEqualDeep(expected, memory.hitBy(read, kind));
+        };
+    }
+    try std.testing.expect(hits > 1000);
+}
+
+/// Every path of `a` or `b` and up to three parts, with and without `.*`.
+fn somePaths(arena: Allocator) ![]const Path {
+    const parts = [_]Path.Part{ .{ .field = "x" }, .{ .field = "y" }, .{ .index = "0" } };
+    var paths: std.ArrayList(Path) = .empty;
+    for ([_][]const u8{ "a", "b" }) |root| try paths.append(arena, .{ .root = root, .parts = &.{} });
+    var from: usize = 0;
+    for (0..3) |_| {
+        const end = paths.items.len;
+        for (from..end) |i| for (parts) |part| {
+            const longer = try paths.items[i].with(arena, part);
+            try paths.append(arena, longer);
+        };
+        from = end;
+    }
+    for (0..paths.items.len) |i| {
+        var path = paths.items[i];
+        path.deref = true;
+        try paths.append(arena, path);
+    }
+    return paths.items;
+}
+
+/// Four things an assignment to one or more of `paths` may store, in a
+/// list and in a `Memory`.
+fn someStored(arena: Allocator, random: std.Random, paths: []const Path) !struct { []const Stored, Memory } {
+    const stored = try arena.alloc(Stored, 4);
+    var memory: Memory = .{};
+    for (stored) |*what| {
+        const target = paths[random.uintLessThan(usize, paths.len)];
+        var place = target;
+        while (random.boolean()) place = try place.with(arena, if (random.boolean()) .{ .field = "x" } else .{ .index = "0" });
+        what.* = if (random.boolean()) .{ .slot = .{ .path = place, .target = target } } else .{ .header = .{
+            .place = place,
+            .target = target,
+            .field = if (random.boolean()) "x" else null,
+            .others = random.boolean(),
+            .declared = random.boolean(),
+        } };
+        try memory.add(arena, what.*);
+    }
+    return .{ stored, memory };
 }

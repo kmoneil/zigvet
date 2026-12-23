@@ -12,8 +12,8 @@ file src/owner.zig
 +            if (false) continue;
 
 == a var local assigned to before the call
--            if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(root)), name)) return null;
-+            if (false and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(root)), name)) return null;
+-                if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(root)), name)) return true;
++                if (false and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(root)), name)) return true;
 
 == a catch that handles the error, rather than handing it on
 -        .@"catch" => if (rethrows(tree, node)) tree.nodeData(node).node_and_node[0] else return null,

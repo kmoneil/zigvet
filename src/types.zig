@@ -401,7 +401,7 @@ pub const Types = struct {
     /// The local `name` declared in `block` before its statement `child`:
     /// the first of the block so named (`Names`), or with no names
     /// gathered, the first found reading the block down to `child`.
-    fn localBefore(t: Types, block: Node.Index, child: Node.Index, name: []const u8) ?Ast.full.VarDecl {
+    pub fn localBefore(t: Types, block: Node.Index, child: Node.Index, name: []const u8) ?Ast.full.VarDecl {
         const tree = t.tree;
         if (t.names) |names| {
             const decl = names.find(t, block, .variable, name) orelse return null;

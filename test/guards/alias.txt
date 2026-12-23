@@ -26,8 +26,8 @@ file src/alias.zig
 +            return true;
 
 == a struct the file declares is given no tag
--                if (declared or container == null) try stored.append(r.arena, .{ .header = .{
-+                if (true) try stored.append(r.arena, .{ .header = .{
+-                if (declared or container == null) try r.memory.add(r.arena, .{ .header = .{
++                if (true) try r.memory.add(r.arena, .{ .header = .{
 
 == a union with no tag
 -    return tree.tokenTag(main) == .keyword_union and tree.tokenTag(main + 1) == .l_paren;
@@ -38,9 +38,17 @@ file src/alias.zig
 +            if (false and !h.declared) return false;
 
 == a field of the place, tested for null or an error, is not the place
--        read.eql(s.header.place) and target.eql(s.header.target)) return s;
-+        read.inside(s.header.place) and target.eql(s.header.target)) return s;
+-        for (read.parts) |part| place = m.parts.get(.{ .from = place, .part = part }) orelse return null;
++        for (read.parts) |part| place = m.parts.get(.{ .from = place, .part = part }) orelse break;
 
 == the place a test of a mark reads is reported once
 -            if (tests != null and child == tests.?.operand) continue;
 +            if (false and tests != null and child == tests.?.operand) continue;
+
+== a read of a pointer does not reach what was stored through it (#465)
+-            if (read.deref) found = earlier(found, inside.deref);
++            if (true) found = earlier(found, inside.deref);
+
+== of what a read reaches, the first stored is named (#465)
+-        return @min(a orelse return b, b orelse return a);
++        return @max(a orelse return b, b orelse return a);

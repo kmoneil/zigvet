@@ -47,6 +47,7 @@ const types = @import("types.zig");
 /// `arena`.
 pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
     const tree = t.tree;
+    var deinit_fields: DeinitFields = .{};
     for (tree.nodes.items(.tag), 0..) |tag, i| {
         if (tag != .assign) continue;
         const node: Node.Index = @fromBackingInt(@intCast(i));
@@ -54,7 +55,7 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
         const init = initializer(tree, rhs) orelse continue;
         const point = firstFailure(t, init) orelse continue;
         if (!kept.callersKeep(tree, t.parents, place)) continue;
-        if (!setFirst(t, place) or !freedByDeinit(tree, place)) continue;
+        if (!setFirst(t, place) or !try deinit_fields.has(arena, tree, place)) continue;
         if (inInit(tree, t.parents, node)) continue;
         if (resetOnError(t, node, tree.getNodeSource(place))) continue;
         try findings.append(arena, .{
@@ -128,25 +129,33 @@ fn setFirst(t: types.Types, place: Node.Index) bool {
     return tree.tokenTag(decl.ast.main_token) == .keyword_union;
 }
 
-/// Whether a function of the file named `deinit` names `place`'s field
-/// (`.pending` of `self.pending`).
-pub fn freedByDeinit(tree: *const Ast, place: Node.Index) bool {
-    if (tree.nodeTag(place) != .field_access) return false;
-    const field = tree.tokenSlice(tree.nodeData(place).node_and_token[1]);
-    for (tree.nodes.items(.tag), 0..) |tag, i| {
-        if (tag != .fn_decl) continue;
-        const fn_decl: Node.Index = @fromBackingInt(@intCast(i));
-        var buffer: [1]Node.Index = undefined;
-        const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
-        const name = proto.name_token orelse continue;
-        if (!std.mem.eql(u8, tree.tokenSlice(name), "deinit")) continue;
-        const body = tree.nodeData(fn_decl).node_and_node[1];
-        for (tree.firstToken(body)..tree.lastToken(body)) |token| {
-            if (tree.tokenTag(@intCast(token)) == .period and std.mem.eql(u8, tree.tokenSlice(@intCast(token + 1)), field)) return true;
-        }
+/// The names after a `.` in the file's functions named `deinit`, a field one
+/// frees among them (`.pending` of `self.pending`), gathered at the first
+/// question.
+pub const DeinitFields = struct {
+    names: ?std.StringHashMapUnmanaged(void) = null,
+
+    /// Whether `place` is a field that a `deinit` of the file names.
+    pub fn has(d: *DeinitFields, arena: Allocator, tree: *const Ast, place: Node.Index) Allocator.Error!bool {
+        if (tree.nodeTag(place) != .field_access) return false;
+        if (d.names == null) d.names = try gather(arena, tree);
+        return d.names.?.contains(tree.tokenSlice(tree.nodeData(place).node_and_token[1]));
     }
-    return false;
-}
+
+    fn gather(arena: Allocator, tree: *const Ast) Allocator.Error!std.StringHashMapUnmanaged(void) {
+        var names: std.StringHashMapUnmanaged(void) = .empty;
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
+            if (tag != .fn_decl) continue;
+            const fn_decl: Node.Index = @fromBackingInt(@intCast(i));
+            if (!std.mem.eql(u8, types.fnName(tree, fn_decl), "deinit")) continue;
+            const body = tree.nodeData(fn_decl).node_and_node[1];
+            for (tree.firstToken(body)..tree.lastToken(body)) |token| {
+                if (tree.tokenTag(@intCast(token)) == .period) try names.put(arena, tree.tokenSlice(@intCast(token + 1)), {});
+            }
+        }
+        return names;
+    }
+};
 
 /// Whether the function around `node` is named `init...`.
 fn inInit(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.Index) bool {

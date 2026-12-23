@@ -21,6 +21,11 @@ const Rule = report.Rule;
 pub const Comment = struct {
     start: usize,
     meaning: Meaning,
+
+    /// How a comment that starts at `start` sorts against `comment`.
+    pub fn order(start: usize, comment: Comment) std.math.Order {
+        return std.math.order(start, comment.start);
+    }
 };
 
 pub const Meaning = union(enum) {

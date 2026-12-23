@@ -801,11 +801,6 @@ pub fn location(source: []const u8, offset: usize) Ast.Location {
     return from_the_top.at(offset);
 }
 
-/// Where byte `offset` of `source` starts its line.
-pub fn lineStart(source: []const u8, offset: usize) usize {
-    return if (std.mem.findScalarLast(u8, source[0..offset], '\n')) |i| i + 1 else 0;
-}
-
 /// `location` for one place after another of a file: each is counted on
 /// from the line of the one before, so the findings of a file, in source
 /// order, cost one reading of the file and not one each (#420). A place
@@ -1328,13 +1323,19 @@ pub const Out = struct {
         try out.entry(path, loc.line + 1, loc.column + 1, @tagName(f.detail), out.message.written(), f.hint);
     }
 
-    pub fn parseError(out: *Out, path: []const u8, tree: Ast, parse_error: Ast.Error) Writer.Error!void {
+    /// Every parse error of `tree`, each found from the one before.
+    pub fn parseErrors(out: *Out, path: []const u8, tree: *const Ast) Writer.Error!void {
+        var where: Locator = .{ .source = tree.source };
+        for (tree.errors) |parse_error| try out.parseError(path, where.at(tree.tokenStart(parse_error.token)), tree.*, parse_error);
+    }
+
+    /// `loc` is where the error's token is.
+    fn parseError(out: *Out, path: []const u8, loc: Ast.Location, tree: Ast, parse_error: Ast.Error) Writer.Error!void {
         out.tally.parse_errors += 1;
         if (out.format == .text) {
             out.count += 1;
-            return writeParseError(out.w, path, tree, parse_error);
+            return writeParseError(out.w, path, loc, tree, parse_error);
         }
-        const loc = tree.tokenLocation(0, parse_error.token);
         out.message.clearRetainingCapacity();
         try tree.renderError(parse_error, &out.message.writer);
         try out.entry(path, loc.line + 1, loc.column + tree.errorOffset(parse_error) + 1, "error", out.message.written(), null);
@@ -1387,8 +1388,8 @@ fn writeGithub(w: *Writer, text: []const u8, part: enum { path, message }) Write
     };
 }
 
-pub fn writeParseError(w: *Writer, path: []const u8, tree: Ast, parse_error: Ast.Error) Writer.Error!void {
-    const loc = tree.tokenLocation(0, parse_error.token);
+/// `loc` is where the error's token is.
+pub fn writeParseError(w: *Writer, path: []const u8, loc: Ast.Location, tree: Ast, parse_error: Ast.Error) Writer.Error!void {
     const column = loc.column + tree.errorOffset(parse_error);
     try w.print("{s}:{d}:{d}: error: ", .{ path, loc.line + 1, column + 1 });
     try tree.renderError(parse_error, w);
@@ -1425,7 +1426,7 @@ fn expectFormat(format: Format, path: []const u8, source: [:0]const u8, expected
     var out: Out = .init(gpa, &buffer.writer, format);
     defer out.deinit();
     try out.begin();
-    for (tree.errors) |parse_error| try out.parseError(path, tree, parse_error);
+    try out.parseErrors(path, &tree);
     if (tree.errors.len == 0) {
         const amp = std.mem.findScalar(u8, source, '&').?;
         try out.finding(path, location(source, amp), .{

@@ -143,9 +143,9 @@ const Rule = struct {
     types: types.Types,
     /// Every node's parent, as in `types`.
     parents: []const Node.OptionalIndex,
-    /// The names of the file's functions that free one of their
-    /// parameters, found at the first call that frees nothing itself.
-    freeing: ?std.StringHashMapUnmanaged(void) = null,
+    /// The file's functions that free one of their parameters, found at
+    /// the first call that frees nothing itself.
+    freeing: ?Freeing = null,
 
     /// The place `statement` frees, as `releaseOf` finds it, alone or as
     /// the body of an `if` with no `else`, or `if (place) |old| x.free(old)`.
@@ -185,10 +185,10 @@ const Rule = struct {
             .field_access => t.tokenSlice(t.nodeData(call.ast.fn_expr).node_and_token[1]),
             else => return null,
         };
-        if (r.freeing == null) r.freeing = try freeingNames(r.arena, t);
-        if (!r.freeing.?.contains(name)) return null;
+        if (r.freeing == null) r.freeing = try .of(r.arena, t);
+        if (!r.freeing.?.names.contains(name)) return null;
         const fn_decl, const receiver = r.types.callee(call.ast.fn_expr) orelse return null;
-        for (try freedParams(r.arena, t, fn_decl)) |param| {
+        for (r.freeing.?.params.get(fn_decl) orelse return null) |param| {
             // A method's receiver is its first parameter.
             if (param < receiver) continue;
             const at = param - receiver;
@@ -585,53 +585,59 @@ pub fn releaseCall(t: *const Ast, node: Node.Index) ?struct { Node.Index, Node.I
     return null;
 }
 
-/// The names of the file's functions that free one of their parameters, as
-/// `freedParams` finds them.
-fn freeingNames(arena: Allocator, t: *const Ast) Allocator.Error!std.StringHashMapUnmanaged(void) {
-    var names: std.StringHashMapUnmanaged(void) = .empty;
-    for (t.nodes.items(.tag), 0..) |tag, i| {
-        if (tag != .fn_decl) continue;
-        const fn_decl: Node.Index = @fromBackingInt(@intCast(i));
-        if ((try freedParams(arena, t, fn_decl)).len == 0) continue;
-        var buffer: [1]Node.Index = undefined;
-        const proto = t.fullFnProto(&buffer, t.nodeData(fn_decl).node_and_node[0]).?;
-        try names.put(arena, t.tokenSlice(proto.name_token orelse continue), {});
+/// The file's functions that free one of their parameters: their names, a
+/// first check on a call's, and which parameters each frees.
+const Freeing = struct {
+    names: std.StringHashMapUnmanaged(void) = .empty,
+    params: std.AutoHashMapUnmanaged(Node.Index, []const usize) = .empty,
+
+    fn of(arena: Allocator, t: *const Ast) Allocator.Error!Freeing {
+        var freeing: Freeing = .{};
+        for (t.nodes.items(.tag), 0..) |tag, i| {
+            if (tag != .fn_decl) continue;
+            const fn_decl: Node.Index = @fromBackingInt(@intCast(i));
+            const params = try freedParams(arena, t, fn_decl);
+            if (params.len == 0) continue;
+            var buffer: [1]Node.Index = undefined;
+            const proto = t.fullFnProto(&buffer, t.nodeData(fn_decl).node_and_node[0]).?;
+            try freeing.names.put(arena, t.tokenSlice(proto.name_token orelse continue), {});
+            try freeing.params.put(arena, fn_decl, params);
+        }
+        return freeing;
     }
-    return names;
-}
+};
 
 /// The parameters `fn_decl` frees, by index: each one a statement of its
 /// body releases, or a field of it, alone or as the body of an `if` with no
 /// `else` (`self.gpa.free(local.bytes)` frees `local`).
 fn freedParams(arena: Allocator, t: *const Ast, fn_decl: Node.Index) Allocator.Error![]const usize {
-    var buffer: [1]Node.Index = undefined;
-    const proto = t.fullFnProto(&buffer, t.nodeData(fn_decl).node_and_node[0]).?;
     var block: [2]Node.Index = undefined;
     const statements = t.blockStatements(&block, t.nodeData(fn_decl).node_and_node[1]) orelse return &.{};
+    var freed: std.StringHashMapUnmanaged(void) = .empty;
+    for (statements) |statement| {
+        _, const operand = releaseCall(t, alwaysOrIf(t, statement) orelse continue) orelse continue;
+        try freed.put(arena, rootName(t, operand) orelse continue, {});
+    }
+    if (freed.count() == 0) return &.{};
     var found: std.ArrayList(usize) = .empty;
-    var params = proto.iterate(t);
+    var buffer: [1]Node.Index = undefined;
+    var params = t.fullFnProto(&buffer, t.nodeData(fn_decl).node_and_node[0]).?.iterate(t);
     var index: usize = 0;
     while (params.next()) |param| : (index += 1) {
-        const name = t.tokenSlice(param.name_token orelse continue);
-        for (statements) |statement| {
-            var body = statement;
-            if (t.fullIf(statement)) |full| {
-                if (full.ast.else_expr != .none or full.payload_token != null) continue;
-                body = full.ast.then_expr;
-                var inner: [2]Node.Index = undefined;
-                if (t.blockStatements(&inner, body)) |one| {
-                    if (one.len != 1) continue;
-                    body = one[0];
-                }
-            }
-            _, const operand = releaseCall(t, body) orelse continue;
-            if (std.mem.eql(u8, rootName(t, operand) orelse continue, name)) {
-                try found.append(arena, index);
-                break;
-            }
-        }
+        if (freed.contains(t.tokenSlice(param.name_token orelse continue))) try found.append(arena, index);
     }
     return found.items;
+}
+
+/// What `statement` runs: itself, or all of a plain `if`, `free(a)` of
+/// `if (owned) free(a);`. Null for an `if` with an `else` or a capture, or
+/// of more than one statement.
+fn alwaysOrIf(t: *const Ast, statement: Node.Index) ?Node.Index {
+    const full = t.fullIf(statement) orelse return statement;
+    if (full.ast.else_expr != .none or full.payload_token != null) return null;
+    var inner: [2]Node.Index = undefined;
+    const body = t.blockStatements(&inner, full.ast.then_expr) orelse return full.ast.then_expr;
+    return if (body.len == 1) body[0] else null;
 }
 
 /// The variable `node` is reached from: `local` of `local.bytes` or
