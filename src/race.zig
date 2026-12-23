@@ -309,14 +309,15 @@ fn add(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding), no
         break :capture .{
             read.operand,
             try arena.print("{s} ({s}) |{s}|", .{ read.keyword, operand, name }),
-            try arena.print("capture a pointer, `|*{s}|`, which reads only whether it is null and leaves the payload in place", .{
-                if (std.mem.eql(u8, name, "_")) "it" else name,
-            }),
+            if (std.mem.eql(u8, name, "_"))
+                "capture a pointer, `|*it|`, and drop that (`_ = it;`), which reads only whether it is null"
+            else
+                try arena.print("capture a pointer, `|*{s}|`, which reads only whether it is null and leaves the payload in place", .{name}),
         };
     } else .{
         node,
         tree.getNodeSource(node),
-        try arena.print("ask through a pointer, `if ({s}) |*it|`, which reads only whether it is null", .{operand}),
+        try arena.print("ask through a pointer, `if ({s}) |*it|`, and drop that (`_ = it;`), which reads only whether it is null", .{operand}),
     };
     try findings.append(arena, .{
         .offset = tree.tokenStart(tree.firstToken(at)),

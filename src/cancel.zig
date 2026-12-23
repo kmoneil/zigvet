@@ -218,8 +218,6 @@ fn isLoop(tag: Node.Tag) bool {
     };
 }
 
-const hint = "if its error set holds error.Canceled, return that (`catch |err| switch (err) { error.Canceled => |e| return e, else => {} }`), or call `io.recancel()` after handling it";
-
 /// The waits of std.Io, by name: each is declared to return error.Canceled
 /// alone, or it and a timeout.
 const waits = [_][]const u8{ "sleep", "wait", "waitTimeout", "lock", "lockShared", "checkCancel", "futexWait", "futexWaitTimeout" };
@@ -264,7 +262,7 @@ const Rule = struct {
             const function = loopedIn(r.types, node) orelse continue;
             if (!takesIo(tree, function)) continue;
             if (try r.cannotCancel(callee) or try r.returnsNext(node)) continue;
-            try r.dropped(node, hint);
+            try r.dropped(node, null);
             try r.waited.put(r.arena, node, {});
         }
     }
@@ -319,6 +317,37 @@ const Rule = struct {
         var nodes: std.ArrayList(Node.Index) = .empty;
         try children.append(r.arena, tree, node, &nodes);
         for (nodes.items) |child| if (try r.rearmsThrough(child)) return true;
+        return false;
+    }
+
+    /// What to do about the error of `callee` that the catch `node` drops:
+    /// return it as the function around it can, or arm the cancel again.
+    fn dropHint(r: *Rule, node: Node.Index, callee: Node.Index) Allocator.Error![]const u8 {
+        const tree = r.tree;
+        const fn_decl = r.types.enclosingFn(node);
+        const fails = if (fn_decl) |f| types.canFail(tree, f) else true;
+        const leave = if (fails) "|e| return e" else if (fn_decl != null and returnsVoid(tree, fn_decl.?)) "return" else "return ...";
+        if (r.onlyCanceled(callee)) {
+            if (fails) return "return error.Canceled: `try` the call, which has no other error; or call `io.recancel()` after handling it";
+            return r.arena.print("return on error.Canceled, the call's only error (`catch {s}`), or call `io.recancel()` after handling it", .{leave});
+        }
+        return r.arena.print("if its error set holds error.Canceled, return on that (`catch |err| switch (err) {{ error.Canceled => {s}, else => {{}} }}`, or `{s}` when it has no other error), or call `io.recancel()` after handling it", .{ leave, if (fails) "try" else try r.arena.print("catch {s}", .{leave}) });
+    }
+
+    /// Whether `callee`'s error is shown to be error.Canceled alone: a wait
+    /// that no other type of std's has a method of the name of, or a
+    /// function of the file's own whose set is written so. A `switch` on
+    /// such an error has no other prong to write (#471).
+    fn onlyCanceled(r: *Rule, callee: Node.Index) bool {
+        const tree = r.tree;
+        const name = syntax.lastName(tree, callee) orelse return false;
+        const t = r.types;
+        if (t.callee(callee)) |found| {
+            const set = t.aliased(errorSetOf(tree, found[0]) orelse return false);
+            if (tree.nodeTag(set) == .error_set_decl) return tree.lastToken(set) - tree.firstToken(set) <= 4 and holdsCanceled(t, set, 0);
+            return namesStd(t, set, &.{ "std", "Io", "Cancelable" }, 0);
+        }
+        for ([_][]const u8{ "sleep", "checkCancel", "futexWait", "futexWaitTimeout", "lockShared" }) |n| if (std.mem.eql(u8, name, n)) return true;
         return false;
     }
 
@@ -380,10 +409,12 @@ const Rule = struct {
         const word = tree.tokenSlice(taken.at);
         try r.findings.append(r.arena, .{
             .offset = tree.tokenStart(taken.at),
-            .hint = if (promise) |set|
+            .hint = if (r.onlyCanceled(callee))
+                try r.arena.print("let error.Canceled through as it is: `try` the call, which has no other error{s}", .{if (promise) |set| try r.arena.print(", and add Canceled to `{s}`", .{set}) else "; the function's error set gains error.Canceled"})
+            else if (promise) |set|
                 try r.arena.print("let error.Canceled through as it is: `{s} |err| switch (err) {{ error.Canceled => |e| return e, else => return {s} }}`, and add Canceled to `{s}`", .{ word, instead, set })
             else
-                try r.arena.print("let error.Canceled through as it is: `try` the call when that is its only error, or `{s} |err| switch (err) {{ error.Canceled => |e| return e, else => return {s} }}`; the function's error set gains error.Canceled", .{ word, instead }),
+                try r.arena.print("let error.Canceled through as it is: `try` the call when that is its only error, or else `{s} |err| switch (err) {{ error.Canceled => |e| return e, else => return {s} }}`; the function's error set gains error.Canceled", .{ word, instead }),
             .detail = .{ .cancel = .{
                 .callee = tree.getNodeSource(callee),
                 .handler = try r.arena.print("return {s}", .{instead}),
@@ -414,7 +445,7 @@ const Rule = struct {
         if (std.mem.eql(u8, answer, "null") and try r.endsTasks(proto, handed)) return;
         try r.findings.append(r.arena, .{
             .offset = tree.tokenStart(taken.at),
-            .hint = try r.answerHint(taken, proto, promise, answer),
+            .hint = try r.answerHint(taken, callee, proto, promise, answer),
             .detail = .{ .cancel = .{
                 .callee = tree.getNodeSource(callee),
                 .handler = try r.arena.print("return {s}", .{answer}),
@@ -428,15 +459,18 @@ const Rule = struct {
     /// through, by the `catch` or `else` it was taken with and into
     /// `promise`, the set the function writes out, if it writes one; or
     /// arm it again.
-    fn answerHint(r: *Rule, taken: Taken, proto: Ast.full.FnProto, promise: ?[]const u8, answer: []const u8) Allocator.Error![]const u8 {
+    fn answerHint(r: *Rule, taken: Taken, callee: Node.Index, proto: Ast.full.FnProto, promise: ?[]const u8, answer: []const u8) Allocator.Error![]const u8 {
         const tree = r.tree;
         const word = tree.tokenSlice(taken.at);
+        const only = r.onlyCanceled(callee);
+        if (promise) |set| if (only) return r.arena.print("let error.Canceled through: `try` the call, which has no other error, and add Canceled to `{s}`; or call `io.recancel()` in the handler, before `return {s}`", .{ set, answer });
         if (promise) |set| return r.arena.print("let error.Canceled through: `{s} |err| switch (err) {{ error.Canceled => |e| return e, else => return {s} }}`, and add Canceled to `{s}`; or call `io.recancel()` in the handler, before `return {s}`", .{ word, answer, set, answer });
         // `E!T` or `!T`: the result has room for error.Canceled.
         const fails = if (proto.ast.return_type.unwrap()) |result|
             tree.nodeTag(result) == .error_union or tree.tokenTag(tree.firstToken(result) - 1) == .bang
         else
             false;
+        if (fails and only) return r.arena.print("let error.Canceled through: `try` the call, which has no other error; or call `io.recancel()` in the handler, before `return {s}`", .{answer});
         if (fails) return r.arena.print("let error.Canceled through: `try` the call when that is its only error, or `{s} |err| switch (err) {{ error.Canceled => |e| return e, else => return {s} }}`; or call `io.recancel()` in the handler, before `return {s}`", .{ word, answer, answer });
         return r.arena.print("call `io.recancel()` in the handler, before `return {s}`, so the next wait returns error.Canceled; or let error.Canceled through, which the function's result needs an error set for", .{answer});
     }
@@ -529,7 +563,7 @@ const Rule = struct {
         };
         const in_loop = looping or isLoop(tree.nodeTag(node));
         if (tree.nodeTag(node) == .@"catch" and in_loop and !in_defer) {
-            if (!try r.returnsNext(node)) try r.dropped(node, hint);
+            if (!try r.returnsNext(node)) try r.dropped(node, null);
         }
         var nodes: std.ArrayList(Node.Index) = .empty;
         try children.append(r.arena, tree, node, &nodes);
@@ -672,7 +706,7 @@ const Rule = struct {
 
     /// Reports `lhs catch rhs` when `rhs` drops the error and `lhs` is an
     /// Io call, with `advice` as its hint.
-    fn dropped(r: *Rule, node: Node.Index, advice: []const u8) Allocator.Error!void {
+    fn dropped(r: *Rule, node: Node.Index, advice: ?[]const u8) Allocator.Error!void {
         const tree = r.tree;
         const lhs, const rhs = tree.nodeData(node).node_and_node;
         const catch_token = tree.nodeMainToken(node);
@@ -682,7 +716,7 @@ const Rule = struct {
         const end = tree.tokenStart(last) + tree.tokenSlice(last).len;
         try r.findings.append(r.arena, .{
             .offset = tree.tokenStart(catch_token),
-            .hint = advice,
+            .hint = advice orelse try r.dropHint(node, callee),
             .detail = .{ .cancel = .{
                 .callee = tree.getNodeSource(callee),
                 .handler = tree.source[tree.tokenStart(catch_token)..end],
@@ -875,6 +909,12 @@ fn writtenSet(t: Types, fn_decl: Node.Index) ?[]const u8 {
 
 /// The error set `fn_decl` is declared to return, as written: `E` of
 /// `E!T`. Null for an inferred set (`!T`) and for no error at all.
+fn returnsVoid(tree: *const Ast, fn_decl: Node.Index) bool {
+    var buffer: [1]Node.Index = undefined;
+    const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
+    return syntax.isName(tree, proto.ast.return_type.unwrap() orelse return false, "void");
+}
+
 fn errorSetOf(tree: *const Ast, fn_decl: Node.Index) ?Node.Index {
     var buffer: [1]Node.Index = undefined;
     const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;

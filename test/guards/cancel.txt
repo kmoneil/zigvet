@@ -218,8 +218,8 @@ file src/cancel.zig
 +            named.value_ptr.* = node;
 
 == a drop the task returns after (#501)
--            if (!try r.returnsNext(node)) try r.dropped(node, hint);
-+            try r.dropped(node, hint);
+-            if (!try r.returnsNext(node)) try r.dropped(node, null);
++            try r.dropped(node, null);
 
 == a wait dropped in a loop the function returns from next (#501)
 -            if (try r.cannotCancel(callee) or try r.returnsNext(node)) continue;

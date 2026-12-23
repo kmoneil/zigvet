@@ -3,11 +3,7 @@
 # must fail.
 file src/leak.zig
 
-== a defer or errdefer that names the local covers what follows
--            if (isDeferred(tree, between[k])) {
-+            if (false and isDeferred(tree, between[k])) {
-
-== a defer or errdefer in a block around the failure covers it (#183)
+== a defer or errdefer that names the local covers what follows, in its block or in one around the failure (#183)
 -        if (isDeferred(tree, statement) and r.types.mentions(statement, name)) return true;
 +        if (false and isDeferred(tree, statement)) return true;
 
@@ -130,13 +126,9 @@ file src/leak.zig
 -            if (std.mem.findScalar(Node.Index, tried.items, node) != null) continue;
 +            if (false and std.mem.findScalar(Node.Index, tried.items, node) != null) continue;
 
-== a defer or errdefer that names the local covers the way to the release too (#292)
--                on_the_way = false;
-+                on_the_way = on_the_way;
-
 == the statement that holds a release in a branch (#292, #294)
--        return if (on_the_way) try r.failureIn(end, end, name) else null;
-+        return if (on_the_way and false) try r.failureIn(end, end, name) else null;
+-        return if (release.branched) try r.failureIn(end, end, name) else null;
++        return if (release.branched and false) try r.failureIn(end, end, name) else null;
 
 == an errdefer for a local stored, not a defer that would free what is kept (#294)
 -    if (handedOut(t, later, name) or storedIn(t, later, name)) {

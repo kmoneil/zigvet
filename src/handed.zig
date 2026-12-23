@@ -71,6 +71,11 @@ const Handover = struct {
     made: []const u8,
     /// The call, as written: `Pending.make`.
     callee: []const u8,
+    /// `const` or `var`.
+    keyword: []const u8,
+    /// The call with what is around it, for the hint: `try
+    /// Pending.make(...)`.
+    made_by: []const u8,
     /// The fields the call stores the local in.
     fields: []const []const u8,
 };
@@ -102,7 +107,7 @@ const Rule = struct {
                 const point = r.failsAfter(statements[later_index + 1 ..], later, name) orelse return;
                 return r.findings.append(r.arena, .{
                     .offset = tree.tokenStart(tree.nodeMainToken(errdefer_node)),
-                    .hint = try r.arena.print("scope this errdefer to the call that takes '{s}': `const {s} = blk: {{ errdefer ...; break :blk try {s}(...); }};`", .{ name, handover.made, handover.callee }),
+                    .hint = try r.arena.print("scope this errdefer to the call that takes '{s}': `{s} {s} = blk: {{ errdefer ...; break :blk {s}; }};`", .{ name, handover.keyword, handover.made, handover.made_by }),
                     .detail = .{ .handed = .{
                         .name = name,
                         .callee = handover.callee,
@@ -121,7 +126,8 @@ const Rule = struct {
         const tree = r.tree;
         const decl = tree.fullVarDecl(statement) orelse return null;
         var value = decl.ast.init_node.unwrap() orelse return null;
-        switch (tree.nodeTag(value)) {
+        const handling = tree.nodeTag(value);
+        switch (handling) {
             .@"try" => value = tree.nodeData(value).node,
             .@"catch" => value = tree.nodeData(value).node_and_node[0],
             else => {},
@@ -135,10 +141,17 @@ const Rule = struct {
         const param = paramName(tree, fn_decl, argument + offset) orelse return null;
         const fields = try r.storedIn(fn_decl, param);
         if (fields.len == 0) return null;
+        const callee = tree.getNodeSource(call.ast.fn_expr);
         return .{
             .statement = statement,
             .made = tree.tokenSlice(decl.ast.mut_token + 1),
-            .callee = tree.getNodeSource(call.ast.fn_expr),
+            .callee = callee,
+            .keyword = tree.tokenSlice(decl.ast.mut_token),
+            .made_by = switch (handling) {
+                .@"try" => try r.arena.print("try {s}(...)", .{callee}),
+                .@"catch" => try r.arena.print("{s}(...) catch ...", .{callee}),
+                else => try r.arena.print("{s}(...)", .{callee}),
+            },
             .fields = fields,
         };
     }
