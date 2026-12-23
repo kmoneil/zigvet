@@ -79,11 +79,11 @@ failures() {
 			for (i = 1; i <= ne; i++) if (seen[e[i]]-- <= 0) print "    - " e[i]
 			have = 0
 		}
-		/^error: .* failed/ {
+		/^error: \047.*\047 (failed|terminated)/ {
 			flush()
 			name = $0
 			sub(/^error: \047/, "", name)
-			sub(/\047 failed.*/, "", name)
+			sub(/\047 (failed|terminated).*/, "", name)
 			print "  " name
 		}
 		/====== expected this output: =+$/ { mode = "e"; ne = 0; nf = 0; next }
@@ -157,7 +157,8 @@ check() {
 	# fails under each edit, which takes those lines away. It shows that
 	# the tests ran; it is not a test that holds the guard.
 	local failed lines_test="^error: 'guards\.test\.every guard's lines"
-	failed=$(grep "^error: '.*' failed" "$tmp/out" | grep -vc "$lines_test" || true)
+	# A test that a panic ends is `terminated with signal ABRT`, not failed.
+	failed=$(grep -E "^error: '.*' (failed|terminated)" "$tmp/out" | grep -vc "$lines_test" || true)
 	if [ "$failed" = 0 ] && grep -q "$lines_test" "$tmp/out"; then
 		echo "$label: no test fails"
 		uncovered=$((uncovered + 1))
