@@ -54,14 +54,29 @@
 //! wrapper hands the fuzz call as its context as the target's context.
 //! Across files this needs the wrapper's file checked in the same run.
 //!
-//! What holds the memory is the local the call's result is bound to, or
-//! else the receiver it is called on (`seen` of `seen.append`). The call is
-//! reported unless the target gives it back: a call there, deferred or not
-//! (an `errdefer` runs only on failure), that frees, destroys, deinits,
-//! resets or clears what holds it (`gpa.free(copy)`, `list.deinit(gpa)`,
-//! `arena.reset(.retain_capacity)`, or `list.clearRetainingCapacity()`,
-//! whose capacity stops growing at the largest input). A call in the
-//! arguments of one that is reported is left to that one.
+//! What holds the memory is the local or place the call's result is stored
+//! in, a field of an initializer it is written in (`t.b`), the receiver it
+//! is called on (`seen` of `seen.append`), or the container it is put into.
+//! The call is reported unless the target gives that back (`held.zig`): a
+//! call there, deferred or not (an `errdefer` runs only on failure), that
+//! frees, destroys, deinits, resets or clears what holds it
+//! (`gpa.free(copy)`, `list.deinit(gpa)`, `arena.reset(.retain_capacity)`,
+//! or `list.clearRetainingCapacity()`, whose capacity stops growing at the
+//! largest input), or each item of the container (`for (list.items) |x|
+//! gpa.free(x);`), itself or in a function of the file it hands them to
+//! (#492). A local that is stored in something, or put into it, is given
+//! back with it. A call in the arguments of one that is reported is left
+//! to that one.
+//!
+//! A call that hands the allocator to a function takes memory when that
+//! function keeps what it takes with it: one of the file's own, or one of
+//! another file checked in the same run (`Elsewhere`), read with the
+//! parameter as the allocator (`try validate(std.heap.page_allocator, s)`,
+//! with a `validate` that frees its copy, takes none), and one of the
+//! standard library, or a method of that name on something whose type is
+//! not shown (`ctx.seen.append(gpa, x)`). Nothing is said of a function
+//! that cannot be read, nor of what is in `std.testing`:
+//! `checkAllAllocationFailures` looks for leaks itself.
 //!
 //! Not reported: memory from `std.testing.allocator`, or from an arena or
 //! other allocator made on it, which the runner checks after each input;
@@ -69,14 +84,10 @@
 //! fills a container-level `var` the first time it is found empty and
 //! stores into it (`keywords orelse made: { ...; keywords = parsed; ... }`,
 //! `if (cache == null) { cache = ...; }` with `null` on either side, or the
-//! `else` of `if (cache != null)`); a call that hands the allocator to one
-//! of the file's own functions that gives back all it takes with it, read
-//! one level with the parameter as the allocator
-//! (`try validate(std.heap.page_allocator, s)`, with a `validate` that
-//! frees its copy); the `test` block that calls `fuzz`, which runs once; a
-//! function the target calls that takes from such an allocator itself,
-//! rather than one it is handed; and a container that carries its own
-//! allocator, grown without naming one.
+//! `else` of `if (cache != null)`); the `test` block that calls `fuzz`,
+//! which runs once; a function the target calls that takes from such an
+//! allocator itself, rather than one it is handed; and a container that
+//! carries its own allocator, grown without naming one.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -85,6 +96,7 @@ const Allocator = std.mem.Allocator;
 
 const children = @import("children.zig");
 const expect = @import("expect.zig");
+const held = @import("held.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const syntax = @import("syntax.zig");
@@ -97,16 +109,18 @@ const unrun = @import("unrun.zig");
 /// `wrapped`, when the run checks other files with this one, says which
 /// of them declare a wrapper around the fuzz call and how this file's
 /// names reach them.
-pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding), wrapped: ?Wrapped) Allocator.Error!void {
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding), wrapped: ?Wrapped, elsewhere: ?Elsewhere) Allocator.Error!void {
     const tree = t.tree;
     // Most files fuzz nothing: look for the call, which `zig fmt` writes
     // `.fuzz(`, and for a call to another file's wrapper around one,
     // before building anything.
-    const fuzzes = std.mem.find(u8, tree.source, ".fuzz(") != null;
+    const fuzzed = fuzzes(tree.source);
     const across: []const Wrapped.Call = if (wrapped) |w| try w.callsIn(arena, tree) else &.{};
-    if (!fuzzes and across.len == 0) return;
-    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .types = t };
-    if (fuzzes) {
+    if (!fuzzed and across.len == 0) return;
+    var reader: held.Reader = .{ .arena = arena, .t = t };
+    var known: Rule.Known = .empty;
+    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .types = t, .reader = &reader, .known = &known, .elsewhere = elsewhere };
+    if (fuzzed) {
         const own = try rule.wrappersHere();
         for (0..tree.nodes.len) |i| try rule.fuzzedBy(@fromBackingInt(@intCast(i)), own);
     }
@@ -117,11 +131,103 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
 /// its own copy: what the run knows of a file before any is checked.
 pub fn wrappers(arena: Allocator, tree: *const Ast) Allocator.Error![]const Wrapper {
     // What a parse that failed leaves is not a whole tree.
-    if (tree.errors.len > 0 or std.mem.find(u8, tree.source, ".fuzz(") == null) return &.{};
+    if (tree.errors.len > 0 or !fuzzes(tree.source)) return &.{};
     var none: std.ArrayList(Finding) = .empty;
-    const rule: Rule = .{ .arena = arena, .tree = tree, .findings = &none, .types = try .init(arena, tree) };
+    const t: types.Types = try .init(arena, tree);
+    var reader: held.Reader = .{ .arena = arena, .t = t };
+    var known: Rule.Known = .empty;
+    const rule: Rule = .{ .arena = arena, .tree = tree, .findings = &none, .types = t, .reader = &reader, .known = &known, .elsewhere = null };
     return rule.wrappersHere();
 }
+
+/// Whether `source` calls `fuzz`, as a target or a wrapper around one
+/// does: a run in which no file does has nothing for this rule.
+pub fn fuzzes(source: []const u8) bool {
+    return std.mem.find(u8, source, ".fuzz(") != null;
+}
+
+/// A function that keeps memory it takes from the allocator it is handed:
+/// what a call to it in another file is asked for (#492).
+pub const Keeper = struct {
+    /// The type, declared at the top of its file, that it is a member of.
+    /// Empty for a function of the file itself.
+    container: []const u8,
+    name: []const u8,
+    /// The parameter the allocator is, a receiver first.
+    param: usize,
+};
+
+/// The functions of `tree`, of the file itself and of each type it
+/// declares at the top, that keep memory they take from an allocator they
+/// are handed. `gpa` is for what it needs while it reads; what it returns
+/// is allocated with `arena`, every name copied.
+pub fn keepers(gpa: Allocator, arena: Allocator, tree: *const Ast) Allocator.Error![]const Keeper {
+    if (tree.errors.len > 0) return &.{};
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const working = scratch.allocator();
+    var none: std.ArrayList(Finding) = .empty;
+    const t: types.Types = try .init(working, tree);
+    var reader: held.Reader = .{ .arena = working, .t = t };
+    var known: Rule.Known = .empty;
+    const rule: Rule = .{ .arena = working, .tree = tree, .findings = &none, .types = t, .reader = &reader, .known = &known, .elsewhere = null };
+    var found: std.ArrayList(Keeper) = .empty;
+    for (tree.rootDecls()) |member| {
+        try rule.keeperOf(arena, &found, "", member);
+        const decl = tree.fullVarDecl(member) orelse continue;
+        var buffer: [2]Node.Index = undefined;
+        const container = tree.fullContainerDecl(&buffer, decl.ast.init_node.unwrap() orelse continue) orelse continue;
+        const name = tree.tokenSlice(decl.ast.mut_token + 1);
+        for (container.ast.members) |inner| try rule.keeperOf(arena, &found, name, inner);
+    }
+    return found.items;
+}
+
+/// What the run knows of the other files checked with this one: the
+/// functions of each that keep what they take, which file a name written
+/// in this one leads to, and this file's place among them.
+pub const Elsewhere = struct {
+    keepers: []const []const Keeper,
+    resolver: *unrun.Resolver,
+    file: usize,
+
+    /// Whether the function `fn_expr` calls, of another file, keeps memory
+    /// it takes from its argument `index`. Null when nothing leads to one,
+    /// and false for one in a file that is not checked, which cannot be
+    /// read.
+    fn keeps(e: Elsewhere, arena: Allocator, t: types.Types, fn_expr: Node.Index, index: usize) Allocator.Error!?bool {
+        const tree = t.tree;
+        if (try e.resolver.leadElsewhere(arena, e.file, tree, fn_expr)) |lead| return switch (lead) {
+            .unchecked => false,
+            .place => |place| switch (place.names.len) {
+                1 => e.find(place.file, "", place.names[0], index),
+                2 => e.find(place.file, place.names[0], place.names[1], index),
+                else => false,
+            },
+        };
+        // A method of a type another file declares, as this one writes it.
+        if (tree.nodeTag(fn_expr) != .field_access) return null;
+        const receiver, const name = tree.nodeData(fn_expr).node_and_token;
+        const type_expr = t.typeOf(receiver, 0) orelse return null;
+        const lead = try e.resolver.leadElsewhere(arena, e.file, tree, types.pointee(tree, type_expr) orelse type_expr) orelse return null;
+        const place = switch (lead) {
+            .unchecked => return false,
+            .place => |place| place,
+        };
+        return switch (place.names.len) {
+            0 => e.find(place.file, "", tree.tokenSlice(name), index + 1),
+            1 => e.find(place.file, place.names[0], tree.tokenSlice(name), index + 1),
+            else => false,
+        };
+    }
+
+    fn find(e: Elsewhere, file: usize, container: []const u8, name: []const u8, param: usize) bool {
+        for (e.keepers[file]) |keeper| {
+            if (keeper.param == param and std.mem.eql(u8, keeper.name, name) and std.mem.eql(u8, keeper.container, container)) return true;
+        }
+        return false;
+    }
+};
 
 /// A function that hands a function it is given to the fuzz call as its
 /// target's own: its fuzz target calls that parameter.
@@ -186,9 +292,6 @@ const hint = "take it from std.testing.allocator, which the runner checks after 
 /// What allocates through a receiver that is the allocator itself.
 const allocating = [_][]const u8{ "alloc", "alignedAlloc", "allocSentinel", "allocWithOptions", "create", "dupe", "dupeZ", "realloc" };
 
-/// What gives memory back, called on what holds it or with it.
-const releasing = [_][]const u8{ "free", "destroy", "deinit", "reset", "clearAndFree", "clearRetainingCapacity", "shrinkAndFree", "shrinkRetainingCapacity" };
-
 /// The allocators the runner does not check, by their names in `std.heap`.
 const unchecked_names = [_][]const u8{ "page_allocator", "smp_allocator", "c_allocator", "raw_c_allocator" };
 
@@ -197,6 +300,16 @@ const Rule = struct {
     tree: *const Ast,
     findings: *std.ArrayList(Finding),
     types: types.Types,
+    reader: *held.Reader,
+    /// What `keeps` has said of a function and a parameter of it.
+    known: *Known,
+    elsewhere: ?Elsewhere,
+
+    const Known = std.AutoHashMapUnmanaged(struct { Node.Index, usize }, bool);
+
+    /// How far calls that hand the allocator on are followed. Past it a
+    /// function is not said to keep anything.
+    const deepest = 8;
 
     /// What else names an allocator the runner does not check, in the
     /// function read: the target's first parameter and the context the
@@ -298,7 +411,7 @@ const Rule = struct {
         const first = params.next();
         const ctx: Context = .{ .name = if (first) |p| if (p.name_token) |t| tree.tokenSlice(t) else null else null, .value = context };
 
-        const takers = try r.takersOf(fn_decl, ctx, true);
+        const takers = try r.takersOf(fn_decl, ctx, 0);
         outer: for (takers) |taker| {
             if (!taker.kept) continue;
             // In the arguments of another that keeps what it takes: left to it.
@@ -324,42 +437,86 @@ const Rule = struct {
     /// The calls in `fn_decl` that take memory from an allocator the runner
     /// does not check, given `ctx`, each with whether `fn_decl` keeps it:
     /// never gives it back, and takes it on every input rather than once.
-    /// With `follow`, a call that hands the allocator to one of the file's
-    /// own functions that gives back all it takes with it is no taker.
-    fn takersOf(r: *const Rule, fn_decl: Node.Index, ctx: Context, follow: bool) Allocator.Error![]const Taker {
+    fn takersOf(r: *const Rule, fn_decl: Node.Index, ctx: Context, depth: u8) Allocator.Error![]const Taker {
         const tree = r.tree;
-        const body = r.types.within(tree.nodeData(fn_decl).node_and_node[1], .everything);
         var takers: std.ArrayList(Taker) = .empty;
-        var nodes = body;
+        var nodes = r.types.within(tree.nodeData(fn_decl).node_and_node[1], .everything);
         while (nodes.next()) |node| {
             var call_buffer: [1]Node.Index = undefined;
             const call = tree.fullCall(&call_buffer, node) orelse continue;
             const from = r.takesFrom(call, ctx) orelse continue;
-            if (follow and try r.helperGivesBack(call, from)) continue;
-            const holder = r.holderOf(node, call, from);
-            const kept = if (holder) |h| !r.givenBack(body, h) else true;
-            try takers.append(r.arena, .{ .call = node, .from = from, .kept = kept and !try r.once(node, fn_decl) });
+            if (std.mem.findScalar(Node.Index, call.ast.params, from)) |at| {
+                if (!try r.takesWith(node, call, at, depth)) continue;
+            }
+            const kept = !try r.reader.givesBack(fn_decl, node, from) and !try r.once(node, fn_decl);
+            try takers.append(r.arena, .{ .call = node, .from = from, .kept = kept });
         }
         return takers.items;
     }
 
-    /// Whether `call` hands `from`, as an argument, to one of the file's own
-    /// functions that gives back all it takes with it: read one level,
-    /// with the parameter it lands in as the allocator.
-    fn helperGivesBack(r: *const Rule, call: Ast.full.Call, from: Node.Index) Allocator.Error!bool {
+    /// Whether `call`, handed an allocator as its argument `at`, is known
+    /// to take memory with it that is there when it returns: one of the
+    /// file's own functions that keeps some, one of another file checked
+    /// that does, or the standard library's. Nothing is said of a function
+    /// that cannot be read, nor of `std.testing.checkAllAllocationFailures`,
+    /// which looks for leaks itself.
+    fn takesWith(r: *const Rule, node: Node.Index, call: Ast.full.Call, at: usize, depth: u8) Allocator.Error!bool {
         const tree = r.tree;
-        const fn_decl, const offset = r.types.callee(call.ast.fn_expr) orelse return false;
-        const at = for (call.ast.params, 0..) |param, i| {
-            if (param == from) break i + offset;
-        } else return false;
+        const fn_expr = call.ast.fn_expr;
+        if (r.types.callee(fn_expr)) |found| {
+            const fn_decl, const offset = found;
+            return r.keeps(fn_decl, at + offset, depth + 1);
+        }
+        if (r.elsewhere) |e| if (try e.keeps(r.arena, r.types, fn_expr, at)) |keeps_it| return keeps_it;
+        switch (tree.nodeTag(fn_expr)) {
+            // `var arena: std.heap.ArenaAllocator = .init(gpa);`
+            .enum_literal => {
+                const decl = tree.fullVarDecl(r.types.parents[@backingInt(node)].unwrap() orelse return false) orelse return false;
+                return held.fromStd(r.types, decl.ast.type_node.unwrap() orelse return false, 0) == .yes;
+            },
+            .field_access => {},
+            else => return false,
+        }
+        switch (held.fromStd(r.types, fn_expr, 0)) {
+            .yes => return true,
+            .testing => return false,
+            .no => {},
+        }
+        const receiver, const method = tree.nodeData(fn_expr).node_and_token;
+        const type_expr = r.types.typeOf(receiver, 0) orelse return held.isGrowing(tree.tokenSlice(method));
+        return held.fromStd(r.types, types.pointee(tree, type_expr) orelse type_expr, 0) == .yes;
+    }
+
+    /// Whether `fn_decl` keeps memory it takes from its parameter `param`.
+    fn keeps(r: *const Rule, fn_decl: Node.Index, param: usize, depth: u8) Allocator.Error!bool {
+        if (depth > deepest) return false;
+        const known = try r.known.getOrPut(r.arena, .{ fn_decl, param });
+        if (known.found_existing) return known.value_ptr.*;
+        // One that calls itself keeps what the rest of it does.
+        known.value_ptr.* = false;
+        const name = held.paramName(r.tree, fn_decl, param) orelse return false;
+        for (try r.takersOf(fn_decl, .{ .param = name }, depth)) |taker| if (taker.kept) {
+            try r.known.put(r.arena, .{ fn_decl, param }, true);
+            return true;
+        };
+        return false;
+    }
+
+    /// Appends to `found` the function `member` of `container`, once for
+    /// each allocator it is handed and keeps memory from.
+    fn keeperOf(r: *const Rule, arena: Allocator, found: *std.ArrayList(Keeper), container: []const u8, member: Node.Index) Allocator.Error!void {
+        const tree = r.tree;
+        if (tree.nodeTag(member) != .fn_decl) return;
         var buffer: [1]Node.Index = undefined;
-        var params = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?.iterate(tree);
-        var i: usize = 0;
-        const name = while (params.next()) |param| : (i += 1) {
-            if (i == at) break tree.tokenSlice(param.name_token orelse return false);
-        } else return false;
-        for (try r.takersOf(fn_decl, .{ .param = name }, false)) |taker| if (taker.kept) return false;
-        return true;
+        const proto = tree.fullFnProto(&buffer, tree.nodeData(member).node_and_node[0]).?;
+        const name = tree.tokenSlice(proto.name_token orelse return);
+        var params = proto.iterate(tree);
+        var at: usize = 0;
+        while (params.next()) |param| : (at += 1) {
+            const type_expr = param.type_expr orelse continue;
+            if (!std.mem.endsWith(u8, tree.getNodeSource(type_expr), "Allocator") or !try r.keeps(member, at, 0)) continue;
+            try found.append(arena, .{ .container = try arena.dupe(u8, container), .name = try arena.dupe(u8, name), .param = at });
+        }
     }
 
     /// The allocator `call` takes memory from, when it is one the runner
@@ -425,54 +582,6 @@ const Rule = struct {
         return null;
     }
 
-    /// What holds the memory `node`, a call, takes from `from`: the local
-    /// or place its result is stored in, or else its receiver, unless that
-    /// is the allocator itself.
-    fn holderOf(r: *const Rule, node: Node.Index, call: Ast.full.Call, from: Node.Index) ?[]const u8 {
-        const tree = r.tree;
-        var child = node;
-        var up = r.types.parents[@backingInt(node)].unwrap();
-        while (up) |parent| : ({
-            child = parent;
-            up = r.types.parents[@backingInt(parent)].unwrap();
-        }) {
-            switch (tree.nodeTag(parent)) {
-                .@"try", .grouped_expression => continue,
-                .@"catch", .@"orelse" => if (tree.nodeData(parent).node_and_node[0] == child) continue,
-                .assign => if (tree.nodeData(parent).node_and_node[1] == child) return tree.getNodeSource(tree.nodeData(parent).node_and_node[0]),
-                else => if (tree.fullVarDecl(parent)) |decl| {
-                    if (decl.ast.init_node.unwrap() == child) return tree.tokenSlice(decl.ast.mut_token + 1);
-                },
-            }
-            break;
-        }
-        if (tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
-        const receiver = tree.nodeData(call.ast.fn_expr).node_and_token[0];
-        if (receiver == from) return null;
-        return tree.getNodeSource(receiver);
-    }
-
-    /// Whether a call among `nodes`, outside an `errdefer`, gives back what
-    /// `holder` holds: frees, destroys, deinits, resets or clears it.
-    fn givenBack(r: *const Rule, body: types.Within, holder: []const u8) bool {
-        const tree = r.tree;
-        var nodes = body;
-        while (nodes.next()) |node| {
-            var buffer: [1]Node.Index = undefined;
-            const call = tree.fullCall(&buffer, node) orelse continue;
-            if (tree.nodeTag(call.ast.fn_expr) != .field_access) continue;
-            const receiver, const method = tree.nodeData(call.ast.fn_expr).node_and_token;
-            if (!oneOf(tree.tokenSlice(method), &releasing)) continue;
-            if (r.inErrdefer(node)) continue;
-            if (std.mem.eql(u8, tree.getNodeSource(receiver), holder)) return true;
-            for (call.ast.params) |param| {
-                const named = if (tree.nodeTag(param) == .address_of) tree.nodeData(param).node else param;
-                if (std.mem.eql(u8, tree.getNodeSource(named), holder)) return true;
-            }
-        }
-        return false;
-    }
-
     /// Whether `node`, in `fn_decl`, runs for one input only: in the branch
     /// that fills a container-level `var` the first time it is found
     /// empty, and stores into it (`g orelse made: { ...; g = x; ... }`,
@@ -531,19 +640,6 @@ const Rule = struct {
         return false;
     }
 
-    /// Whether `node` is in an `errdefer`, short of the function around it.
-    fn inErrdefer(r: *const Rule, node: Node.Index) bool {
-        var up = r.types.parents[@backingInt(node)].unwrap();
-        while (up) |parent| : (up = r.types.parents[@backingInt(parent)].unwrap()) {
-            switch (r.tree.nodeTag(parent)) {
-                .@"errdefer" => return true,
-                .fn_decl => return false,
-                else => {},
-            }
-        }
-        return false;
-    }
-
     /// Whether `node` is under `ancestor`.
     fn within(r: *const Rule, node: Node.Index, ancestor: Node.Index) bool {
         var up = r.types.parents[@backingInt(node)].unwrap();
@@ -590,7 +686,7 @@ fn expectHoard(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings, null);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings, null, null);
     std.mem.sort(Finding, findings.items, {}, Finding.before);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -775,4 +871,149 @@ test "given back, checked by the runner, or not a fuzz target: not reported" {
         \\    try app_testing.fuzz({}, notFuzzed, .{});
         \\}
     , "");
+}
+
+test "given back through a field, a container's items, a helper or what holds it (#492)" {
+    try expectHoard(
+        \\const std = @import("std");
+        \\const page = std.heap.page_allocator;
+        \\const T = struct { b: []u8, c: ?[]u8 = null, fn close(t: *T, gpa: std.mem.Allocator) void { gpa.free(t.b); } };
+        \\fn items(_: void, s: *std.testing.Smith) !void { var list: std.ArrayList([]u8) = .empty; defer { for (list.items) |x| page.free(x); list.deinit(page); } try list.append(page, try page.dupe(u8, name(s))); }
+        \\fn popped(_: void, s: *std.testing.Smith) !void { var list: std.ArrayList(T) = .empty; defer { while (list.pop()) |x| page.free(x.b); list.deinit(page); } try list.append(page, .{ .b = try page.dupe(u8, name(s)) }); }
+        \\fn mapped(_: void, s: *std.testing.Smith) !void { var map: std.StringHashMapUnmanaged(u8) = .empty; defer { var it = map.keyIterator(); while (it.next()) |k| page.free(k.*); map.deinit(page); } const key = try page.dupe(u8, name(s)); try map.put(page, key, 1); }
+        \\fn slotted(_: void, s: *std.testing.Smith) !void { var list: std.ArrayList([]u8) = .empty; defer { for (0..list.items.len) |i| page.free(list.items[i]); list.deinit(page); } const slot = try list.addOne(page); slot.* = try page.dupe(u8, name(s)); }
+        \\fn field(_: void, s: *std.testing.Smith) !void { const t: T = .{ .b = try page.dupe(u8, name(s)) }; defer page.free(t.b); }
+        \\fn whole(_: void, s: *std.testing.Smith) !void { var t: T = .{ .b = try page.dupe(u8, name(s)) }; defer t.close(page); }
+        \\fn made(_: void, s: *std.testing.Smith) !void { const t = try page.create(T); defer { page.free(t.b); page.destroy(t); } t.* = .{ .b = try page.dupe(u8, name(s)) }; }
+        \\fn labelled(_: void, s: *std.testing.Smith) !void { const c = blk: { const x = try page.dupe(u8, name(s)); break :blk x; }; defer page.free(c); }
+        \\fn drop(gpa: std.mem.Allocator, list: *std.ArrayList([]u8)) void { for (list.items) |x| gpa.free(x); list.deinit(gpa); }
+        \\fn dropped(_: void, s: *std.testing.Smith) !void { var list: std.ArrayList([]u8) = .empty; defer drop(page, &list); try list.append(page, try page.dupe(u8, name(s))); }
+        \\fn eat(gpa: std.mem.Allocator, s: []u8) void { gpa.free(s); }
+        \\fn eaten(_: void, s: *std.testing.Smith) !void { eat(page, try page.dupe(u8, name(s))); }
+        \\fn either(_: void, s: *std.testing.Smith) !void { const x = if (s.value(bool)) try page.dupe(u8, name(s)) else null; defer if (x) |v| page.free(v); }
+        \\fn unread(_: void, s: *std.testing.Smith) !void { try other.check(page, name(s)); const x = try page.dupe(u8, name(s)); other.take(page, x); s.ctx.feed(try page.dupe(u8, name(s))); }
+        \\fn failing(_: void, _: *std.testing.Smith) !void { try std.testing.checkAllAllocationFailures(page, eaten, .{}); }
+        \\fn twoDeep(gpa: std.mem.Allocator, s: []const u8) !void { try inner(gpa, s); }
+        \\fn inner(gpa: std.mem.Allocator, s: []const u8) !void { const c = try gpa.dupe(u8, s); defer gpa.free(c); }
+        \\fn deep(_: void, s: *std.testing.Smith) !void { try twoDeep(page, name(s)); }
+        \\fn within(_: void, s: *std.testing.Smith) !void { var o: other.Outer = .{}; defer o.inner.deinit(page); o.inner.name = try page.dupe(u8, name(s)); }
+        \\test "fuzz" {
+        \\    try std.testing.fuzz({}, items, .{});
+        \\    try std.testing.fuzz({}, popped, .{});
+        \\    try std.testing.fuzz({}, mapped, .{});
+        \\    try std.testing.fuzz({}, slotted, .{});
+        \\    try std.testing.fuzz({}, field, .{});
+        \\    try std.testing.fuzz({}, whole, .{});
+        \\    try std.testing.fuzz({}, made, .{});
+        \\    try std.testing.fuzz({}, labelled, .{});
+        \\    try std.testing.fuzz({}, dropped, .{});
+        \\    try std.testing.fuzz({}, eaten, .{});
+        \\    try std.testing.fuzz({}, either, .{});
+        \\    try std.testing.fuzz({}, unread, .{});
+        \\    try std.testing.fuzz({}, failing, .{});
+        \\    try std.testing.fuzz({}, deep, .{});
+        \\    try std.testing.fuzz({}, within, .{});
+        \\}
+    , "");
+}
+
+test "kept, though something near it is given back (#492)" {
+    try expectHoard(
+        \\const std = @import("std");
+        \\const page = std.heap.page_allocator;
+        \\const T = struct { b: []u8, c: []u8, fn close(t: *T, gpa: std.mem.Allocator) void { gpa.free(t.b); } };
+        \\fn elements(_: void, s: *std.testing.Smith) !void { var list: std.ArrayList([]u8) = .empty; defer list.deinit(page); const x = try page.dupe(u8, name(s)); try list.append(page, x); }
+        \\fn others(_: void, s: *std.testing.Smith) !void { var a: std.ArrayList([]u8) = .empty; var b: std.ArrayList([]u8) = .empty; defer { for (a.items) |x| page.free(x); a.deinit(page); b.deinit(page); } try b.append(page, try page.dupe(u8, name(s))); }
+        \\fn field(_: void, s: *std.testing.Smith) !void { const t: T = .{ .b = &.{}, .c = try page.dupe(u8, name(s)) }; defer page.free(t.b); }
+        \\fn closed(_: void, s: *std.testing.Smith) !void { var t: T = .{ .b = &.{}, .c = try page.dupe(u8, name(s)) }; defer t.close(page); }
+        \\fn read(_: void, s: *std.testing.Smith) !void { const x = try page.dupe(u8, name(s)); try look(x); try other.look(x); _ = x; }
+        \\fn look(s: []const u8) !void { if (s.len == 1) return error.One; }
+        \\fn detached(_: void, s: *std.testing.Smith) !void { var list: std.ArrayList(u8) = .empty; defer list.deinit(page); try list.appendSlice(page, name(s)); const all = try list.toOwnedSlice(page); try look(all); }
+        \\fn onError(_: void, s: *std.testing.Smith) !void { var list: std.ArrayList([]u8) = .empty; defer list.deinit(page); errdefer for (list.items) |x| page.free(x); try list.append(page, try page.dupe(u8, name(s))); }
+        \\fn twoDeep(gpa: std.mem.Allocator, s: []const u8) !void { try inner(gpa, s); }
+        \\fn inner(gpa: std.mem.Allocator, s: []const u8) !void { _ = try gpa.dupe(u8, s); }
+        \\fn deep(_: void, s: *std.testing.Smith) !void { try twoDeep(page, name(s)); }
+        \\fn begun(_: void, _: *std.testing.Smith) !void { var a: std.heap.ArenaAllocator = .init(page); _ = try a.allocator().alloc(u8, 4); }
+        \\test "fuzz" {
+        \\    try std.testing.fuzz({}, elements, .{});
+        \\    try std.testing.fuzz({}, others, .{});
+        \\    try std.testing.fuzz({}, field, .{});
+        \\    try std.testing.fuzz({}, closed, .{});
+        \\    try std.testing.fuzz({}, read, .{});
+        \\    try std.testing.fuzz({}, detached, .{});
+        \\    try std.testing.fuzz({}, onError, .{});
+        \\    try std.testing.fuzz({}, deep, .{});
+        \\    try std.testing.fuzz({}, begun, .{});
+        \\}
+    ,
+        \\4:132 page.dupe from page in elements
+        \\5:222 page.dupe from page in others
+        \\6:86 page.dupe from page in field
+        \\7:85 page.dupe from page in closed
+        \\8:63 page.dupe from page in read
+        \\10:169 list.toOwnedSlice from page in detached
+        \\11:187 page.dupe from page in onError
+        \\14:53 twoDeep from page in deep
+        \\15:83 .init from page in begun
+        \\
+    );
+}
+
+/// Runs the rule over `sources`, each a path and its text, checked
+/// together, and compares one line per finding.
+fn expectHoardAcross(sources: []const [2][:0]const u8, expected: []const u8) !void {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const trees = try arena.alloc(Ast, sources.len);
+    const summaries = try arena.alloc(unrun.Summary, sources.len);
+    const keeping = try arena.alloc([]const Keeper, sources.len);
+    for (sources, trees, summaries, keeping) |source, *tree, *summary, *declared| {
+        tree.* = try Ast.parse(arena, source[1], .{});
+        try std.testing.expectEqual(0, tree.errors.len);
+        summary.* = try unrun.summarize(gpa, arena, source[0], tree);
+        declared.* = try keepers(gpa, arena, tree);
+    }
+    var resolver: unrun.Resolver = try .init(arena, summaries);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for (sources, trees, 0..) |source, *tree, f| {
+        var findings: std.ArrayList(Finding) = .empty;
+        try check(arena, try .init(arena, tree), &findings, null, .{ .keepers = keeping, .resolver = &resolver, .file = f });
+        for (findings.items) |finding| {
+            const loc = report.location(source[1], finding.offset);
+            try out.writer.print("{s}:{d}:{d} {s}\n", .{ source[0], loc.line + 1, loc.column + 1, finding.detail.hoard.call });
+        }
+    }
+    try expect.findings(@src(), expected, out.written());
+}
+
+test "a function another file declares is read there (#492)" {
+    try expectHoardAcross(&.{
+        .{
+            "lib.zig",
+            \\const std = @import("std");
+            \\pub fn roundTrip(gpa: std.mem.Allocator, input: []const u8) !void { const c = try gpa.dupe(u8, input); defer gpa.free(c); if (c.len != input.len) return error.Bad; }
+            \\pub fn copy(gpa: std.mem.Allocator, input: []const u8) ![]u8 { return gpa.dupe(u8, input); }
+            \\pub const Box = struct { all: std.ArrayList(u8) = .empty, pub fn add(b: *Box, gpa: std.mem.Allocator) !void { try b.all.append(gpa, 1); } pub fn check(_: *Box, gpa: std.mem.Allocator) !void { gpa.free(try gpa.alloc(u8, 1)); } };
+        },
+        .{
+            "t.zig",
+            \\const std = @import("std");
+            \\const lib = @import("lib.zig");
+            \\const gone = @import("gone.zig");
+            \\const page = std.heap.page_allocator;
+            \\var box: lib.Box = .{};
+            \\fn one(_: void, _: *std.testing.Smith) !void { try lib.roundTrip(page, "x"); try gone.any(page); const c = try lib.copy(page, "x"); defer page.free(c); try box.check(page); }
+            \\fn two(_: void, _: *std.testing.Smith) !void { _ = try lib.copy(page, "x"); }
+            \\fn three(_: void, _: *std.testing.Smith) !void { try box.add(page); }
+            \\fn four(_: void, _: *std.testing.Smith) !void { var b: lib.Box = .{}; defer b.deinit(page); try b.add(page); }
+            \\test { try std.testing.fuzz({}, one, .{}); try std.testing.fuzz({}, two, .{}); try std.testing.fuzz({}, three, .{}); try std.testing.fuzz({}, four, .{}); }
+        },
+    },
+        \\t.zig:7:56 lib.copy
+        \\t.zig:8:54 box.add
+        \\
+    );
 }

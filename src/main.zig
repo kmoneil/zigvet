@@ -62,6 +62,10 @@ const max_source_bytes = std.math.maxInt(u32);
 const Survey = struct {
     summaries: []unrun.Summary,
     fuzz_wrappers: [][]const hoard.Wrapper,
+    /// For hoard: the functions each file declares that keep memory they
+    /// take from an allocator they are handed. Read only when a file of
+    /// the run fuzzes.
+    keepers: ?[][]const hoard.Keeper,
     /// For twice: the functions each file declares that a release written
     /// in another may lead to.
     functions: [][]const twice_rule.Fn,
@@ -89,6 +93,11 @@ const Survey = struct {
     fn read(gpa: std.mem.Allocator, arena: std.mem.Allocator, paths: []const []const u8, sources: []const Source, walked: *const Walked) !Survey {
         const summaries = try arena.alloc(unrun.Summary, paths.len);
         const fuzz_wrappers = try arena.alloc([]const hoard.Wrapper, paths.len);
+        const fuzzed = for (sources) |source| {
+            if (source == .text and hoard.fuzzes(source.text)) break true;
+        } else false;
+        const keepers = try arena.alloc([]const hoard.Keeper, paths.len);
+        @memset(keepers, &.{});
         const functions = try arena.alloc([]const twice_rule.Fn, paths.len);
         const takers = try arena.alloc([]const orphan.Taker, paths.len);
         const parameters = try arena.alloc([]const narrow.Param, paths.len);
@@ -96,7 +105,7 @@ const Survey = struct {
         const fillers = try arena.alloc([]const unset.Filler, paths.len);
         @memset(fillers, &.{});
         var any = false;
-        for (paths, sources, summaries, fuzz_wrappers, functions, takers, parameters, fields, fillers) |path, source, *summary, *wrappers, *declared, *taking, *params, *held, *filling| {
+        for (paths, sources, summaries, fuzz_wrappers, keepers, functions, takers, parameters, fields, fillers) |path, source, *summary, *wrappers, *keeping, *declared, *taking, *params, *held, *filling| {
             summary.* = try unrun.unparsed(arena, path, null);
             defer summary.named = !walked.contains(path);
             wrappers.* = &.{};
@@ -119,6 +128,7 @@ const Survey = struct {
             defer tree.deinit(gpa);
             summary.* = try unrun.summarize(gpa, arena, path, &tree);
             wrappers.* = try hoard.wrappers(arena, &tree);
+            if (fuzzed) keeping.* = try hoard.keepers(gpa, arena, &tree);
             if (tree.errors.len == 0) declared.* = try twice_rule.functions(gpa, arena, &tree);
             taking.* = try orphan.takers(gpa, arena, &tree);
             params.* = try narrow.parameters(arena, &tree);
@@ -129,6 +139,7 @@ const Survey = struct {
         return .{
             .summaries = summaries,
             .fuzz_wrappers = fuzz_wrappers,
+            .keepers = if (fuzzed) keepers else null,
             .functions = functions,
             .takers = takers,
             .parameters = parameters,
@@ -144,6 +155,7 @@ const Survey = struct {
         return .{
             .extra = found,
             .wrapped = if (s.wraps) .{ .wrappers = s.fuzz_wrappers, .resolver = &s.resolver, .file = f } else null,
+            .keepers = if (s.keepers) |keepers| .{ .keepers = keepers, .resolver = &s.resolver, .file = f } else null,
             .elsewhere = .{ .functions = s.functions, .resolver = &s.resolver, .file = f },
             .takers = .{ .takers = s.takers, .resolver = &s.resolver, .file = f },
             .parameters = .{ .params = s.parameters, .fields = s.fields, .resolver = &s.resolver, .file = f },
