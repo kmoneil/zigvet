@@ -1,0 +1,44 @@
+# sweep's guards: each what keeps a report out, and the edit that takes it
+# away. Run with scripts/guardcheck.sh; with any one of them gone, a test
+# must fail.
+file src/sweep.zig
+
+== a list's items, not another field
+-            if (!std.mem.eql(u8, tree.tokenSlice(field), "items")) return null;
++            if (false and !std.mem.eql(u8, tree.tokenSlice(field), "items")) return null;
+
+== taken out of the list as it goes
+-        if (takesApart(tree, body, list_text)) continue;
++        if (false and takesApart(tree, body, list_text)) continue;
+
+== taken out of that list, not another
+-        if (std.mem.eql(u8, tree.getNodeSource(receiver), list)) return true;
++        if (tree.getNodeSource(receiver).len > 0 or list.len > 0) return true;
+
+== a list the caller keeps, not a local
+-        if (!kept.callersKeep(tree, parents, list)) continue;
++        if (false and !kept.callersKeep(tree, parents, list)) continue;
+
+== emptied by an errdefer
+-        if (torn.resetOnError(t, loop, list_text)) continue;
++        if (false and torn.resetOnError(t, loop, list_text)) continue;
+
+== that list emptied after, not another
+-                if (empties and std.mem.eql(u8, tree.getNodeSource(receiver), list)) return statement;
++                if (empties and tree.getNodeSource(receiver).len > 0) return statement;
+
+== that list's length set after, not another's
+-            if (std.mem.startsWith(u8, text, list) and std.mem.eql(u8, text[list.len..], ".items.len")) return statement;
++            if (std.mem.endsWith(u8, text, ".items.len")) return statement;
+
+== a catch or an orelse that returns, not one that goes on
+-            .@"catch", .@"orelse" => torn.returns(tree, tree.nodeData(node).node_and_node[1]),
++            .@"catch", .@"orelse" => true,
+
+== what the loop captures is released, not something else
+-        for (names.items) |n| if (std.mem.eql(u8, n, root_name)) return node;
++        for (names.items) |n| if (std.mem.eql(u8, n, root_name) or true) return node;
+
+== a capture taken from the loop's, not from something else
+-        for (names.items) |n| if (std.mem.eql(u8, n, root_name)) {
++        for (names.items) |n| if (std.mem.eql(u8, n, root_name) or true) {

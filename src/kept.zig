@@ -20,9 +20,9 @@
 //! `x.rawFree(name, ...)` or `name.deinit(...)`, alone or in a block. A
 //! store is `name` itself handed to `append`, `appendAssumeCapacity`,
 //! `insert`, `put`, `putAssumeCapacity` or `putNoClobber`, as an argument
-//! or a field of one (`.{ .name = name }`), or assigned to a field or what
-//! a pointer points at (`self.pty = name`, or in a field initializer),
-//! where what holds it is reached through a parameter, a local pointer made
+//! or a field of one (`.{ .name = name }`), or assigned to a field, what a
+//! pointer points at or a variable (`self.pty = name`, or in a field
+//! initializer), where what holds it is reached through a parameter, a local pointer made
 //! from one (`const self: *T = @ptrCast(@alignCast(ctx));`), or what an
 //! `if` or `while` captures from one, or is a container-level `var`.
 //! It is reported when, after the store and on its path, before the
@@ -156,6 +156,9 @@ const Rule = struct {
     findings: *std.ArrayList(Finding),
     types: types.Types,
     deinit_fields: torn.DeinitFields = .{},
+    /// By a function's body, each name it writes the whole of what it
+    /// points at through: `initializes`.
+    whole: std.AutoHashMapUnmanaged(Node.Index, std.StringHashMapUnmanaged(void)) = .empty,
     /// What `defersIn` found in each body it was asked of.
     defers: std.AutoHashMapUnmanaged(Node.Index, []const Node.Index) = .empty,
 
@@ -194,9 +197,9 @@ const Rule = struct {
         while (nodes.next()) |node| {
             const store = r.storeOf(node, freed) orelse continue;
             if (!callersKeep(tree, r.types.parents, store.holder)) continue;
-            if (r.initializes(errdefer_node, store.holder)) continue;
+            if (try r.initializes(errdefer_node, store.holder)) continue;
             const holder = tree.getNodeSource(store.holder);
-            const point = r.failsAfter(store.node, block, tree.nodeMainToken(errdefer_node), freed) orelse continue;
+            const point = r.failsAfter(store.node, block, freed) orelse continue;
             if (try r.undone(errdefer_node, store.node, name, holder, point)) continue;
             try r.findings.append(r.arena, .{
                 .offset = tree.tokenStart(tree.nodeMainToken(errdefer_node)),
@@ -226,9 +229,9 @@ const Rule = struct {
         const body = r.types.bodyAround(errdefer_node) orelse return false;
         if (!r.assigned(body, holder, armed)) return false;
         if (r.assigned(tree.nodeData(errdefer_node).node, holder, null)) return false;
-        if (r.initializes(errdefer_node, optional)) return false;
+        if (try r.initializes(errdefer_node, optional)) return false;
         const block = r.types.parents[@backingInt(errdefer_node)].unwrap() orelse return false;
-        const point = r.failsAfter(errdefer_node, block, armed, null) orelse return false;
+        const point = r.failsAfter(errdefer_node, block, null) orelse return false;
         if (try r.undone(errdefer_node, errdefer_node, "", holder, point)) return false;
         try r.findings.append(r.arena, .{
             .offset = tree.tokenStart(armed),
@@ -278,8 +281,7 @@ const Rule = struct {
 
     /// `node` as a store of what is freed: it, the variable that holds
     /// it, or a field initializer holding either, handed to one of
-    /// `keeping` called on something, or assigned to a field or what a
-    /// pointer points at.
+    /// `keeping` called on something, or assigned to a place.
     fn storeOf(r: *Rule, node: Node.Index, name: Freed) ?Store {
         const tree = r.tree;
         var buffer: [1]Node.Index = undefined;
@@ -294,7 +296,6 @@ const Rule = struct {
         }
         var stores = syntax.stores(tree, node);
         while (stores.next()) |store| {
-            if (tree.nodeTag(store.place) == .identifier) continue;
             if (holds(tree, store.value orelse continue, name)) return .{ .node = node, .holder = store.place };
         }
         return null;
@@ -314,7 +315,7 @@ const Rule = struct {
     /// through: it is named `init...`, or writes it whole
     /// (`self.* = .{ ... }`). Its caller holds nothing of it until it
     /// returns, and the errdefers are what free it when it fails.
-    fn initializes(r: *Rule, node: Node.Index, holder: Node.Index) bool {
+    fn initializes(r: *Rule, node: Node.Index, holder: Node.Index) Allocator.Error!bool {
         const tree = r.tree;
         const root = tree.tokenSlice(tree.nodeMainToken(rootOf(tree, holder).?));
         var function = node;
@@ -334,21 +335,25 @@ const Rule = struct {
             const proto = tree.fullFnProto(&buffer, tree.nodeData(function).node_and_node[0]).?;
             if (proto.name_token) |token| if (std.mem.startsWith(u8, tree.tokenSlice(token), "init")) return true;
         }
+        const written = try r.whole.getOrPut(r.arena, body);
+        if (written.found_existing) return written.value_ptr.contains(root);
+        written.value_ptr.* = .empty;
         var nodes = r.types.within(body, .no_defers);
         while (nodes.next()) |n| {
             var stores = syntax.stores(tree, n);
             while (stores.next()) |store| {
-                if (tree.nodeTag(store.place) == .deref and syntax.isName(tree, tree.nodeData(store.place).node, root)) return true;
+                if (tree.nodeTag(store.place) != .deref) continue;
+                const pointer = tree.nodeData(store.place).node;
+                if (tree.nodeTag(pointer) == .identifier) try written.value_ptr.put(r.arena, tree.tokenSlice(tree.nodeMainToken(pointer)), {});
             }
         }
-        return false;
+        return written.value_ptr.contains(root);
     }
 
     /// The first thing after `store`, on its path, that makes the function
-    /// fail with the errdefer at `armed` armed, before `block`, the
-    /// errdefer's, ends. Null if the path leaves first, or a statement on
+    /// fail before `block`, the errdefer's, ends. Null if the path leaves first, or a statement on
     /// it assigns what is freed anew, leaving the errdefer to free that.
-    fn failsAfter(r: *Rule, store: Node.Index, block: Node.Index, armed: Ast.TokenIndex, name: ?Freed) ?Node.Index {
+    fn failsAfter(r: *Rule, store: Node.Index, block: Node.Index, name: ?Freed) ?Node.Index {
         const tree = r.tree;
         var child = store;
         var up = r.types.parents[@backingInt(store)].unwrap();
@@ -365,7 +370,7 @@ const Rule = struct {
             const at = std.mem.findScalar(Node.Index, statements, child) orelse return null;
             for (statements[at + 1 ..]) |statement| {
                 if (name) |freed| if (renews(tree, statement, freed)) return null;
-                if (r.failing(statement, armed)) |point| return point;
+                if (r.failing(statement)) |point| return point;
                 if (paths.ends(r.types, statement)) return null;
             }
             if (parent == block) return null;
@@ -412,15 +417,13 @@ const Rule = struct {
         return found.items;
     }
 
-    /// The first node of `statement`, after token `armed`, that makes the
-    /// function fail: a `try`, a `return error.X`, or a `return` of what a
+    /// The first node of `statement` that makes the function fail: a `try`, a `return error.X`, or a `return` of what a
     /// capture around it caught.
-    fn failing(r: *Rule, statement: Node.Index, armed: Ast.TokenIndex) ?Node.Index {
+    fn failing(r: *Rule, statement: Node.Index) ?Node.Index {
         const tree = r.tree;
         var nodes = r.types.within(statement, .no_defers);
         var first: ?Node.Index = null;
         while (nodes.next()) |node| {
-            if (tree.nodeMainToken(node) <= armed) continue;
             if (!r.isFailure(node)) continue;
             if (first == null or tree.nodeMainToken(node) < tree.nodeMainToken(first.?)) first = node;
         }
@@ -469,12 +472,11 @@ const Rule = struct {
     }
 };
 
-/// The first node of `statement`, after token `armed`, that makes the
-/// function fail, as kept reads one: a `try`, a `return error.X`, a
+/// The first node of `statement` that makes the function fail, as kept reads one: a `try`, a `return error.X`, a
 /// `return` of what a capture caught, or of a call that can fail.
-pub fn failure(t: types.Types, statement: Node.Index, armed: Ast.TokenIndex) ?Node.Index {
+pub fn failure(t: types.Types, statement: Node.Index) ?Node.Index {
     var r: Rule = .{ .arena = undefined, .tree = t.tree, .findings = undefined, .types = t };
-    return r.failing(statement, armed);
+    return r.failing(statement);
 }
 
 /// Whether `node` makes the function it is in fail, as `failure` reads one.
@@ -728,6 +730,22 @@ test "not reported: a field of a parameter, another field stored, the field set 
     , "");
 }
 
+test "an undoing that comes too late or too early, or only frees again, and a file's own variable" {
+    try expectKept(
+        \\fn late(self: *Store, v: []const u8) !void { const owned = try self.gpa.dupe(u8, v); errdefer self.gpa.free(owned); try self.names.append(self.gpa, owned); try more(); errdefer _ = self.names.pop(); }
+        \\fn early(self: *Pool) !void { const conn = try self.pool.create(self.gpa); errdefer self.pool.destroy(conn); errdefer note(conn); self.last = conn; try more(); }
+        \\fn again(self: *Store, v: []const u8) !void { const owned = try self.gpa.dupe(u8, v); errdefer self.gpa.free(owned); self.last = owned; errdefer self.gpa.free(owned); try more(); }
+        \\fn global(gpa: Allocator) !void { const c = try gpa.create(Conn); errdefer gpa.destroy(c); current = c; try more(); }
+        \\var current: ?*Conn = null;
+    ,
+        \\1:86 owned self.names <- more fails
+        \\2:76 conn self.last <- more fails
+        \\3:87 owned self.last <- more fails
+        \\4:67 c current <- more fails
+        \\
+    );
+}
+
 test "a store, then a return of a call that can fail (#223)" {
     try expectKept(
         \\fn put(self: *Names, name: []const u8) ![]u8 { const owned = try self.gpa.dupe(u8, name); errdefer self.gpa.free(owned); try self.names.append(self.gpa, owned); return self.gpa.dupe(u8, name); }
@@ -775,6 +793,15 @@ test "not reported: a local, a value made from it, undone, or a failure off the 
         \\fn initOwned(self: *Term, gpa: Allocator) !void { const buf = try gpa.alloc(u8, 4); errdefer gpa.free(buf); self.buf = buf; try self.spawn(); }
         \\fn deferred(self: *Store, v: []const u8) !void { const staging = try self.gpa.dupe(u8, v); errdefer self.gpa.free(staging); self.pending = staging; defer self.pending = null; try more(); }
         \\fn disowned(self: *Pool) !void { const conn = try self.pool.create(self.gpa); errdefer self.pool.destroy(conn); self.list.insert(conn); errdefer self.disown(conn); try more(); }
+        \\fn setup(self: *Term, gpa: Allocator) !void { self.* = .{}; const buf = try gpa.alloc(u8, 4); errdefer gpa.free(buf); self.buf = buf; try self.spawn(); }
+        \\fn inner(self: *Store, v: []const u8) !void { { const owned = try self.gpa.dupe(u8, v); errdefer self.gpa.free(owned); self.last = owned; } try more(); }
+        \\fn Pooled(comptime T: type) type { return struct { fn add(gpa: Allocator) !void { const c = try gpa.create(T); errdefer gpa.destroy(c); try T.all.append(gpa, c); try more(); } }; }
+        \\fn inIf(self: *Store, gpa: Allocator) !void { var mine: List = .empty; if (self.job) |j| { const c = try gpa.create(Conn); errdefer gpa.destroy(c); try mine.append(gpa, c); try j.run(); } mine.deinit(gpa); }
+        \\fn inWhile(self: *Store, gpa: Allocator) !void { var mine: List = .empty; while (self.head) |j| { const c = try gpa.create(Conn); errdefer gpa.destroy(c); try mine.append(gpa, c); try j.run(); } mine.deinit(gpa); }
+        \\fn elsewhere(gpa: Allocator) !void { const c = try gpa.create(Conn); errdefer gpa.destroy(c); try registry.all.append(gpa, c); try more(); }
+        \\const registry = @import("registry.zig");
+        \\var shared: List = .empty;
+        \\test "kept" { const c = try gpa.create(Conn); errdefer gpa.destroy(c); try shared.append(gpa, c); try more(); }
         \\fn shadowed(self: *Pool, items: []*Entry) !void { for (items) |entry| self.kept.appendAssumeCapacity(entry); const entry = try self.gpa.create(Entry); errdefer self.gpa.destroy(entry); try more(); return; }
     , "");
 }
@@ -820,6 +847,8 @@ test "not reported: the optional reset, not set here, not deinit'd, made by an i
         \\    fn unnamed(self: *Surface, gpa: Allocator) !void { self.other = try .init(gpa); errdefer self.other.?.deinit(gpa); try self.other.?.run(); }
         \\    fn initJob(self: *Surface, gpa: Allocator) !void { self.job = try .init(gpa); errdefer self.job.?.deinit(gpa); try self.job.?.run(); }
         \\    fn copied(self: *Surface, gpa: Allocator) !void { self.job = try .init(gpa); var j = self.job.?; errdefer j.deinit(gpa); try j.run(); }
+        \\    fn setAfter(self: *Surface, gpa: Allocator) !void { errdefer self.job.?.deinit(gpa); self.job = try .init(gpa); try self.job.?.run(); }
+        \\    fn ofLocal(gpa: Allocator) !void { var s: Surface = .{}; s.job = try .init(gpa); errdefer s.job.?.deinit(gpa); try s.job.?.run(); }
         \\    fn last(self: *Surface, gpa: Allocator) !void { self.job = try .init(gpa); errdefer self.job.?.deinit(gpa); self.job.?.go(); }
         \\};
         \\fn local(gpa: Allocator) !void { var job: ?Job = try .init(gpa); errdefer job.?.deinit(gpa); try job.?.run(); }

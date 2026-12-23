@@ -184,12 +184,14 @@ test "a lock left held by a failure before its unlock (#57)" {
         \\fn plain(self: *S) !void { self.mutex.lock(); if (self.closed) return error.Closed; self.mutex.unlock(); }
         \\fn shared(self: *S, io: Io) !void { self.rw.lockSharedUncancelable(io); _ = try self.read(); self.rw.unlockShared(io); }
         \\fn caught(self: *S) !void { self.mutex.lock(); self.flush() catch |err| { log(err); return err; }; self.mutex.unlock(); }
+        \\fn noted(self: *S) !void { self.mutex.lock(); defer self.mutex.note(self); try self.flush(); self.mutex.unlock(); }
     ,
         \\1:59 log.mutex <- log.lines.append
         \\2:42 self.pool_mut <- self.pool.create
         \\3:28 self.mutex <- error.Closed
         \\4:37 self.rw <- self.read
         \\5:29 self.mutex <- err
+        \\6:28 self.mutex <- self.flush
         \\
     );
 }

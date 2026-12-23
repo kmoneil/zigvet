@@ -1,0 +1,40 @@
+# unlock's guards: each what keeps a report out, and the edit that takes it
+# away. Run with scripts/guardcheck.sh; with any one of them gone, a test
+# must fail.
+file src/unlock.zig
+
+== a defer or errdefer that unlocks it
+-            if (deferUnlocks(tree, between, holder, unlock_name)) continue;
++            if (false and deferUnlocks(tree, between, holder, unlock_name)) continue;
+
+== a defer that unlocks it, not one that only names it
+-                    if (rest.len > method.len + 1 and rest[0] == '.' and std.mem.startsWith(u8, rest[1..], method) and rest[1 + method.len] == '(') return true;
++                    if (rest.len > method.len + 1) return true;
+
+== a test, which ends with the failure
+-            if (t.inTest(statement)) continue;
++            if (false and t.inTest(statement)) continue;
+
+== a shared lock's own unlock
+-            const unlock_name = if (shared) "unlockShared" else "unlock";
++            const unlock_name = if (shared) "unlock" else "unlock";
+
+== the same lock's unlock, not another's
+-    return std.mem.eql(u8, tree.tokenSlice(name), method) and std.mem.eql(u8, tree.getNodeSource(receiver), holder);
++    return std.mem.eql(u8, tree.tokenSlice(name), method) and (std.mem.eql(u8, tree.getNodeSource(receiver), holder) or true);
+
+== a return of an error, not a plain one
+-                .@"return" => paths.returnsError(t, node),
++                .@"return" => true,
+
+== unlocked on the way to what fails
+-            if (!fails or unlockedBefore(t, node, statement, holder, method)) continue;
++            if (!fails or (false and unlockedBefore(t, node, statement, holder, method))) continue;
+
+== unlocked there by a call
+-        if (isCallOn(t.tree, s, holder, method) or deferUnlocks(t.tree, &.{s}, holder, method)) return true;
++        if (deferUnlocks(t.tree, &.{s}, holder, method)) return true;
+
+== unlocked there by a defer or errdefer (#491)
+-        if (isCallOn(t.tree, s, holder, method) or deferUnlocks(t.tree, &.{s}, holder, method)) return true;
++        if (isCallOn(t.tree, s, holder, method)) return true;

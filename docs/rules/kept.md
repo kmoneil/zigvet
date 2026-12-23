@@ -49,13 +49,12 @@ An `errdefer` of `x.free(name)`, `x.destroy(name)`, `x.rawFree(name, ...)`
 or `name.deinit(...)`, alone or in a block, and after it a store of `name`
 itself: handed to `append`, `appendAssumeCapacity`, `insert`, `put`,
 `putAssumeCapacity` or `putNoClobber`, as an argument or a field of one
-(`.{ .name = name }`), or assigned to a field or what a pointer points at
-(`self.pty = name`, or in a field initializer), where what holds it is
-reached through a parameter, a local pointer made from one
+(`.{ .name = name }`), or assigned to a field, what a pointer points at or
+a variable (`self.pty = name`, or in a field initializer), where what holds
+it is reached through a parameter, a local pointer made from one
 (`const self: *T = @ptrCast(@alignCast(ctx));`), or what an `if` or
 `while` captures from one, or is a container-level `var`. It is reported
-when,
-after the store and on its path, before the errdefer's block ends,
+when, after the store and on its path, before the errdefer's block ends,
 something makes the function fail: a `try`, a `return error.X`, a
 handler that returns the error it caught, or a `return` of a call that
 can fail as it is (`return self.gpa.dupe(u8, name);`), the file's own

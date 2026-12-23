@@ -1,0 +1,77 @@
+# positional's guards: each what keeps a report out, and the edit that takes it
+# away. Run with scripts/guardcheck.sh; with any one of them gone, a test
+# must fail.
+file src/positional.zig
+
+== stdout, stderr or stdin, not another of File's functions
+-        if (std.mem.eql(u8, name, stream)) return stream;
+-    }
+-    return null;
++        if (std.mem.eql(u8, name, stream)) return stream;
++    }
++    return name;
+
+== a stream taken from File, not from something else
+-            if (!std.mem.endsWith(u8, tree.getNodeSource(receiver), "File")) return null;
++            if (false and !std.mem.endsWith(u8, tree.getNodeSource(receiver), "File")) return null;
+
+== a stream's function takes nothing
+-    if (call.ast.params.len != 0) return null;
++    if (false and call.ast.params.len != 0) return null;
+
+== a reader on stdin, not on stdout
+-        .reader => std.mem.eql(u8, stream, "stdin"),
++        .reader => stream.len > 0,
+
+== a writer on stdout or stderr, not on stdin
+-        .writer => !std.mem.eql(u8, stream, "stdin"),
++        .writer => stream.len > 0,
+
+== an initializer that can make it positional, not initStreaming
+-    if (std.mem.eql(u8, name, "init")) return 3;
++    if (std.mem.startsWith(u8, name, "init")) return 3;
+
+== initSize is a reader's
+-        .writer => if (std.mem.eql(u8, name, "initDetect")) 3 else null,
++        .writer => if (std.mem.eql(u8, name, "initDetect")) 3 else 4,
+
+== initDetect is a writer's
+-        .reader => if (std.mem.eql(u8, name, "initSize")) 4 else null,
++        .reader => if (std.mem.eql(u8, name, "initSize")) 4 else 3,
+
+== a decl literal with the local's type, not without
+-            return onStream(t, typed orelse return null, call);
++            return onStream(t, typed orelse .writer, call);
+
+== a call with a type of its own is read where it is, once
+-    if (tree.nodeTag(call.ast.fn_expr) != .enum_literal) return null;
++    if (false and tree.nodeTag(call.ast.fn_expr) != .enum_literal) return null;
+
+== a File.Writer, not another writer
+-    if (std.mem.endsWith(u8, type_source, "File.Writer")) return .writer;
+-    return null;
++    return .writer;
+
+== the arguments a File's own method takes
+-                if (call.ast.params.len != 2 or failing(t, call.ast.params[0])) return null;
++                if (call.ast.params.len == 0 or failing(t, call.ast.params[0])) return null;
+
+== a method given an io that fails
+-                if (call.ast.params.len != 2 or failing(t, call.ast.params[0])) return null;
++                if (call.ast.params.len != 2) return null;
+
+== the arguments an initializer takes
+-    if (params.len != arity or failing(t, params[1])) return null;
++    if (params.len + 1 < arity or failing(t, params[1])) return null;
+
+== an initializer given an io that fails
+-    if (params.len != arity or failing(t, params[1])) return null;
++    if (params.len != arity) return null;
+
+== .failing, by itself
+-        .enum_literal => return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(value)), "failing"),
++        .enum_literal => return false,
+
+== Io.failing
+-            return std.mem.eql(u8, tree.tokenSlice(field), "failing") and std.mem.endsWith(u8, tree.getNodeSource(receiver), "Io");
++            return false and std.mem.eql(u8, tree.tokenSlice(field), "failing") and std.mem.endsWith(u8, tree.getNodeSource(receiver), "Io");

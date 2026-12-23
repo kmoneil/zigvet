@@ -179,8 +179,7 @@ fn takesApart(tree: *const Ast, body: types.Within, list: []const u8) bool {
 
 /// The statement after `loop`, in its block, that empties the list:
 /// `clearRetainingCapacity`, `clearAndFree`, `shrinkRetainingCapacity` or
-/// `shrinkAndFree` on it, or a store to its `items.len`. Null if the block
-/// leaves before one.
+/// `shrinkAndFree` on it, or a store to its `items.len`.
 fn emptiedAfter(tree: *const Ast, parents: []const Node.OptionalIndex, loop: Node.Index, list: []const u8) ?Node.Index {
     const block = parents[@backingInt(loop)].unwrap() orelse return null;
     var buffer: [2]Node.Index = undefined;
@@ -201,10 +200,6 @@ fn emptiedAfter(tree: *const Ast, parents: []const Node.OptionalIndex, loop: Nod
         while (stores.next()) |store| {
             const text = tree.getNodeSource(store.place);
             if (std.mem.startsWith(u8, text, list) and std.mem.eql(u8, text[list.len..], ".items.len")) return statement;
-        }
-        switch (tree.nodeTag(statement)) {
-            .@"return", .@"break", .@"continue" => return null,
-            else => {},
         }
     }
     return null;
@@ -236,10 +231,12 @@ test "a loop frees what a list holds, can fail part way, and empties the list on
         \\fn flush(self: *Queue) !void { for (self.queue.items) |m| { try self.send(m); self.gpa.free(m); } self.queue.clearRetainingCapacity(); }
         \\fn frame(self: *Images, gpa: Allocator) !void { var kept: usize = 0; for (self.quarantine.items) |freed| { if (freed.old) { switch (freed.space) { .span => |s| try self.free(gpa, s), .texture => |t| { t.deinit(); gpa.destroy(t); } } } else { self.quarantine.items[kept] = freed; kept += 1; } } self.quarantine.shrinkRetainingCapacity(kept); }
         \\fn lengths(q: *Queue) !void { for (q.items.items) |*it| { it.deinit(q.gpa); _ = q.next() orelse return error.Empty; } q.items.items.len = 0; }
+        \\fn otherTaken(self: *Queue) !void { for (self.queue.items) |m| { try self.send(m); self.gpa.free(m); _ = self.sent.pop(); } self.queue.clearRetainingCapacity(); }
     ,
         \\1:79 self.queue <- self.send ; self.queue.clearRetainingCapacity()
         \\2:202 self.quarantine <- self.free ; self.quarantine.shrinkRetainingCapacity(kept)
         \\3:59 q.items <- q.next ; q.items.items.len = 0
+        \\4:84 self.queue <- self.send ; self.queue.clearRetainingCapacity()
         \\
     );
 }
@@ -251,6 +248,11 @@ test "not reported: taken apart, a local, no failure, not emptied after, reset o
         \\fn sure(self: *Queue) void { for (self.queue.items) |m| self.gpa.free(m); self.queue.clearRetainingCapacity(); }
         \\fn caught(self: *Queue) void { for (self.queue.items) |m| { self.send(m) catch {}; self.gpa.free(m); } self.queue.clearRetainingCapacity(); }
         \\fn kept(self: *Queue) !void { for (self.queue.items) |m| { try self.send(m); self.gpa.free(m); } }
+        \\fn notItems(self: *Queue) !void { for (self.queue.nodes) |m| { try self.send(m); self.gpa.free(m); } self.queue.clearRetainingCapacity(); }
+        \\fn otherEmptied(self: *Queue) !void { for (self.queue.items) |m| { try self.send(m); self.gpa.free(m); } self.sent.clearRetainingCapacity(); }
+        \\fn otherLength(self: *Queue) !void { for (self.queue.items) |m| { try self.send(m); self.gpa.free(m); } self.sent.items.len = 0; }
+        \\fn otherFreed(self: *Queue) !void { for (self.queue.items) |m| { try self.send(m); self.gpa.free(self.scratch); } self.queue.clearRetainingCapacity(); }
+        \\fn otherCapture(self: *Queue) !void { for (self.queue.items) |m| { try self.send(m); if (self.extra) |x| self.gpa.free(x); } self.queue.clearRetainingCapacity(); }
         \\fn reset(self: *Queue) !void { errdefer self.queue.clearRetainingCapacity(); for (self.queue.items) |m| { try self.send(m); self.gpa.free(m); } self.queue.clearRetainingCapacity(); }
     , "");
 }
