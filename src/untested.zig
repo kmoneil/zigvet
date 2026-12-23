@@ -16,10 +16,13 @@
 //! of a `test` itself, where `x` is a `const` the test declares in a
 //! statement of its own above it, and the body is nothing but `try` of
 //! calls to functions named `expect...` (`try testing.expectEqual(...)`,
-//! `try expect(...)`), one or a block of them. Not when a statement
-//! between the two says something of `x` already: passes it to an
-//! `expect...` (`try testing.expect(x != null);`), or tests it against
-//! `null` (`if (x == null) return error.SkipZigTest;`).
+//! `try expect(...)`), one or a block of them. Not when another statement
+//! after the `const` says something of `x`, before the `if` or below it
+//! (#493): passes it to an `expect...` (`try testing.expect(x != null);`),
+//! tests it against `null` (`if (x == null) return error.SkipZigTest;`),
+//! or unwraps it (`x.?`, `x orelse return error.Missing`). Nor when the
+//! `const` is given a `null` written out (`if (linux) 1 else null`), a case
+//! the author knows of.
 //!
 //! The same `if` elsewhere is how a test says "when there is one, it is
 //! this": on a case's field in a table of cases (`if (case.token) |want|`),
@@ -36,6 +39,7 @@ const Allocator = std.mem.Allocator;
 const expect = @import("expect.zig");
 const ints = @import("ints.zig");
 const report = @import("report.zig");
+const syntax = @import("syntax.zig");
 const Types = @import("types.zig").Types;
 const Finding = report.Finding;
 
@@ -60,7 +64,8 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
             if (read == read_back) break;
             read += 1;
             const declared = declaredAt(tree, statements[0..at], name) orelse continue;
-            if (said(tree, statements[declared + 1 .. at], name)) continue;
+            if (writesNull(tree, tree.fullVarDecl(statements[declared]).?.ast.init_node.unwrap(), 0)) continue;
+            if (said(tree, statements[declared + 1 ..], name)) continue;
             try findings.append(arena, .{
                 .offset = tree.tokenStart(tree.firstToken(statement)),
                 .hint = try arena.print("say what is expected of a null: `const v = {s} orelse return error.TestExpectedValue;`, or `try std.testing.expect({s} != null);` first, or `{s}.?` where a null is the test's own mistake", .{ name, name, name }),
@@ -120,13 +125,39 @@ fn declaredAt(tree: *const Ast, statements: []const Node.Index, name: []const u8
     return null;
 }
 
-/// Whether one of `statements` says something of `name`: it is among the
-/// tokens of a call to an `expect...`, or it is tested against `null`
-/// (`name == null`, `name != null`, or the other way round).
+/// Whether `value` is a `null` written out, or may be one by a branch of
+/// an `if` or a `switch` in it (`if (linux) 1 else null`): a case the
+/// author knows of (#493).
+fn writesNull(tree: *const Ast, value: ?Node.Index, depth: u8) bool {
+    if (depth > 8) return false;
+    const n = ints.unparen(tree, value orelse return false);
+    if (tree.fullIf(n)) |full| {
+        return writesNull(tree, full.ast.then_expr, depth + 1) or writesNull(tree, full.ast.else_expr.unwrap(), depth + 1);
+    }
+    if (tree.fullSwitch(n)) |full| {
+        for (full.ast.cases) |case| if (writesNull(tree, tree.fullSwitchCase(case).?.ast.target_expr, depth + 1)) return true;
+        return false;
+    }
+    return syntax.isNull(tree, n);
+}
+
+/// Whether one of `statements`, the test's after `name` is declared, says
+/// something of it: it is among the tokens of a call to an `expect...`, it
+/// is tested against `null` (`name == null`, `name != null`, or the other
+/// way round), or it is unwrapped where a null fails the test (`name.?`,
+/// `name orelse return error.Missing`). Not in an `if (name) |v|` that
+/// only expects, which a null passes by.
 fn said(tree: *const Ast, statements: []const Node.Index, name: []const u8) bool {
-    if (statements.len == 0) return false;
-    const last = tree.lastToken(statements[statements.len - 1]);
-    var token = tree.firstToken(statements[0]);
+    for (statements) |statement| {
+        if (unwrapped(tree, statement)) |of| if (std.mem.eql(u8, of, name)) continue;
+        if (saidIn(tree, statement, name)) return true;
+    }
+    return false;
+}
+
+fn saidIn(tree: *const Ast, statement: Node.Index, name: []const u8) bool {
+    const last = tree.lastToken(statement);
+    var token = tree.firstToken(statement);
     // The `)` an `expect...` call's arguments end at, while inside one.
     var expected_until: ?Ast.TokenIndex = null;
     while (token <= last) : (token += 1) {
@@ -140,9 +171,25 @@ fn said(tree: *const Ast, statements: []const Node.Index, name: []const u8) bool
             continue;
         }
         if (!std.mem.eql(u8, text, name)) continue;
-        if (expected_until != null or againstNull(tree, token, last)) return true;
+        if (expected_until != null or againstNull(tree, token, last) or forced(tree, token, last)) return true;
     }
     return false;
+}
+
+/// Whether the name at `token` is unwrapped where a null does not go by
+/// unseen: `x.?`, or `x orelse` with anything after it but a bare
+/// `return`, a `break` or a `continue`.
+fn forced(tree: *const Ast, token: Ast.TokenIndex, last: Ast.TokenIndex) bool {
+    if (token + 2 > last) return false;
+    return switch (tree.tokenTag(token + 1)) {
+        .period => tree.tokenTag(token + 2) == .question_mark,
+        .keyword_orelse => switch (tree.tokenTag(token + 2)) {
+            .keyword_break, .keyword_continue => false,
+            .keyword_return => token + 3 <= last and tree.tokenTag(token + 3) != .semicolon,
+            else => true,
+        },
+        else => false,
+    };
 }
 
 /// The `)` that closes the `(` at `open`, or `last` when none does.
@@ -202,8 +249,8 @@ test "an expect that is the whole body of an if on an optional the test made (#4
         \\test "cookie" { const before = cookie(false); const after = cookie(true).?; if (before) |v| try std.testing.expect(!std.mem.eql(u8, v, after)); }
         \\test "block" { const found = find(1); if (found) |f| { try expectEqual(1, f.a); try testing.expectEqualStrings("x", f.b); } }
         \\test "typed" { const maybe: ?u8 = pick(); try run(); if (maybe) |m| try testing.expectEqual(1, m); }
-        // Something said of another name, and of this one only after.
-        \\test "other" { const a = one(); const b = two(); try testing.expect(b != null); if (a) |v| try expect(v == 1); try testing.expect(a != null); }
+        // Something said of another name.
+        \\test "other" { const a = one(); const b = two(); try testing.expect(b != null); if (a) |v| try expect(v == 1); }
         \\test "two" { const a = one(); const b = two(); if (a) |v| try expect(v == 1); if ((b)) |v| try expect(v == 2); }
     ,
         \\1:77 before
@@ -214,6 +261,34 @@ test "an expect that is the whole body of an if on an optional the test made (#4
         \\5:79 b
         \\
     );
+}
+
+test "an unwrap a null goes by unseen, or another if on it, says nothing of it (#493)" {
+    try expectUntested(
+        \\test "gone by" { const x = g(); if (x) |v| try expect(v == 1); const y = x orelse return; _ = y; }
+        \\test "in a loop" { const x = g(); if (x) |v| try expect(v == 1); while (more()) { use(x orelse break); } }
+        \\test "twice" { const x = g(); if (x) |v| try expect(v == 1); if (x) |v| try expect(x.? == v); }
+        \\test "given null" { const x = g(null); if (x) |v| try expect(v == 1); }
+    ,
+        \\1:33 x
+        \\2:35 x
+        \\3:31 x
+        \\3:62 x
+        \\4:40 x
+        \\
+    );
+}
+
+test "not untested: a null dealt with after the if, by an unwrap, or written in the initializer (#493)" {
+    try expectUntested(
+        \\test "after" { const x = g(); if (x) |v| try expect(v == 1); try std.testing.expect(x != null); }
+        \\test "return" { const x = g(); if (x) |v| try expect(v == 1); if (x == null) return error.Missing; }
+        \\test "forced" { const x = g(); _ = x orelse return error.Missing; if (x) |v| try expect(v == 1); }
+        \\test "unwrapped" { const x = g(); if (x) |v| try expect(v == 1); use(x.?); }
+        \\test "default" { const x = g(); if (x) |v| try expect(v == 1); use(x orelse 0); }
+        \\test "by system" { const x: ?u8 = if (linux) 1 else null; if (x) |v| try expect(v == 1); }
+        \\test "by tag" { const x: ?u8 = switch (os) { .linux => 1, else => null }; if (x) |v| try expect(v == 1); }
+    , "");
 }
 
 test "not untested: an else, something said of it first, a var, a field, a loop's, a body that does more, not a test (#438)" {

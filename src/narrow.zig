@@ -24,8 +24,10 @@
 //! x)`, or any wider unsigned type, or a local declared wider with `x` as
 //! its initializer, `const end: usize = x;`), or compares it with or
 //! subtracts it from a `.len` (`x > sub.len`, `sub.len - x`). And not when
-//! the function compares `x` with a number literal (`if (level > 6)
-//! return null;`), which bounds it. A narrow index written alone is as
+//! the function compares `x` with a constant (`if (level > 6) return
+//! null;`), a short array's `.len` among them, or `switch`es on it with a
+//! range, which bounds it; nor when what makes `x` holds it under where the
+//! sum overflows, `pkt[0] & 0x0f` and the like (`madeAtMost`, #497). A narrow index written alone is as
 //! often bounded by a loop or a table's size: over the standard library,
 //! eleven application repos and fourteen public projects, 29 of them, none
 //! a bug. Not `+%`, which wraps on purpose.
@@ -178,6 +180,8 @@ const Rule = struct {
             if (known(t, x)) continue;
             const function = t.enclosingFn(candidate) orelse continue;
             const top, const constant = chain(tree, t.parents, candidate, k);
+            const overflows_at = overflowsAt(tree.nodeTag(top), constant, narrow.bits);
+            if (madeAtMost(t, x, 0)) |most| if (most < overflows_at orelse std.math.maxInt(u64)) continue;
             const into, const target = try widened(r, c, site, function, top, x, narrow) orelse continue;
             try r.findings.append(r.arena, .{
                 .offset = tree.tokenStart(tree.firstToken(top)),
@@ -186,7 +190,7 @@ const Rule = struct {
                     .expression = tree.getNodeSource(top),
                     .operand = tree.getNodeSource(x),
                     .type = narrow.name,
-                    .overflows_at = overflowsAt(tree.nodeTag(top), constant, narrow.bits),
+                    .overflows_at = overflows_at,
                     .into = into,
                 } },
             });
@@ -220,7 +224,7 @@ fn widened(r: *Rule, c: Calls, site: Site, function: Node.Index, sum: Node.Index
     switch (site) {
         .index, .argument => {
             const reading = try r.reading(function);
-            const uses = try reading.uses(r.arena, r.tree, x, narrow.bits);
+            const uses = try reading.uses(r.arena, r.types, x, narrow.bits);
             if (uses.bounded) return null;
             return switch (site) {
                 .index => if (uses.offset != null) .{ .index, "usize" } else null,
@@ -231,7 +235,7 @@ fn widened(r: *Rule, c: Calls, site: Site, function: Node.Index, sum: Node.Index
         .local, .assigned, .field => {
             // Before the function is read: few sums are stored wider.
             const place = try stored(c, site, x, narrow) orelse return null;
-            return if ((try (try r.reading(function)).uses(r.arena, r.tree, x, narrow.bits)).bounded) null else place;
+            return if ((try (try r.reading(function)).uses(r.arena, r.types, x, narrow.bits)).bounded) null else place;
         },
     }
 }
@@ -288,7 +292,7 @@ fn isCast(tree: *const Ast, x: Node.Index) bool {
 /// parameter or a constant of a container (`const depth: u8 = 12;` at the
 /// top of a file). The standard library's ML-KEM takes `2 * eta` of a
 /// `comptime eta: u8` so.
-fn known(t: Types, x: Node.Index) bool {
+pub fn known(t: Types, x: Node.Index) bool {
     const tree = t.tree;
     var root = x;
     while (tree.nodeTag(root) == .field_access) root = ints.unparen(tree, tree.nodeData(root).node_and_token[0]);
@@ -297,6 +301,49 @@ fn known(t: Types, x: Node.Index) bool {
     if (comptimeParameter(t, root)) |is_comptime| return is_comptime;
     if (t.localInit(root)) |value| return root == x and constantNumber(t, value);
     return containerConstant(t, root);
+}
+
+/// The most `x` can be by what makes it, itself or as what a `const` is
+/// given, through a cast (#497): `e & k`, `e % k` or `@min(e, k)` with `k` a
+/// constant, or `e >> k` of an `e` whose width shows. Null when nothing
+/// there holds it.
+fn madeAtMost(t: Types, x: Node.Index, depth: u8) ?u64 {
+    const tree = t.tree;
+    if (depth > 4) return null;
+    const n = ints.unparen(tree, x);
+    switch (tree.nodeTag(n)) {
+        .identifier => return madeAtMost(t, t.constInit(n) orelse return null, depth + 1),
+        .bit_and => {
+            const lhs, const rhs = tree.nodeData(n).node_and_node;
+            return ints.constant(t, rhs, 0) orelse ints.constant(t, lhs, 0);
+        },
+        .mod => return (ints.constant(t, tree.nodeData(n).node_and_node[1], 0) orelse return null) -| 1,
+        .shr => return shiftedAtMost(t, n),
+        .builtin_call_two, .builtin_call_two_comma => {
+            var buffer: [2]Node.Index = undefined;
+            const params = tree.builtinCallParams(&buffer, n).?;
+            const name = tree.tokenSlice(tree.nodeMainToken(n));
+            if (std.mem.eql(u8, name, "@min")) {
+                return for (params) |param| {
+                    if (ints.constant(t, param, 0)) |k| break k;
+                } else null;
+            }
+            return if (casts.has(name) and params.len > 0) madeAtMost(t, params[params.len - 1], depth + 1) else null;
+        },
+        else => return null,
+    }
+}
+
+const casts: std.StaticStringMap(void) = .initComptime(.{ .{"@as"}, .{"@intCast"}, .{"@truncate"} });
+
+/// The most `e >> k` can be, with `k` a constant and an `e` whose width
+/// the file shows: 15 of `b >> 4` with `b: u8`.
+fn shiftedAtMost(t: Types, node: Node.Index) ?u64 {
+    const lhs, const rhs = t.tree.nodeData(node).node_and_node;
+    const from = narrowType(t, ints.unparen(t.tree, lhs)) orelse return null;
+    const shift = ints.constant(t, rhs, 0) orelse return null;
+    if (shift >= from.bits or from.bits > 64) return null;
+    return (@as(u64, std.math.maxInt(u64)) >> @intCast(64 - from.bits)) >> @intCast(shift);
 }
 
 /// Whether `value` is a number that initializes a `const`.
@@ -900,8 +947,7 @@ const Uses = struct {
     /// counts: it widens it, or compares it with or subtracts it from a
     /// `.len`.
     offset: ?Node.Index = null,
-    /// Whether it compares `x` with a number literal (`x > 6`), which
-    /// bounds it.
+    /// Whether it compares `x` with a constant (`x > 6`), which bounds it.
     bounded: bool = false,
 };
 
@@ -936,12 +982,15 @@ const Reading = struct {
     };
 
     const What = union(enum) {
-        /// Compared with a number literal (`x > 6`), which keeps a small
-        /// sum from overflowing.
+        /// Asked of by a `switch` with a range among its prongs
+        /// (`0...20 =>`), which keeps a small sum from overflowing.
         bounded,
-        /// Compared with a `.len`, or arithmetic on one, or subtracted
-        /// from one: `x > sub.len`, `sub.len - x`.
-        against_len,
+        /// Compared with this: a constant (`x > 6`), which bounds it as a
+        /// range does, or a `.len` or arithmetic on one (`x > sub.len`).
+        compared: Node.Index,
+        /// Subtracted from this `.len`, or arithmetic on one
+        /// (`sub.len - x`), or the other way round.
+        against_len: Node.Index,
         /// Made an unsigned type of this many bits, `usize` taken as 64:
         /// `@as(usize, x)`, or the initializer of a local declared so
         /// (`const end: usize = x;`).
@@ -987,6 +1036,10 @@ const Reading = struct {
                 const type_expr = decl.ast.type_node.unwrap() orelse return;
                 try addWidened(arena, tree, notes, type_expr, decl.ast.init_node.unwrap() orelse return, node);
             },
+            .@"switch", .switch_comma => {
+                const full = tree.fullSwitch(node).?;
+                if (hasRange(tree, full)) try add(arena, tree, notes, ints.unparen(tree, full.ast.condition), node, .bounded);
+            },
             .slice_open, .slice, .slice_sentinel => {
                 const full = tree.fullSlice(node).?;
                 try add(arena, tree, notes, ints.unparen(tree, full.ast.start), node, .bound);
@@ -1002,12 +1055,19 @@ const Reading = struct {
         }
     }
 
-    /// Notes what `by`, a comparison or a subtraction, says of `side` by
-    /// its other operand: a number literal it is compared with bounds it,
-    /// and a `.len` says it is an offset.
+    /// Notes what `by`, a comparison or a subtraction, sets `side` against.
+    /// What that says of it is asked only of an operand (`uses`).
     fn addAgainst(arena: Allocator, tree: *const Ast, notes: *std.ArrayList(Note), side: Node.Index, other: Node.Index, by: Node.Index) Allocator.Error!void {
-        if (tree.nodeTag(by) != .sub and tree.nodeTag(other) == .number_literal) return add(arena, tree, notes, side, by, .bounded);
-        if (lenOf(tree, other)) try add(arena, tree, notes, side, by, .against_len);
+        if (tree.nodeTag(by) != .sub) return add(arena, tree, notes, side, by, .{ .compared = other });
+        if (ints.lenOf(tree, other)) |len| try add(arena, tree, notes, side, by, .{ .against_len = len });
+    }
+
+    /// Whether a prong of `full` is a range, `0...20`.
+    fn hasRange(tree: *const Ast, full: Ast.full.Switch) bool {
+        for (full.ast.cases) |case| {
+            for (tree.fullSwitchCase(case).?.ast.values) |value| if (tree.nodeTag(value) == .switch_range) return true;
+        }
+        return false;
     }
 
     /// Notes that `by` makes `value` the type `to`, when that is an
@@ -1086,25 +1146,39 @@ const Reading = struct {
     /// an offset into a slice, where it is widened past `bits` or set
     /// against a `.len`, the first place that says so; and that a
     /// constant bounds it.
-    fn uses(reading: Reading, arena: Allocator, tree: *const Ast, x: Node.Index, bits: u16) Allocator.Error!Uses {
-        const at, const notes = reading.about(tree, x);
+    fn uses(reading: Reading, arena: Allocator, t: Types, x: Node.Index, bits: u16) Allocator.Error!Uses {
+        const at, const notes = reading.about(t.tree, x);
         if (notes.len == 0) return .{};
         const asked: Asked = .{ .at = at, .what = .uses, .bits = bits };
         if (reading.answers.get(asked)) |answer| return .{ .offset = answer.where, .bounded = answer.yes };
         var said: Uses = .{};
-        for (notes) |n| switch (n.what) {
-            .bounded => said.bounded = true,
-            .against_len => if (said.offset == null) {
-                said.offset = n.by;
-            },
-            .widened => |to| {
-                if (to <= bits) continue;
-                if (said.offset == null) said.offset = n.by;
-            },
-            .bound, .argument => {},
-        };
+        for (notes) |n| {
+            const one = says(t, n, bits);
+            if (said.offset == null) said.offset = one.offset;
+            said.bounded = said.bounded or one.bounded;
+        }
         try reading.answers.put(arena, asked, .{ .where = said.offset, .yes = said.bounded });
         return said;
+    }
+
+    /// What the note `n` says of its operand, `bits` wide. A `.len` known
+    /// where the code is written that the operand's type holds (`out.len`
+    /// of `out: *[128]u8`) bounds it as a number does, and is no sign that
+    /// the slice may be longer (#497).
+    fn says(t: Types, n: Note, bits: u16) Uses {
+        const max = (@as(u64, 1) << @intCast(bits)) - 1;
+        return switch (n.what) {
+            .bounded => .{ .bounded = true },
+            .compared => |other| compared: {
+                if (ints.lenOf(t.tree, other)) |len| {
+                    break :compared if (ints.shortLen(t, len, max)) .{ .bounded = true } else .{ .offset = n.by };
+                }
+                break :compared .{ .bounded = t.tree.nodeTag(other) == .number_literal or ints.constant(t, other, 0) != null or known(t, other) };
+            },
+            .against_len => |len| if (ints.shortLen(t, len, max)) .{} else .{ .offset = n.by },
+            .widened => |to| if (to <= bits) .{} else .{ .offset = n.by },
+            .bound, .argument => .{},
+        };
     }
 
     /// Where the function uses `x`, the same tokens, alone as a length or
@@ -1135,7 +1209,7 @@ const Reading = struct {
                 if (std.mem.startsWith(u8, calleeName(tree, call) orelse "", "expect")) continue;
                 if (try widens(c, call, index, narrow.bits) != .narrow) return use.by;
             },
-            .bounded, .against_len, .widened => {},
+            .bounded, .compared, .against_len, .widened => {},
         };
         return null;
     }
@@ -1159,16 +1233,6 @@ const Reading = struct {
         return kept;
     }
 };
-
-/// Whether `node` is a `.len`, or arithmetic on one (`sub.len - 4`).
-fn lenOf(tree: *const Ast, node: Node.Index) bool {
-    var n = ints.unparen(tree, node);
-    while (true) switch (tree.nodeTag(n)) {
-        .add, .sub, .mul, .div => n = ints.unparen(tree, tree.nodeData(n).node_and_node[0]),
-        .field_access => return std.mem.eql(u8, tree.tokenSlice(tree.nodeData(n).node_and_token[1]), "len"),
-        else => return false,
-    };
-}
 
 /// Whether `type_expr` is `usize` or an unsigned type of more than `bits`
 /// bits.
@@ -1254,6 +1318,40 @@ test "not a narrow sum: widened, wide, wrapping, never widened, or not an index"
         \\fn literalFirst(t: []const u8, level: u8) u8 { if (6 < level or level >= t.len) return 0; return t[level + 1]; }
         \\fn lenOfOther(t: []const u8, i: u8, j: u8) u8 { if (j > t.len) return 0; return t[i + 1]; }
         \\fn sameWidth(t: []const u8, i: u16) u8 { _ = @as(u16, i); return t[i + 1]; }
+    , "");
+}
+
+test "a narrow sum a mask or a longer array leaves room to overflow in (#497)" {
+    try expectNarrows(
+        \\fn mask(pkt: []const u8) u8 { const n: u8 = pkt[0] & 0x7f; _ = @as(usize, n); return pkt[n * 4]; }
+        \\fn later(pkt: []const u8, len: u8) u8 { var n: u8 = @min(len, 20); n += len; _ = @as(usize, n); return pkt[n + 1]; }
+        \\fn long(n: u8, out: *[4096]u8) []u8 { if (n > out.len - 2) unreachable; return out[0 .. n + 2]; }
+        \\fn prong(n: u8, out: []u8) []u8 { switch (n) { 0 => unreachable, else => {} } _ = @as(usize, n); return out[0 .. n + 2]; }
+    ,
+        \\1:90 n * 4 (n u8, overflows at 64)
+        \\2:108 n + 1 (n u8, overflows at 255)
+        \\3:89 n + 2 (n u8, overflows at 254)
+        \\4:114 n + 2 (n u8, overflows at 254)
+        \\
+    );
+}
+
+test "not a narrow sum that overflows: a mask, a @min, a named or a computed bound, a range, a short array (#497)" {
+    try expectNarrows(
+        \\fn frame(n: u8, out: *[128]u8) []u8 { if (n > out.len - 2) unreachable; return out[0 .. n + 2]; }
+        \\fn taken(n: u8, out: *[128]u8) []u8 { _ = out.len - n; return out[0 .. n + 2]; }
+        \\fn ihl(pkt: []const u8) usize { const words: u8 = pkt[0] & 0x0f; const len: usize = words * 4; return len; }
+        \\fn cast(pkt: []const u8) usize { const words: u8 = @intCast(pkt[0] & 0x0f); const len: usize = words * 4; return len; }
+        \\fn high(b: u8) usize { const words: u8 = b >> 4; const len: usize = words * 4; return len; }
+        \\fn rest(b: u8) usize { const words: u8 = b % 16; const len: usize = words * 4; return len; }
+        \\fn least(b: u8) usize { const words: u8 = @min(b, 20); const len: usize = words * 4; return len; }
+        \\fn named(n: u8, out: []u8) ?[]u8 { if (n > max_run) return null; _ = @as(usize, n); return out[0 .. n + 2]; }
+        \\fn top(n: u8, out: []u8) ?[]u8 { if (n > std.math.maxInt(u8) - 2) return null; _ = @as(usize, n); return out[0 .. n + 2]; }
+        \\fn letter(c: u8, out: []u8) ?u8 { if (c > 'z') return null; _ = @as(usize, c); return out[c + 2]; }
+        \\fn range(n: u8, out: []u8) ?[]u8 { switch (n) { 0...20 => {}, else => return null } _ = @as(usize, n); return out[0 .. n + 2]; }
+        \\fn elsewhere(n: u8, out: []u8) ?[]u8 { if (n > limits.run) return null; _ = @as(usize, n); return out[0 .. n + 2]; }
+        \\const max_run = 200;
+        \\const limits = @import("limits.zig");
     , "");
 }
 

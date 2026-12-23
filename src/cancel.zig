@@ -45,7 +45,8 @@
 //!
 //! Not reported: `cancel` and `await`, which drop the task's own result
 //! rather than the caller's cancelation; anything in a `defer` or
-//! `errdefer`, where the function is leaving anyway; and handlers that use
+//! `errdefer`, where the function is leaving anyway, or in a loop with a
+//! `return` next, no loop or Io call on the way to it (#501); and handlers that use
 //! the error or leave (`catch return`, `catch null`), which only the caller
 //! can judge. Whether the callee's error set holds error.Canceled is beyond
 //! the syntax; the hint says how to tell.
@@ -262,7 +263,7 @@ const Rule = struct {
             if (!isWait(syntax.lastName(tree, callee) orelse "")) continue;
             const function = loopedIn(r.types, node) orelse continue;
             if (!takesIo(tree, function)) continue;
-            if (try r.cannotCancel(callee)) continue;
+            if (try r.cannotCancel(callee) or try r.returnsNext(node)) continue;
             try r.dropped(node, hint);
             try r.waited.put(r.arena, node, {});
         }
@@ -527,7 +528,9 @@ const Rule = struct {
             else => false,
         };
         const in_loop = looping or isLoop(tree.nodeTag(node));
-        if (tree.nodeTag(node) == .@"catch" and in_loop and !in_defer) try r.dropped(node, hint);
+        if (tree.nodeTag(node) == .@"catch" and in_loop and !in_defer) {
+            if (!try r.returnsNext(node)) try r.dropped(node, hint);
+        }
         var nodes: std.ArrayList(Node.Index) = .empty;
         try children.append(r.arena, tree, node, &nodes);
         for (nodes.items) |child| try r.walk(child, in_defer, in_loop);
@@ -632,6 +635,39 @@ const Rule = struct {
         var nodes: std.ArrayList(Node.Index) = .empty;
         try children.append(r.arena, tree, node, &nodes);
         for (nodes.items) |child| try r.calls(child, out);
+    }
+
+    /// Whether the function returns next once `node`, a catch in it, has
+    /// dropped its error: the statements that follow, out through the
+    /// blocks around it, come to a `return` with nothing on the way that
+    /// `goesOn`. The cancel is lost and its task ends all the same (#501).
+    fn returnsNext(r: *Rule, node: Node.Index) Allocator.Error!bool {
+        const tree = r.tree;
+        if (tree.nodeTag(tree.nodeData(node).node_and_node[1]) == .@"continue") return false;
+        var child = node;
+        while (r.types.parents[@backingInt(child)].unwrap()) |parent| : (child = parent) {
+            if (isLoop(tree.nodeTag(parent)) or tree.nodeTag(parent) == .fn_decl) return false;
+            var buffer: [2]Node.Index = undefined;
+            const statements = tree.blockStatements(&buffer, parent) orelse continue;
+            const at = std.mem.findScalar(Node.Index, statements, child) orelse continue;
+            for (statements[at + 1 ..]) |next| {
+                if (tree.nodeTag(next) == .@"return") return true;
+                if (try r.goesOn(next)) return false;
+            }
+        }
+        return false;
+    }
+
+    /// Whether `statement` holds an Io call, a loop, or a `continue` or a
+    /// `break`, which lead back to one or past the `return`.
+    fn goesOn(r: *Rule, statement: Node.Index) Allocator.Error!bool {
+        var nodes = r.types.within(statement, .and_defers);
+        while (nodes.next()) |node| {
+            const tag = r.tree.nodeTag(node);
+            if (isLoop(tag) or tag == .@"continue" or tag == .@"break") return true;
+            if (try r.ioCall(node) != null) return true;
+        }
+        return false;
     }
 
     /// Reports `lhs catch rhs` when `rhs` drops the error and `lhs` is an
@@ -1096,6 +1132,35 @@ test "in a task's loop, an Io call whose error is dropped" {
         \\5:138 io.sleep catch |_| {}
         \\
     );
+}
+
+test "a drop in a task's loop that another wait, or the loop's next turn, comes after (#501)" {
+    try expectDropped(
+        \\fn start(io: Io, f: File) !void { _ = try io.concurrent(first, .{ io, f }); _ = try io.concurrent(turn, .{ io, f }); _ = try io.concurrent(skip, .{ io, f }); _ = try io.concurrent(retry, .{io}); _ = try io.concurrent(calls, .{io}); }
+        \\fn first(io: Io, f: File) void { while (true) { if (stop()) { f.writeStreamingAll(io, "a") catch {}; f.sync(io) catch {}; return; } } }
+        \\fn turn(io: Io, f: File) void { while (true) { if (stop()) { f.writeStreamingAll(io, "a") catch {}; } step(); } }
+        \\fn skip(io: Io, f: File) void { while (true) { f.writeStreamingAll(io, "a") catch continue; return; } }
+        \\fn retry(io: Io) void { while (true) { connect() catch { io.sleep(.fromMilliseconds(9), .awake) catch {}; continue; }; return; } }
+        // Returned from, it goes on in the loop of the task that called it.
+        \\fn tick(io: Io) void { if (stop()) { io.sleep(.fromMilliseconds(9), .awake) catch {}; return; } }
+        \\fn calls(io: Io) void { while (more()) tick(io); }
+    ,
+        \\2:92 f.writeStreamingAll catch {}
+        \\3:91 f.writeStreamingAll catch {}
+        \\4:77 f.writeStreamingAll catch continue
+        \\5:97 io.sleep catch {}
+        \\6:77 io.sleep catch {}
+        \\
+    );
+}
+
+test "not reported: a drop the task returns after (#501)" {
+    try expectDropped(
+        \\fn start(io: Io, f: File) !void { _ = try io.concurrent(last, .{ io, f }); _ = try io.concurrent(out, .{ io, f }); }
+        \\fn last(io: Io, f: File) void { while (true) { if (stop()) { f.writeStreamingAll(io, "bye") catch {}; return; } } }
+        \\fn out(io: Io, f: File) void { while (true) { if (stop()) { if (loud()) { f.writeStreamingAll(io, "bye") catch {}; } count(); return; } } }
+        \\fn untasked(io: Io) void { while (true) { if (stop()) { io.sleep(.fromMilliseconds(9), .awake) catch {}; return; } } }
+    , "");
 }
 
 test "in a function a task's loop calls, a handler that names error.Canceled and returns (#66)" {

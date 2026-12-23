@@ -25,7 +25,9 @@
 //! Not reported: a narrower type (`parseInt(i32, ...)`), whose sum with an
 //! `i64` cannot overflow, or an unsigned one, which a later comparison
 //! often checks; text of a fixed width under nineteen characters
-//! (`text[0..4]`, a year), which cannot spell a value near either end;
+//! (`text[0..4]`, a year, or `text[i .. i + 4]`), or whose `.len` the
+//! function has held under that (`if (text.len > 10) return error.Long;`,
+//! #501), which cannot spell a value near either end;
 //! `-|`, `+|`, `-%`, `+%` and `std.math.sub`, which say what happens; and
 //! a parsed value that reaches the arithmetic through a field or another
 //! function. A product is not read: `secs * 1000` overflows for more
@@ -38,6 +40,7 @@ const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
 const expect = @import("expect.zig");
+const paths = @import("paths.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const ints = @import("ints.zig");
@@ -51,12 +54,13 @@ const wrap = @import("wrap.zig");
 /// with `arena`.
 pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
     const tree = t.tree;
+    var lengths: Lengths = .{ .arena = arena, .t = t };
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         const tag = tree.nodeTag(node);
         if (tag != .sub and tag != .add) continue;
         const lhs, const rhs = tree.nodeData(node).node_and_node;
-        const value = unbounded(t, node, lhs, rhs) orelse unbounded(t, node, rhs, lhs) orelse continue;
+        const value = try unbounded(&lengths, node, lhs, rhs) orelse try unbounded(&lengths, node, rhs, lhs) orelse continue;
         const operator = tree.tokenSlice(tree.nodeMainToken(node));
         const operand = tree.getNodeSource(value.operand);
         try findings.append(arena, .{
@@ -77,10 +81,12 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
 /// `parseInt` result nothing bounds before it: null when it is none, when
 /// `other`, the other operand, is wider, or when the local that holds it
 /// is assigned or bounded between the parse and `node`.
-fn unbounded(t: Types, node: Node.Index, side: Node.Index, other: Node.Index) ?Parsed {
+fn unbounded(lengths: *Lengths, node: Node.Index, side: Node.Index, other: Node.Index) Allocator.Error!?Parsed {
+    const t = lengths.t;
     const tree = t.tree;
     const value = parsedAt(t, ints.unparen(tree, side)) orelse return null;
     if (widerThan(t, other, value.bits)) return null;
+    if (try lengths.short(value.call, value.text)) return null;
     const local = value.local orelse return value;
     const function = t.enclosingFn(node) orelse return null;
     if (wrap.changedBetween(tree, t.parents, function, value.call, node, local, null)) return null;
@@ -95,6 +101,8 @@ const Parsed = struct {
     call: Node.Index,
     /// Its `T`.
     type: Node.Index,
+    /// The text it reads.
+    text: Node.Index,
     /// How many bits `T` has; 64 for `isize`.
     bits: u16,
     /// The local the call initializes, as named in the arithmetic; null
@@ -122,18 +130,134 @@ fn parsedAt(t: Types, operand: Node.Index) ?Parsed {
     };
     if (!std.mem.eql(u8, name, "parseInt") or full.ast.params.len < 2) return null;
     const bits = fullWidth(tree, full.ast.params[0]) orelse return null;
-    if (shortText(tree, full.ast.params[1])) return null;
-    return .{ .operand = operand, .call = call, .type = full.ast.params[0], .bits = bits, .local = local };
+    return .{ .operand = operand, .call = call, .type = full.ast.params[0], .text = full.ast.params[1], .bits = bits, .local = local };
 }
 
-/// Whether `text` is a slice of a fixed width too short to spell a value
-/// near either end of an `i64`, whose minimum is nineteen digits and a
-/// sign: `text[0..4]`, with both bounds numbers.
-fn shortText(tree: *const Ast, text: Node.Index) bool {
-    const slice = tree.fullSlice(ints.unparen(tree, text)) orelse return false;
-    const start = syntax.number(tree, slice.ast.start) orelse return false;
-    const end = syntax.number(tree, slice.ast.end.unwrap() orelse return false) orelse return false;
-    return end >= start and end - start < 19;
+/// How many characters spell a value near either end of an `i64`, whose
+/// minimum is nineteen digits and a sign.
+const long = 19;
+
+/// The comparisons of the file that say some text is too short to spell
+/// such a value, gathered at the first question.
+const Lengths = struct {
+    arena: Allocator,
+    t: Types,
+    held: ?[]const Held = null,
+
+    /// A comparison, the text it says it of, and whether it says so where
+    /// it is true (`text.len < 10`) or where it is false (`text.len > 10`).
+    const Held = struct { comparison: Node.Index, text: Node.Index, when: bool };
+
+    /// Whether `text`, what `call` parses, is too short to spell a value
+    /// near either end of its type: a slice of a fixed width
+    /// (`text[0..4]`, `text[i .. i + 4]`), or one whose `.len` the function
+    /// has held under so many before the call (#501).
+    fn short(l: *Lengths, call: Node.Index, text: Node.Index) Allocator.Error!bool {
+        const t = l.t;
+        const tree = t.tree;
+        const n = ints.unparen(tree, text);
+        if (tree.fullSlice(n)) |slice| return (syntax.width(tree, slice) orelse return false) < long;
+        if (!syntax.isPlace(tree, n)) return false;
+        const function = t.enclosingFn(call) orelse return false;
+        if (l.held == null) l.held = try l.gather();
+        // The nearest first: what changes the text after it is after the
+        // ones before it, too.
+        var at = l.held.?.len;
+        while (at > 0) {
+            at -= 1;
+            const held = l.held.?[at];
+            const token = tree.nodeMainToken(held.comparison);
+            if (token < tree.firstToken(function)) break;
+            if (token >= tree.firstToken(call) or !syntax.sameTokens(tree, held.text, n)) continue;
+            if (!holdsAt(t, held.comparison, held.when, call)) continue;
+            return !wrap.changedBetween(tree, t.parents, function, held.comparison, call, n, null);
+        }
+        return false;
+    }
+
+    fn gather(l: *Lengths) Allocator.Error![]const Held {
+        var all: std.ArrayList(Held) = .empty;
+        var nodes = l.t.within(.root, .everything);
+        while (nodes.next()) |node| if (heldBy(l.t, node)) |held| try all.append(l.arena, held);
+        std.mem.sortUnstable(Held, all.items, l.t.tree, before);
+        return all.items;
+    }
+
+    fn before(tree: *const Ast, a: Held, b: Held) bool {
+        return tree.nodeMainToken(a.comparison) < tree.nodeMainToken(b.comparison);
+    }
+
+    /// `node` as a comparison of a `.len` with a constant that says it is
+    /// under `long`.
+    fn heldBy(t: Types, node: Node.Index) ?Held {
+        const tree = t.tree;
+        const tag = tree.nodeTag(node);
+        const when = switch (tag) {
+            .less_than, .less_or_equal, .equal_equal => true,
+            .greater_than, .greater_or_equal, .bang_equal => false,
+            else => return null,
+        };
+        const lhs, const rhs = tree.nodeData(node).node_and_node;
+        const len = ints.unparen(tree, lhs);
+        if (tree.nodeTag(len) != .field_access) return null;
+        const text, const field = tree.nodeData(len).node_and_token;
+        if (!std.mem.eql(u8, tree.tokenSlice(field), "len")) return null;
+        const k = ints.constant(t, rhs, 0) orelse return null;
+        const most = if (tag == .less_than or tag == .greater_or_equal) k -| 1 else k;
+        return if (most < long) .{ .comparison = node, .text = text, .when = when } else null;
+    }
+};
+
+/// Whether `node`, further on, runs only where `condition` is `when`: in
+/// the branch of an `if` it picks, after one it does not pick that leaves
+/// (`if (text.len > 10) return error.Long;`), after an assert of it, or on
+/// the right of an `and` or an `or` it is on the left of.
+fn holdsAt(t: Types, condition: Node.Index, when: bool, node: Node.Index) bool {
+    const tree = t.tree;
+    var child = condition;
+    while (t.parents[@backingInt(child)].unwrap()) |parent| : (child = parent) {
+        switch (tree.nodeTag(parent)) {
+            .grouped_expression => {},
+            // All of an `and` is true only where each side is, and all of
+            // an `or` false only where each is.
+            .bool_and, .bool_or => |tag| {
+                if ((tag == .bool_and) != when) return false;
+                if (inside(tree, tree.nodeData(parent).node_and_node[1], node)) return true;
+            },
+            .if_simple, .@"if" => return tree.fullIf(parent).?.ast.cond_expr == child and picksFor(t, parent, when, node),
+            .call_one, .call_one_comma => {
+                var buffer: [1]Node.Index = undefined;
+                return when and syntax.lastNameIs(tree, tree.fullCall(&buffer, parent).?.ast.fn_expr, "assert");
+            },
+            else => return false,
+        }
+    }
+    return false;
+}
+
+/// Whether `node` runs only where the condition of `chosen`, an `if`, is
+/// `when`: it is in the branch that picks, or after an `if` whose other
+/// branch leaves.
+fn picksFor(t: Types, chosen: Node.Index, when: bool, node: Node.Index) bool {
+    const full = t.tree.fullIf(chosen).?;
+    const then: ?Node.Index = full.ast.then_expr;
+    const picked, const other = if (when) .{ then, full.ast.else_expr.unwrap() } else .{ full.ast.else_expr.unwrap(), then };
+    if (picked) |branch| if (inside(t.tree, branch, node)) return true;
+    const passed = other orelse return false;
+    return !inside(t.tree, passed, node) and leaves(t, passed);
+}
+
+fn inside(tree: *const Ast, outer: Node.Index, node: Node.Index) bool {
+    const at = tree.nodeMainToken(node);
+    return at >= tree.firstToken(outer) and at <= tree.lastToken(outer);
+}
+
+/// Whether nothing after `branch` runs once it has: it is a `return` and
+/// the like (`paths.ends`), or a block whose last statement is.
+fn leaves(t: Types, branch: Node.Index) bool {
+    var buffer: [2]Node.Index = undefined;
+    const statements = t.tree.blockStatements(&buffer, branch) orelse return paths.ends(t, branch);
+    return statements.len > 0 and paths.ends(t, statements[statements.len - 1]);
 }
 
 /// The bits of `type_expr` when it names a signed integer no narrower than
@@ -275,5 +399,45 @@ test "not reported: bounded first, a narrower or unsigned parse, a wider sum, an
         \\fn other(s: []const u8, now: i64) !i64 { const at = try parse(i64, s); return now - at; }
         \\fn year(text: []const u8) !i64 { const y = try std.fmt.parseInt(i64, text[0..4], 10); return y - 1; }
         \\fn float(s: []const u8, now: f64) !f64 { const at = try std.fmt.parseFloat(f64, s); return now - at; }
+    , "");
+}
+
+test "text whose length says nothing of the top, or is asked of elsewhere, may spell any value (#501)" {
+    try expectParsed(
+        \\fn short(s: []const u8) !i64 { if (s.len < 3) return error.Short; const v = try std.fmt.parseInt(i64, s, 10); return v - 1; }
+        \\fn goesOn(s: []const u8) !i64 { if (s.len > 10) log(s); const v = try std.fmt.parseInt(i64, s, 10); return v - 1; }
+        \\fn twenty(s: []const u8) !i64 { if (s.len > 20) return error.Long; const v = try std.fmt.parseInt(i64, s, 10); return v - 1; }
+        \\fn other(s: []const u8, k: []const u8) !i64 { if (k.len > 10) return error.Long; const v = try std.fmt.parseInt(i64, s, 10); return v - 1; }
+        \\fn either(s: []const u8, b: bool) !i64 { if (s.len > 10 and b) return error.Long; const v = try std.fmt.parseInt(i64, s, 10); return v - 1; }
+        \\fn moved(s: []const u8, k: []const u8) !i64 { var x = s; if (x.len > 10) return error.Long; x = k; const v = try std.fmt.parseInt(i64, x, 10); return v - 1; }
+        \\fn after(s: []const u8) !i64 { const v = try std.fmt.parseInt(i64, s, 10); if (s.len > 10) return error.Long; return v - 1; }
+        \\fn wide(s: []const u8, i: usize) !i64 { const v = try std.fmt.parseInt(i64, s[i .. i + 20], 10); return v - 1; }
+        \\fn apart(s: []const u8, i: usize, j: usize) !i64 { const v = try std.fmt.parseInt(i64, s[i .. j + 4], 10); return v - 1; }
+    ,
+        \\1:118 v - 1 | v | i64
+        \\2:108 v - 1 | v | i64
+        \\3:119 v - 1 | v | i64
+        \\4:133 v - 1 | v | i64
+        \\5:134 v - 1 | v | i64
+        \\6:151 v - 1 | v | i64
+        \\7:118 v - 1 | v | i64
+        \\8:105 v - 1 | v | i64
+        \\9:115 v - 1 | v | i64
+        \\
+    );
+}
+
+test "not reported: text held too short to spell a value near either end (#501)" {
+    try expectParsed(
+        \\fn long(s: []const u8) !i64 { if (s.len > 10) return error.Long; const v = try std.fmt.parseInt(i64, s, 10); return v - 1; }
+        \\fn block(s: []const u8) !i64 { if (s.len >= max) { log(s); return error.Long; } const v = try std.fmt.parseInt(i64, s, 10); return v - 1; }
+        \\fn either(s: []const u8) !i64 { if (s.len == 0 or s.len > 10) return error.Bad; const v = try std.fmt.parseInt(i64, s, 10); return v - 1; }
+        \\fn inside(s: []const u8) !i64 { if (s.len <= 10) { const v = try std.fmt.parseInt(i64, s, 10); return v - 1; } return 0; }
+        \\fn otherwise(s: []const u8) !i64 { if (s.len > 10) return 0 else { const v = try std.fmt.parseInt(i64, s, 10); return v - 1; } }
+        \\fn exact(s: []const u8) !i64 { if (s.len != 4) return error.Bad; const v = try std.fmt.parseInt(i64, s, 10); return v - 1; }
+        \\fn asserted(f: *F) !i64 { std.debug.assert(f.text.len < 19); const v = try std.fmt.parseInt(i64, f.text, 10); return v - 1; }
+        \\fn year(s: []const u8, i: usize) !i64 { const v = try std.fmt.parseInt(i64, s[i .. i + 4], 10); return v - 1; }
+        \\fn month(s: []const u8, i: usize) !i64 { const v = try std.fmt.parseInt(i64, s[i + 5 .. i + 7], 10); return v - 1; }
+        \\const max = 19;
     , "");
 }

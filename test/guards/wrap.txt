@@ -19,12 +19,48 @@ file src/wrap.zig
 +                start = @min(start, first);
 
 == the sum shown unsigned
--    return sign == .unsigned;
-+    return sign != .signed;
+-    const local = sum.local orelse return false;
++    const local = sum.local orelse return true;
 
 == nothing in the sum shown signed
--    var sign = ints.signOf(t, a, 0).with(ints.signOf(t, b, 0));
-+    var sign: ints.Sign = if (ints.signOf(t, a, 0) == .unsigned or ints.signOf(t, b, 0) == .unsigned) .unsigned else .unknown;
+-    if (sign == .signed) return false;
++    if (false and sign == .signed) return false;
+
+== both operands show their sign, or one is as wide as usize (#499)
+-        if (signShown(t, a, 0) and signShown(t, b, 0)) return true;
++        if (signShown(t, a, 0) or signShown(t, b, 0)) return true;
+
+== a narrow sum both of whose operands show their sign (#499)
+-        if (signShown(t, a, 0) and signShown(t, b, 0)) return true;
++        _ = &signShown;
+
+== a usize adds to nothing signed (#499)
+-        if (wide(t, a, 0) or wide(t, b, 0)) return true;
++        _ = &wide;
+
+== a call between can change the operand (#499)
+-        if (calledBetween(t, function, sum.add, tree.firstToken(sum.add), node, operand)) continue;
++        if (false and calledBetween(t, function, sum.add, tree.firstToken(sum.add), node, operand)) continue;
+
+== a call in the sum is made after its left side is read (#499)
+-        if (calledBetween(t, function, sum.add, tree.firstToken(sum.add), node, operand)) continue;
++        if (calledBetween(t, function, sum.add, tree.lastToken(sum.add) + 1, node, operand)) continue;
+
+== a call changes nothing of the function's own (#499)
+-    if (outOfReach(t, place)) return false;
++    if (false and outOfReach(t, place)) return false;
+
+== what a pointer leads to is within a call's reach (#499)
+-        if (tree.fullPtrType(held)) |pointer| if (pointer.size != .slice) return false;
++        if (tree.fullPtrType(held)) |pointer| if (false and pointer.size != .slice) return false;
+
+== a var's field is within a call's reach (#499)
+-    return !variable or t.constDecl(n) != null;
++    return !variable or t.constDecl(n) != null or t.isLocal(n);
+
+== a container's var is within a call's reach (#499)
+-    return !variable or t.constDecl(n) != null;
++    return !variable or t.constDecl(n) != null or !t.isLocal(n);
 
 == the local reassigned counts
 -        if (local) |l| if (overlaps(tree, unparen(tree, target), l)) return true;

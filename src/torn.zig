@@ -15,6 +15,10 @@
 //! `selections_before` happens to hold. It compiles clean in every build
 //! mode and reads as one step.
 //!
+//! What is built in place is an initializer with no type written, `.{ ... }`.
+//! `T{ ... }` and `@as(T, .{ ... })` are made first and then stored whole,
+//! so a failure in one leaves the place as it was (#480).
+//!
 //! What fails is a `try`, or a `catch` or `orelse` that returns, in a field
 //! or element of the initializer, as deep as the initializers nest. The
 //! place is a field whose type the file declares as an optional or a union,
@@ -37,6 +41,7 @@ const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
 const expect = @import("expect.zig");
+const ints = @import("ints.zig");
 const kept = @import("kept.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
@@ -69,27 +74,21 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
     }
 }
 
-const hint = "make what can fail first (`const v = try ...;`), then assign the initializer, so a failure leaves the place as it was";
+const hint = "write the initializer's type (`T{ ... }`), which makes it whole before it is stored, or make what can fail first (`const v = try ...;`), so a failure leaves the place as it was";
 
-/// The struct or array initializer `node` is, through parentheses and
-/// `@as(T, ...)`.
+/// The struct or array initializer `node` is, through parentheses, with no
+/// type written: `.{ ... }`. One with its type written, `T{ ... }` or
+/// `@as(T, .{ ... })`, is made first and then stored whole (#480).
 fn initializer(tree: *const Ast, node: Node.Index) ?Node.Index {
-    var n = node;
-    while (true) switch (tree.nodeTag(n)) {
-        .grouped_expression => n = tree.nodeData(n).node_and_token[0],
-        .builtin_call_two, .builtin_call_two_comma => {
-            if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(n)), "@as")) return null;
-            var buffer: [2]Node.Index = undefined;
-            const params = tree.builtinCallParams(&buffer, n).?;
-            if (params.len != 2) return null;
-            n = params[1];
-        },
-        else => {
-            var buffer: [2]Node.Index = undefined;
-            if (tree.fullStructInit(&buffer, n) != null or tree.fullArrayInit(&buffer, n) != null) return n;
-            return null;
-        },
-    };
+    const n = ints.unparen(tree, node);
+    var buffer: [2]Node.Index = undefined;
+    const type_expr = if (tree.fullStructInit(&buffer, n)) |full|
+        full.ast.type_expr
+    else if (tree.fullArrayInit(&buffer, n)) |full|
+        full.ast.type_expr
+    else
+        return null;
+    return if (type_expr == .none) n else null;
 }
 
 /// The first `try`, or `catch` or `orelse` that returns, in `init`, not in
@@ -235,6 +234,7 @@ test "an optional or union built in place by an initializer that can fail, which
         \\    fn begin(self: *Editor, removed: []u8) !void { errdefer self.gpa.free(removed); self.pending = .{ .start = 7, .removed = removed, .before = try self.gpa.dupe(u8, "x") }; }
         \\    fn first(self: *Editor) !void { self.pending = .{ .start = try count(), .removed = &.{}, .before = &.{} }; }
         \\    fn orelsed(self: *Editor) !void { self.pending = .{ .start = 1, .removed = &.{}, .before = self.take() orelse return error.Empty }; }
+        \\    fn late(self: *Editor) !void { self.pending = .{ .start = 1, .removed = &.{}, .before = try dup() }; errdefer self.pending = null; try more(); }
         \\};
     ,
         \\7:50 nav.notice <- make
@@ -242,6 +242,28 @@ test "an optional or union built in place by an initializer that can fail, which
         \\13:85 self.pending <- self.gpa.dupe
         \\14:37 self.pending <- count
         \\15:39 self.pending <- self.take
+        \\16:36 self.pending <- dup
+        \\
+    );
+}
+
+test "only an initializer with no type written is built in place (#480)" {
+    try expectTorn(
+        \\const Pending = struct { start: usize, buf: []u8 };
+        \\const Editor = struct {
+        \\    gpa: Allocator,
+        \\    pending: ?Pending = null,
+        \\    pair: ?[2][]u8 = null,
+        \\    fn deinit(self: *Editor) void { if (self.pending) |p| self.gpa.free(p.buf); if (self.pair) |p| self.gpa.free(p[0]); }
+        \\    fn typed(self: *Editor, n: usize) !void { self.pending = Pending{ .start = n, .buf = try self.gpa.alloc(u8, n) }; }
+        \\    fn as(self: *Editor, n: usize) !void { self.pending = @as(Pending, .{ .start = n, .buf = try self.gpa.alloc(u8, n) }); }
+        \\    fn array(self: *Editor, n: usize) !void { self.pair = [2][]u8{ &.{}, try self.gpa.alloc(u8, n) }; }
+        \\    fn grouped(self: *Editor, n: usize) !void { self.pending = (.{ .start = n, .buf = try self.gpa.alloc(u8, n) }); }
+        \\    fn tuple(self: *Editor, n: usize) !void { self.pair = .{ &.{}, try self.gpa.alloc(u8, n) }; }
+        \\};
+    ,
+        \\10:49 self.pending <- self.gpa.alloc
+        \\11:47 self.pair <- self.gpa.alloc
         \\
     );
 }
@@ -261,6 +283,7 @@ test "not reported: half-written, a type not shown, no deinit, a local, made her
         \\const Undeinit = struct { slot: ?Pending = null, fn fill(self: *Undeinit) !void { self.slot = .{ .start = 1, .removed = &.{}, .before = try dup() }; } };
         \\fn send(req: Req, arena: Allocator) !void { if (req.head_out) |out| out.* = .{ .status = req.status, .headers = try copy(arena, req.headers) }; }
         \\fn local() !void { var x: ?Pending = null; x = .{ .start = 1, .removed = &.{}, .before = try dup() }; _ = x; }
+        \\fn owned() !Editor { var e: Editor = .{ .pair = .{} }; e.pending = .{ .start = 1, .removed = &.{}, .before = try dup() }; return e; }
         \\fn fresh(gpa: Allocator) !*Editor { const e = try gpa.create(Editor); e.pending = .{ .start = 1, .removed = &.{}, .before = try dup() }; return e; }
     , "");
 }

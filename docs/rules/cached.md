@@ -160,9 +160,9 @@ configure phase always runs; a directory opened by another path
 (`cwd().openDir(io, "test", ...)`, `openDirAbsolute`), which the syntax
 cannot place in the build root or a Zig version; and a dependency the
 caller declares, which only the caller shows. Of the paths asked after:
-one under `try`, or whose handler stops the configure (`@panic`,
-`unreachable`, a call to `fatal`, `exit` or `abort`, a `return` of an
-error), since a configure that fails is not cached; and one in a function
+one under `try`, or whose handler, or the `if`'s `else`, stops the configure
+(`@panic`, `unreachable`, a call to `fatal`, `exit` or `abort`, a `return`
+of an error), since a configure that fails is not cached; and one in a function
 that calls `poisonCache`, or a `dependOn...` that names the path or a
 directory above it (`"db"` or `"."` for `"db/seeds.zig"`). A path held in
 a `const` of the function or of the file is read as the string it is made

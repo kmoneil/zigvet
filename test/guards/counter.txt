@@ -8,20 +8,24 @@ file src/counter.zig
 +    if (bits >= 64) return null;
 
 == an array's length, known where the code is written
--    if (arrayLen(t, len)) return null;
-+    if (false and arrayLen(t, len)) return null;
+-    if (ints.shortLen(t, len, max)) return null;
++    if (false and ints.shortLen(t, len, max)) return null;
 
 == the loop walks the slice whose length it compares
 -    if (!walks(tree, loop, x, len)) return null;
 +    if (false and !walks(tree, loop, x, len)) return null;
 
 == a constant bound in the loop keeps it out
--    if (boundedIn(tree, loop, x, max)) return null;
-+    if (false and boundedIn(tree, loop, x, max)) return null;
+-    if (boundedIn(t, loop, x, max)) return null;
++    if (false and boundedIn(t, loop, x, max)) return null;
 
 == only a constant the type holds bounds it
--    return value <= max;
-+    return value <= max or true;
+-    if (ints.constant(t, other, 0)) |value| return value <= max;
++    if (ints.constant(t, other, 0)) |value| return value <= max or true;
+
+== a bound the file names, whose value it does not show (#496)
+-    return t.tree.nodeTag(other) == .number_literal or narrow.known(t, other);
++    return t.tree.nodeTag(other) == .number_literal;
 
 == the same slice the loop compares the length of
 -            return sameTokens(tree, ints.unparen(tree, lhs), sliced) and mentions(tree, index, x);
@@ -38,3 +42,43 @@ file src/counter.zig
 == one report for a step two loops share
 -            if ((try reported.getOrPut(arena, finding.offset)).found_existing) continue;
 +            if (false and (try reported.getOrPut(arena, finding.offset)).found_existing) continue;
+
+file src/ints.zig
+
+== a length known that the type does not hold is no author's choice (#496)
+-        .known => |n| n <= max,
++        .known => |n| n <= max or true,
+
+== an array's length, by the type the file writes
+-        if (tree.fullArrayType(array)) |full| return .of(constant(t, full.ast.elem_count, 0));
++        if (tree.fullArrayType(array)) |_| {}
+
+== a string's length is known (#496)
+-        .string_literal, .multiline_string_literal => return .unread,
++        .string_literal, .multiline_string_literal => return null,
+
+== a slice between fixed bounds has a known length (#496)
+-        .slice, .slice_sentinel => return .of(syntax.width(tree, tree.fullSlice(n).?) orelse return null),
++        .slice, .slice_sentinel => return null,
+
+== a name's length is its const's (#496)
+-        .identifier => return fixedLen(t, t.constInit(n) orelse return null, depth + 1),
++        .identifier => return null,
+
+== the length of an array written out (#496)
+-    return .of(written.ast.elements.len);
++    return if (written.ast.elements.len < 0) .unread else null;
+
+== maxInt is a constant (#496)
+-        .call_one, .call_one_comma => return maxInt(tree, n),
++        .call_one, .call_one_comma => return null,
+
+== a field declared len has its declared type's sign (#498)
+-            return signOfType(tree, declaredType(t, n, depth) orelse return .unsigned);
++            return .unsigned;
+
+file src/types.zig
+
+== a var's value may be another by then (#496)
+-        return if (tree.tokenTag(decl.ast.mut_token) == .keyword_const) decl else null;
++        return decl;

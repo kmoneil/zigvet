@@ -12,20 +12,26 @@ file src/buckets.zig
 +            return "";
 
 == a comparison with something other than 0
--                if (tree.nodeTag(other) == .number_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(other)), "0")) return false;
-+                if (false and tree.nodeTag(other) == .number_literal) return false;
+-    if (tree.nodeTag(other) == .number_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(other)), "0")) return null;
++    if (false and tree.nodeTag(other) == .number_literal) return null;
 
 == in the condition of an if or a while
--            else => return false,
--        }
--    }
--    return false;
--}
-+            else => return true,
-+        }
-+    }
-+    return false;
-+}
+-            .while_simple, .while_cont, .@"while" => tree.fullWhile(parent).?.ast.cond_expr,
+-            else => return null,
++            .while_simple, .while_cont, .@"while" => tree.fullWhile(parent).?.ast.cond_expr,
++            else => return .{ .statement = parent, .number = number },
+
+== a number asks how large the table is (#501)
+-        if (compared.number and !growsIn(tree, calls.items, call, compared.statement)) continue;
++        if (false and compared.number and !growsIn(tree, calls.items, call, compared.statement)) continue;
+
+== a number is one of items where what it decides makes room (#501)
+-        if (compared.number and !growsIn(tree, calls.items, call, compared.statement)) continue;
++        if (compared.number) continue;
+
+== a number against a difference is one of items (#501)
+-            .add, .sub, .add_wrap, .sub_wrap => alone.* = false,
++            .add, .sub, .add_wrap, .sub_wrap => {},
 
 == the same map
 -        if (call.map != capacity.map) continue;

@@ -34,7 +34,10 @@
 //! map type the file declares, or one from another file, which may count
 //! either way; a comparison outside a condition (`assert(m.capacity() >=
 //! n)`, which only says the buckets are there); a comparison with `0`,
-//! which asks whether the map has memory at all; and a map nothing inserts
+//! which asks whether the map has memory at all; a comparison by itself
+//! with a number the file writes, where nothing it decides makes room
+//! (`if (m.capacity() > 4096) m.clearAndFree(gpa)`), which asks how large
+//! the table is (#501); and a map nothing inserts
 //! into with a call that assumes room, whose `put` grows when it must.
 
 const std = @import("std");
@@ -43,6 +46,7 @@ const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
 const expect = @import("expect.zig");
+const ints = @import("ints.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const types = @import("types.zig");
@@ -61,7 +65,8 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
     }
     for (calls.items) |call| {
         if (!std.mem.eql(u8, call.method, "capacity") or call.params != 0) continue;
-        if (!tested(t, call.node)) continue;
+        const compared = tested(t, call.node) orelse continue;
+        if (compared.number and !growsIn(tree, calls.items, call, compared.statement)) continue;
         const insert = fills(t, calls.items, call) orelse continue;
         try findings.append(arena, .{
             .offset = tree.tokenStart(tree.firstToken(call.node)),
@@ -152,45 +157,75 @@ fn fromStd(t: types.Types, path: Node.Index, depth: u8) ?[]const u8 {
     }
 }
 
-/// Whether `capacity`, a call, is compared with something other than `0`,
-/// by itself or in a sum or a difference, in the condition of an `if` or
-/// a `while`.
-fn tested(t: types.Types, capacity: Node.Index) bool {
+/// How a `capacity()` is compared.
+const Compared = struct {
+    /// The `if` or the `while` it decides.
+    statement: Node.Index,
+    /// Whether it is by itself against a number the file writes, which
+    /// asks how large the table is (`if (m.capacity() > 4096)
+    /// m.clearAndFree(gpa)`), and of n items only where what it decides
+    /// makes room (#501).
+    number: bool,
+};
+
+/// How `capacity`, a call, is compared with something other than `0`, by
+/// itself or in a sum or a difference, in the condition of an `if` or a
+/// `while`. Null when it is not.
+fn tested(t: types.Types, capacity: Node.Index) ?Compared {
+    const tree = t.tree;
+    var alone = true;
+    const comparison, const side = against(t, capacity, &alone) orelse return null;
+    const lhs, const rhs = tree.nodeData(comparison).node_and_node;
+    const other = if (lhs == side) rhs else lhs;
+    if (tree.nodeTag(other) == .number_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(other)), "0")) return null;
+    const number = alone and ints.constant(t, other, 0) != null;
+    // Up to the condition it is in.
+    var child = comparison;
+    while (t.parents[@backingInt(child)].unwrap()) |parent| : (child = parent) {
+        const decides = switch (tree.nodeTag(parent)) {
+            .grouped_expression, .bool_and, .bool_or, .bool_not => continue,
+            .if_simple, .@"if" => tree.fullIf(parent).?.ast.cond_expr,
+            .while_simple, .while_cont, .@"while" => tree.fullWhile(parent).?.ast.cond_expr,
+            else => return null,
+        };
+        return if (decides == child) .{ .statement = parent, .number = number } else null;
+    }
+    return null;
+}
+
+/// The ordering comparison `capacity` is a side of, by itself or in a sum
+/// or a difference, which leaves it not `alone`; and that side.
+fn against(t: types.Types, capacity: Node.Index, alone: *bool) ?struct { Node.Index, Node.Index } {
     const tree = t.tree;
     var child = capacity;
-    var up = t.parents[@backingInt(capacity)].unwrap();
-    // Up to the comparison.
-    while (up) |parent| : ({
-        child = parent;
-        up = t.parents[@backingInt(parent)].unwrap();
-    }) {
+    while (t.parents[@backingInt(child)].unwrap()) |parent| : (child = parent) {
         switch (tree.nodeTag(parent)) {
-            .grouped_expression, .add, .sub, .add_wrap, .sub_wrap => continue,
-            .builtin_call_two, .builtin_call_two_comma => if (converts(tree, parent)) continue else return false,
-            .less_than, .less_or_equal, .greater_than, .greater_or_equal => {
-                const lhs, const rhs = tree.nodeData(parent).node_and_node;
-                const other = if (lhs == child) rhs else lhs;
-                if (tree.nodeTag(other) == .number_literal and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(other)), "0")) return false;
-                child = parent;
-                up = t.parents[@backingInt(parent)].unwrap();
-                break;
-            },
-            else => return false,
-        }
-    } else return false;
-    // Up to the condition it is in.
-    while (up) |parent| : ({
-        child = parent;
-        up = t.parents[@backingInt(parent)].unwrap();
-    }) {
-        switch (tree.nodeTag(parent)) {
-            .grouped_expression, .bool_and, .bool_or, .bool_not => continue,
-            .if_simple, .@"if" => return tree.fullIf(parent).?.ast.cond_expr == child,
-            .while_simple, .while_cont, .@"while" => return tree.fullWhile(parent).?.ast.cond_expr == child,
-            else => return false,
+            .grouped_expression => {},
+            .add, .sub, .add_wrap, .sub_wrap => alone.* = false,
+            .builtin_call_two, .builtin_call_two_comma => if (!converts(tree, parent)) return null,
+            .less_than, .less_or_equal, .greater_than, .greater_or_equal => return .{ parent, child },
+            else => return null,
         }
     }
+    return null;
+}
+
+/// Whether one of `calls` in `statement` makes room in the map
+/// `capacity` is of.
+fn growsIn(tree: *const Ast, calls: []const Call, capacity: Call, statement: Node.Index) bool {
+    const first = tree.firstToken(statement);
+    const last = tree.lastToken(statement);
+    for (calls) |call| {
+        const token = tree.firstToken(call.node);
+        if (call.map == capacity.map and token >= first and token <= last and makesRoom(call.method)) return true;
+    }
     return false;
+}
+
+/// Whether `method` makes room for more: `ensureTotalCapacity` and
+/// `ensureUnusedCapacity`.
+fn makesRoom(method: []const u8) bool {
+    return std.mem.startsWith(u8, method, "ensure");
 }
 
 /// Whether `node`, a builtin call, converts its last argument
@@ -222,7 +257,7 @@ fn fills(t: types.Types, calls: []const Call, capacity: Call) ?[]const u8 {
         if (assumesRoom(call.method)) {
             if (anywhere == null) anywhere = call.method;
             if (inside and here == null) here = call.method;
-        } else if (inside and std.mem.startsWith(u8, call.method, "ensure")) grows = true;
+        } else if (inside and makesRoom(call.method)) grows = true;
     }
     if (here) |method| return method;
     return if (grows) anywhere else null;
@@ -280,6 +315,27 @@ test "a hash map's capacity() tested as room for items before an insert that ass
         \\12:131 m putAssumeCapacity
         \\
     );
+}
+
+test "a capacity against a number, where what it decides makes room, or in a difference (#501)" {
+    try expectBuckets(
+        \\const Set = struct { map: std.AutoHashMapUnmanaged(u32, void) };
+        \\fn hundred(s: *Set, gpa: Allocator) !void { if (s.map.capacity() < 100) try s.map.ensureTotalCapacity(gpa, 100); for (0..100) |i| s.map.putAssumeCapacity(@intCast(i), {}); }
+        \\fn eight(s: *Set, gpa: Allocator) !void { if (s.map.capacity() - s.map.count() < 8) return s.grow(gpa); s.map.putAssumeCapacity(1, {}); }
+    ,
+        \\2:49 s.map putAssumeCapacity
+        \\3:47 s.map putAssumeCapacity
+        \\
+    );
+}
+
+test "not reported: a capacity asked for how large the table is (#501)" {
+    try expectBuckets(
+        \\const Set = struct { map: std.AutoHashMapUnmanaged(u32, void) };
+        \\const kept = 4096;
+        \\fn reset(s: *Set, gpa: Allocator, n: u32) !void { if (s.map.capacity() > 4096) s.map.clearAndFree(gpa) else s.map.clearRetainingCapacity(); try s.map.ensureTotalCapacity(gpa, n); for (0..n) |i| s.map.putAssumeCapacity(@intCast(i), {}); }
+        \\fn named(s: *Set, gpa: Allocator, n: u32) !void { if (kept < s.map.capacity()) s.map.clearAndFree(gpa); try s.map.ensureTotalCapacity(gpa, n); s.map.putAssumeCapacity(1, {}); }
+    , "");
 }
 
 test "not reported: an array hash map, a map of the file's, an assert, a test of 0, no insert that assumes room" {

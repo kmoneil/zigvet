@@ -77,7 +77,7 @@ file src/refill.zig
 
 == a way that has left does not come to what follows (#476)
 -        if (a.left) return .{ .fails = fails, .holds = b.holds, .left = b.left };
-+        if (a.left) return .{ .fails = fails, .holds = a.holds and b.holds, .left = b.left };
++        if (false and a.left) return .{ .fails = fails, .holds = b.holds, .left = b.left };
 
 == an if with no else goes on with nothing stored (#476)
 -        return if (all_taken) all else all.either(way);

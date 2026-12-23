@@ -40,7 +40,8 @@ is one the file shows, written or made by `x`'s initializer: `File.Writer`,
 `Decompress` types (`reader`); and `tls.Client` (both). A local made by a
 call to a method named `writer`, `writerStreaming`, `reader` or
 `readerStreaming` (`file.writer(io, &buf)`) counts as a `File.Writer` or
-`File.Reader`.
+`File.Reader`, unless the file declares the method, whose return type then
+says what it makes.
 
 Not reported: `&x.f`; a method called on it (`x.f.print(...)`), which
 takes its address; a field read out of it; a field that is itself a

@@ -51,7 +51,10 @@ a parameter, a local or a capture, through a pointer (`off.*` of
 `off: *usize`) or of a field of a struct the file declares
 (`hdr.total_compressed_size`), `.len`, `@as(u32, x)`,
 `std.mem.readInt(u32, ...)`, a local's annotation (`const s: u64 = a +
-b;`), or the local used to slice or index, which takes a `usize`.
+b;`), or the local used to slice or index, which takes a `usize`. Both
+operands have to show it, unless one is a `usize` or as wide: a `u32` and
+the `i64` some call returns add up to an `i64`, where a `usize` and an
+`i64` do not compile.
 
 Not reported:
 
@@ -61,6 +64,9 @@ Not reported:
 - an operand or the local assigned to, or its address taken, between the
   sum and the test, or anywhere in a loop around the test and not around
   the sum, whose next turn runs the test again;
+- an operand that a call between the two could change: `self.pos`, with
+  `self.reset()` before the test. A parameter, a local, and a slice's
+  `.len` are out of a call's reach;
 - a sum whose type the syntax does not show, such as two fields of a
   struct from another file.
 

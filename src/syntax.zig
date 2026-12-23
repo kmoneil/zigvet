@@ -151,6 +151,27 @@ pub fn number(tree: *const Ast, node: Node.Index) ?u64 {
     return std.fmt.parseInt(u64, tree.tokenSlice(tree.nodeMainToken(node)), 0) catch null;
 }
 
+/// How wide the slice `slice` is where its bounds show it: both numbers
+/// (`text[0..4]`), or the end so far past the start (`text[i .. i + 4]`).
+pub fn width(tree: *const Ast, slice: Ast.full.Slice) ?u64 {
+    const from, const start = offset(tree, slice.ast.start);
+    const to, const end = offset(tree, slice.ast.end.unwrap() orelse return null);
+    if ((from == null) != (to == null)) return null;
+    if (from) |base| if (!isPlace(tree, base) or !sameTokens(tree, base, to.?)) return null;
+    return std.math.sub(u64, end, start) catch null;
+}
+
+/// `node` as a place and a number added to it, either of which may not be
+/// there: `i` and 4 of `i + 4`, `i` and 0 of `i`, and 4 alone of `4`.
+fn offset(tree: *const Ast, node: Node.Index) struct { ?Node.Index, u64 } {
+    if (number(tree, node)) |n| return .{ null, n };
+    if (tree.nodeTag(node) != .add) return .{ node, 0 };
+    const lhs, const rhs = tree.nodeData(node).node_and_node;
+    if (number(tree, rhs)) |n| return .{ lhs, n };
+    if (number(tree, lhs)) |n| return .{ rhs, n };
+    return .{ node, 0 };
+}
+
 /// Whether `a` and `b` are the same tokens.
 pub fn sameTokens(tree: *const Ast, a: Node.Index, b: Node.Index) bool {
     const a_first = tree.firstToken(a);

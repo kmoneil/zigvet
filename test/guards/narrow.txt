@@ -16,7 +16,7 @@ file src/narrow.zig
 +            if (false and uses.bounded) return null;
 
 == a constant bound keeps a stored sum out
--            return if ((try (try r.reading(function)).uses(r.arena, r.tree, x, narrow.bits)).bounded) null else place;
+-            return if ((try (try r.reading(function)).uses(r.arena, r.types, x, narrow.bits)).bounded) null else place;
 +            return place;
 
 == a declaration stores the sum wider only where its type is wider
@@ -82,8 +82,8 @@ file src/narrow.zig
 +        return true;
 
 == widened to a wider type only
--                if (to <= bits) continue;
-+                if (false and to <= bits) continue;
+-            .widened => |to| if (to <= bits) .{} else .{ .offset = n.by },
++            .widened => .{ .offset = n.by },
 
 == a call generic over the operand's type takes the sum narrow
 -    if (takesType(tree, call, narrow.name)) return null;
@@ -148,3 +148,55 @@ file src/narrow.zig
 == a parameter is generic over an earlier one that is a type (#442)
 -        if (!std.mem.eql(u8, tree.getNodeSource(type_of), "type")) return .other;
 +        if (false and !std.mem.eql(u8, tree.getNodeSource(type_of), "type")) return .other;
+
+== what makes the operand holds it under where the sum overflows (#497)
+-            if (madeAtMost(t, x, 0)) |most| if (most < overflows_at orelse std.math.maxInt(u64)) continue;
++            _ = &madeAtMost;
+
+== but only under it (#497)
+-            if (madeAtMost(t, x, 0)) |most| if (most < overflows_at orelse std.math.maxInt(u64)) continue;
++            if (madeAtMost(t, x, 0)) |_| continue;
+
+== a mask bounds what it makes (#497)
+-            return ints.constant(t, rhs, 0) orelse ints.constant(t, lhs, 0);
++            return if (ints.constant(t, rhs, 0) == null) ints.constant(t, lhs, 0) else null;
+
+== a remainder is under its divisor (#497)
+-        .mod => return (ints.constant(t, tree.nodeData(n).node_and_node[1], 0) orelse return null) -| 1,
++        .mod => return null,
+
+== a shift leaves the bits above it (#497)
+-        .shr => return shiftedAtMost(t, n),
++        .shr => return if (depth > 9) shiftedAtMost(t, n) else null,
+
+== a @min is no more than its constant (#497)
+-                    if (ints.constant(t, param, 0)) |k| break k;
++                    if (ints.constant(t, param, 0)) |k| if (k == 1) break k;
+
+== a cast holds what it is given (#497)
+-            return if (casts.has(name) and params.len > 0) madeAtMost(t, params[params.len - 1], depth + 1) else null;
++            return null;
+
+== a constant by its name, by maxInt or as a character bounds as a number does (#497)
+-                break :compared .{ .bounded = t.tree.nodeTag(other) == .number_literal or ints.constant(t, other, 0) != null or known(t, other) };
++                break :compared .{ .bounded = t.tree.nodeTag(other) == .number_literal or known(t, other) };
+
+== a bound the file names, whose value it does not show (#497)
+-                break :compared .{ .bounded = t.tree.nodeTag(other) == .number_literal or ints.constant(t, other, 0) != null or known(t, other) };
++                break :compared .{ .bounded = t.tree.nodeTag(other) == .number_literal or ints.constant(t, other, 0) != null };
+
+== compared with a short array's length, it is bounded (#497)
+-                    break :compared if (ints.shortLen(t, len, max)) .{ .bounded = true } else .{ .offset = n.by };
++                    break :compared .{ .offset = if (max == 0) null else n.by };
+
+== taken from a short array's length, it is no sign of a long slice (#497)
+-            .against_len => |len| if (ints.shortLen(t, len, max)) .{} else .{ .offset = n.by },
++            .against_len => .{ .offset = n.by },
+
+== a switch bounds it by a range, not by a value alone (#497)
+-                if (hasRange(tree, full)) try add(arena, tree, notes, ints.unparen(tree, full.ast.condition), node, .bounded);
++                try add(arena, tree, notes, ints.unparen(tree, full.ast.condition), node, .bounded);
+
+== a switch with a range bounds it (#497)
+-                if (hasRange(tree, full)) try add(arena, tree, notes, ints.unparen(tree, full.ast.condition), node, .bounded);
++                if (false and hasRange(tree, full)) try add(arena, tree, notes, ints.unparen(tree, full.ast.condition), node, .bounded);

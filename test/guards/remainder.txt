@@ -8,8 +8,24 @@ file src/remainder.zig
 +        if (false and !isParameter(tree, function, wrap.rootName(tree, a) orelse continue)) continue;
 
 == declared a signed integer
--        if (!ints.isSignedInt(tree, ints.declaredType(t, a, 0) orelse continue)) continue;
-+        if (ints.declaredType(t, a, 0) == null) continue;
+-        if (!ints.isSignedInt(tree, declared) or widened(t, quotient, declared)) continue;
++        if (widened(t, quotient, declared)) continue;
+
+== a product made in a wider type does not overflow (#500)
+-        if (!ints.isSignedInt(tree, declared) or widened(t, quotient, declared)) continue;
++        if (!ints.isSignedInt(tree, declared)) continue;
+
+== the quotient's local is declared wider (#500)
+-        if (t.bindingType(local, 0)) |type_expr| if (!ints.noWider(t.tree, type_expr, declared)) return true;
++        _ = local;
+
+== the divisor is declared wider (#500)
+-    return !ints.noWider(t.tree, divisor, declared);
++    return !ints.noWider(t.tree, divisor, divisor);
+
+== no call between can change the dividend (#500)
+-        if (wrap.calledBetween(t, function, quotient.call, tree.firstToken(quotient.call), node, a)) continue;
++        if (false and wrap.calledBetween(t, function, quotient.call, tree.firstToken(quotient.call), node, a)) continue;
 
 == nothing assigned between the division and the subtraction
 -        if (wrap.changedBetween(tree, t.parents, function, quotient.call, node, a, quotient.local)) continue;

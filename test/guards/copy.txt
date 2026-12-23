@@ -1,0 +1,21 @@
+# copy's guards: each what keeps a report out, and the edit that takes it
+# away. Run with scripts/guardcheck.sh; with any one of them gone, a test
+# must fail.
+file src/copy.zig
+
+== read as a value, not its address taken, a method called on it or a field read out of it
+-        if (!copied(t, node)) continue;
++        if (false and !copied(t, node)) continue;
+
+== a parent that finds itself from the interface's address
+-        if (!holdsByValue(t, parent, field)) continue;
++        if (false and !holdsByValue(t, parent, field)) continue;
+
+== what a method of the file's own returns decides (#481)
+-    if (t.callee(call.ast.fn_expr)) |callee| {
++    if (if (false) t.callee(call.ast.fn_expr) else null) |callee| {
+
+== a named field of an initializer, not a tuple's element
+-    if (tree.fullStructInit(&buffer, parent)) |init| {
++    if (tree.fullArrayInit(&buffer, parent) != null) return true;
++    if (tree.fullStructInit(&buffer, parent)) |init| {

@@ -18,13 +18,17 @@
 //! (`off.*`, `self.pos`), compared by their tokens. Not when anything is
 //! assigned to the operand or the local, or its address taken, between the
 //! sum and the test (in a loop around the test and not the sum, anywhere
-//! in that loop). The sum has to be shown unsigned and not signed or a
-//! float, by what the syntax shows: a declared type (`usize`, `u32`,
-//! through a pointer, `off: *usize`, or a field of a struct the file
-//! declares), `.len`, `@as(u32, x)`, `std.mem.readInt(u32, ...)`, the
-//! local's annotation, or the local used to slice or index. A signed `b`
-//! makes `s < a` a real question, whether `b` was negative. `+%` and `+|`
-//! are not `+`, and `s <= a` asks also whether `b` is 0.
+//! in that loop), or a call is made there and the operand is within a
+//! call's reach (`self.pos`, #499). The sum has to be shown unsigned and
+//! not signed or a float, by what the syntax shows: a declared type
+//! (`usize`, `u32`, through a pointer, `off: *usize`, or a field of a
+//! struct the file declares), `.len`, `@as(u32, x)`,
+//! `std.mem.readInt(u32, ...)`, the local's annotation, or the local used
+//! to slice or index. Both operands have to show it, unless one is a
+//! `usize` or as wide: a `u32` and a call's `i64` add up to an `i64`,
+//! where a `usize` and an `i64` do not add up. A signed `b` makes `s < a`
+//! a real question, whether `b` was negative. `+%` and `+|` are not `+`,
+//! and `s <= a` asks also whether `b` is 0.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -57,6 +61,7 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         if (!syntax.sameTokens(tree, operand, unparen(tree, a)) and !syntax.sameTokens(tree, operand, unparen(tree, b))) continue;
         const function = t.enclosingFn(node) orelse continue;
         if (changedBetween(tree, t.parents, function, sum.add, node, operand, sum.local)) continue;
+        if (calledBetween(t, function, sum.add, tree.firstToken(sum.add), node, operand)) continue;
         if (!unsignedSum(t, sum, function)) continue;
         try findings.append(arena, .{
             .offset = tree.tokenStart(tree.firstToken(node)),
@@ -111,6 +116,41 @@ pub fn changedBetween(tree: *const Ast, parents: []const Node.OptionalIndex, fun
         if (local) |l| if (overlaps(tree, unparen(tree, target), l)) return true;
     }
     return false;
+}
+
+/// Whether a call that could change `place` is made after token `from`
+/// and before `test_node`, or anywhere in a loop around the test and not
+/// around `first`, which comes before both.
+pub fn calledBetween(t: Types, function: Node.Index, first: Node.Index, from: Ast.TokenIndex, test_node: Node.Index, place: Node.Index) bool {
+    if (outOfReach(t, place)) return false;
+    _, const end = between(t.tree, t.parents, function, first, test_node);
+    // By the tokens, since there may be a test for each of thousands of
+    // sums: the `(` of a call follows a name or the end of an expression.
+    for (from..@max(from, end)) |token| {
+        if (t.tree.tokenTag(@intCast(token)) != .l_paren) continue;
+        switch (t.tree.tokenTag(@intCast(token - 1))) {
+            .identifier, .r_paren, .r_bracket, .question_mark, .period_asterisk => return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Whether no call can change `place`, as far as the file shows: a name of
+/// the function's own, or a field read out of a parameter, a capture or a
+/// `const` through no pointer (`s.len` of `s: []const u8`).
+fn outOfReach(t: Types, place: Node.Index) bool {
+    const tree = t.tree;
+    var n = unparen(tree, place);
+    if (tree.nodeTag(n) == .identifier and t.isLocal(n)) return true;
+    while (tree.nodeTag(n) == .field_access) {
+        n = unparen(tree, tree.nodeData(n).node_and_token[0]);
+        const held = t.aliased(t.typeOf(n, 0) orelse return false);
+        if (tree.fullPtrType(held)) |pointer| if (pointer.size != .slice) return false;
+    }
+    if (tree.nodeTag(n) != .identifier) return false;
+    const variable = t.isLocal(n) or t.declaredVariable(n, tree.tokenSlice(tree.nodeMainToken(n))) != null;
+    return !variable or t.constDecl(n) != null;
 }
 
 /// The tokens from `add` to `test_node`, widened to the whole of each loop
@@ -177,17 +217,62 @@ fn isPlace(tree: *const Ast, node: Node.Index) bool {
 const unparen = ints.unparen;
 
 /// Whether the syntax shows `sum` unsigned, and nothing in it signed or a
-/// float: by its operands (`ints.signOf`), the local's annotation, or the
-/// local used, in `function`, to slice or index, which takes a `usize`.
+/// float: by the local's annotation, or the local used, in `function`, to
+/// slice or index, which takes a `usize`; or by its operands
+/// (`ints.signOf`), both of them, or one as wide as `usize`, which adds to
+/// no signed integer of 64 bits or fewer.
 fn unsignedSum(t: Types, sum: Sum, function: Node.Index) bool {
     const tree = t.tree;
     const a, const b = tree.nodeData(sum.add).node_and_node;
-    var sign = ints.signOf(t, a, 0).with(ints.signOf(t, b, 0));
+    const sign = ints.signOf(t, a, 0).with(ints.signOf(t, b, 0));
+    if (sign == .signed) return false;
     if (sum.local) |local| {
-        if (t.bindingType(local, 0)) |declared| sign = sign.with(ints.signOfType(tree, declared));
-        if (sign == .unknown and indexes(tree, function, tree.tokenSlice(tree.nodeMainToken(local)), tree.firstToken(sum.add))) sign = .unsigned;
+        if (t.bindingType(local, 0)) |declared| switch (ints.signOfType(tree, declared)) {
+            .signed => return false,
+            .unsigned => return true,
+            .unknown => {},
+        };
     }
-    return sign == .unsigned;
+    if (sign == .unsigned) {
+        if (signShown(t, a, 0) and signShown(t, b, 0)) return true;
+        if (wide(t, a, 0) or wide(t, b, 0)) return true;
+    }
+    const local = sum.local orelse return false;
+    return indexes(tree, function, tree.tokenSlice(tree.nodeMainToken(local)), tree.firstToken(sum.add));
+}
+
+/// Whether the file shows the sign of all of `node`, a number's being
+/// whatever the sum's is (#499).
+fn signShown(t: Types, node: Node.Index, depth: u8) bool {
+    const tree = t.tree;
+    if (depth > 6) return false;
+    const n = unparen(tree, node);
+    if (operands(tree, n)) |both| return signShown(t, both[0], depth + 1) and signShown(t, both[1], depth + 1);
+    return ints.signOf(t, n, 0) != .unknown or ints.constant(t, n, 0) != null;
+}
+
+/// Whether `node` is shown an unsigned integer of 64 bits or more, or one
+/// of its operands is.
+fn wide(t: Types, node: Node.Index, depth: u8) bool {
+    const tree = t.tree;
+    if (depth > 6) return false;
+    const n = unparen(tree, node);
+    if (operands(tree, n)) |both| return wide(t, both[0], depth + 1) or wide(t, both[1], depth + 1);
+    if (ints.declaredType(t, n, 0)) |declared| {
+        if (ints.unsignedBits(tree, declared)) |bits| return bits >= 64;
+        return syntax.isName(tree, declared, "usize");
+    }
+    if (tree.nodeTag(n) == .identifier) return wide(t, t.localInit(n) orelse return false, depth + 1);
+    // A slice's `.len`, or an address.
+    return ints.signOf(t, n, 0) == .unsigned;
+}
+
+/// The two sides of `node` when it is a sum, a difference or a product.
+fn operands(tree: *const Ast, node: Node.Index) ?struct { Node.Index, Node.Index } {
+    return switch (tree.nodeTag(node)) {
+        .add, .sub, .mul => tree.nodeData(node).node_and_node,
+        else => null,
+    };
 }
 
 /// Whether the name `name` is a slice's bound or an index in `function`
@@ -259,6 +344,45 @@ test "a wraparound test after a plain + (#198)" {
         \\12:76 end < at | at + xs.len
         \\
     );
+}
+
+test "a call that cannot reach the operand, a sum both of whose sides show a sign, or one as wide as usize (#499)" {
+    try expectWraps(
+        \\fn length(s: []const u8, n: usize) bool { const end = s.len + n; log(end); return end < s.len; }
+        \\fn name(pos: usize, n: usize) bool { const end = pos + n; log(end); return end < pos; }
+        \\fn value(l: Line, n: usize) bool { const end = l.pos + n; log(end); return end < l.pos; }
+        \\fn literal(base: u32) bool { const s = base + 4 * step; return s < base; }
+        \\fn size(pos: usize, x: X) bool { const s = pos + x.size(); return s < pos; }
+        \\const Line = struct { pos: usize };
+        \\const step = 2;
+    ,
+        \\1:83 end < s.len | s.len + n
+        \\2:76 end < pos | pos + n
+        \\3:76 end < l.pos | l.pos + n
+        \\4:64 s < base | base + 4 * step
+        \\5:67 s < pos | pos + x.size()
+        \\
+    );
+}
+
+test "not a wraparound test: a call between that can change the operand, a sum with a side whose sign is not shown (#499)" {
+    try expectWraps(
+        \\const P = struct {
+        \\    pos: usize,
+        \\    line: *Line,
+        \\    fn go(self: *P, n: usize) bool { const end = self.pos + n; self.reset(); return end < self.pos; }
+        \\    fn inSum(self: *P) bool { const end = self.pos + self.next(); return end < self.pos; }
+        \\    fn turns(self: *P, n: usize) void { const end = self.pos + n; while (end < self.pos) self.next(); }
+        \\};
+        \\fn through(p: P, n: usize) bool { const end = p.line.pos + n; reset(); return end < p.line.pos; }
+        \\fn global(n: usize) bool { const end = at + n; reset(); return end < at; }
+        \\fn local(n: usize) bool { var l: Line = .{ .pos = 1 }; const end = l.pos + n; l.reset(); return end < l.pos; }
+        \\fn below(base: u32) bool { const s = base + delta(); return s < base; }
+        \\fn nested(base: u32) bool { const s = base + (delta() + 1); return s < base; }
+        \\fn delta() i64 { return -5; }
+        \\const Line = struct { pos: usize };
+        \\var at: usize = 0;
+    , "");
 }
 
 test "not a wraparound test: signed, unknown, wrapping, or changed between" {
