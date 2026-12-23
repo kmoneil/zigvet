@@ -196,12 +196,27 @@ const Local = struct {
         if (!madeBy(tree, statement, copy.value)) return null;
         var left = l.*;
         left.takers = try l.takers.clone(arena);
-        for (rest) |next| {
+        var after = rest;
+        while (left.firstNamed(t, after)) |at| : (after = after[at + 1 ..]) {
+            const next = after[at];
             if (left.renews(tree, next)) return null;
             if (left.useIn(t, next)) |use| return use;
             left.release(tree, next);
         }
         return null;
+    }
+
+    /// The first of `statements` that mentions the local or a name that
+    /// holds its allocator.
+    fn firstNamed(l: *const Local, t: Types, statements: []const Node.Index) ?usize {
+        var naming = t.mentioning(statements, l.name);
+        var first = naming.next();
+        for (l.takers.items) |taker| {
+            naming = t.mentioning(statements, taker);
+            const at = naming.next() orelse continue;
+            if (first == null or at < first.?) first = at;
+        }
+        return first;
     }
 
     /// Forgets the takers that `statement`, no use of the original, gives

@@ -172,8 +172,10 @@ const Deferred = struct {
     fn byHand(d: Deferred, findings: *std.ArrayList(Finding)) Allocator.Error!void {
         const tree = d.t.tree;
         const parents = d.t.parents;
-        var nodes = d.t.within(d.block, .no_defers);
-        nodes.skip(d.node);
+        var buffer: [2]Node.Index = undefined;
+        const statements = tree.blockStatements(&buffer, d.block) orelse return;
+        const after = statements[(std.mem.findScalar(Node.Index, statements, d.node) orelse return) + 1 ..];
+        var nodes = d.t.naming(after, d.leastNamed(after) orelse return, .no_defers);
         while (nodes.next()) |node| {
             if (tree.nodeTag(node) != tree.nodeTag(d.call) or !sameTokens(tree, node, d.call)) continue;
             if (!isStatement(tree, parents, node)) continue;
@@ -186,6 +188,22 @@ const Deferred = struct {
             });
             if (!d.plain) break;
         }
+    }
+
+    /// Of the names in the call, the one that `statements` mention least.
+    fn leastNamed(d: Deferred, statements: []const Node.Index) ?[]const u8 {
+        const tree = d.t.tree;
+        var least: ?[]const u8 = null;
+        var fewest: usize = std.math.maxInt(usize);
+        for (tree.firstToken(d.call)..tree.lastToken(d.call) + 1) |i| {
+            if (tree.tokenTag(@intCast(i)) != .identifier) continue;
+            const name = tree.tokenSlice(@intCast(i));
+            const count = d.t.mentioning(statements, name).words.len;
+            if (count >= fewest) continue;
+            least = name;
+            fewest = count;
+        }
+        return least;
     }
 
     /// Whether the deferred call runs as well as `statement`, the same

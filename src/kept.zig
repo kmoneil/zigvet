@@ -161,6 +161,8 @@ const Rule = struct {
     whole: std.AutoHashMapUnmanaged(Node.Index, std.StringHashMapUnmanaged(void)) = .empty,
     /// What `defersIn` found in each body it was asked of.
     defers: std.AutoHashMapUnmanaged(Node.Index, []const Node.Index) = .empty,
+    /// What `allNaming` found in each, by where it first mentions the name.
+    naming: std.AutoHashMapUnmanaged(struct { Node.Index, Ast.TokenIndex }, []const Node.Index) = .empty,
 
     /// The field of a local that an errdefer's `deferred` frees, when it
     /// frees no name (#429): `it.name` of `errdefer gpa.free(it.name);`
@@ -200,7 +202,7 @@ const Rule = struct {
             if (try r.initializes(errdefer_node, store.holder)) continue;
             const holder = tree.getNodeSource(store.holder);
             const point = r.failsAfter(store.node, block, freed) orelse continue;
-            if (try r.undone(errdefer_node, store.node, name, holder, point)) continue;
+            if (try r.undone(errdefer_node, store.node, name, store.holder, point)) continue;
             try r.findings.append(r.arena, .{
                 .offset = tree.tokenStart(tree.nodeMainToken(errdefer_node)),
                 .hint = hint,
@@ -232,7 +234,7 @@ const Rule = struct {
         if (try r.initializes(errdefer_node, optional)) return false;
         const block = r.types.parents[@backingInt(errdefer_node)].unwrap() orelse return false;
         const point = r.failsAfter(errdefer_node, block, null) orelse return false;
-        if (try r.undone(errdefer_node, errdefer_node, "", holder, point)) return false;
+        if (try r.undone(errdefer_node, errdefer_node, "", optional, point)) return false;
         try r.findings.append(r.arena, .{
             .offset = tree.tokenStart(armed),
             .hint = try r.arena.print("set it back in the same errdefer (`{s} = null;`), so a failure leaves it unset", .{holder}),
@@ -378,25 +380,77 @@ const Rule = struct {
         return null;
     }
 
+    /// The last name in `place`: what does not mention it is another place.
+    fn lastIdentifier(tree: *const Ast, place: Node.Index) []const u8 {
+        var token = tree.lastToken(place);
+        while (token > tree.firstToken(place) and tree.tokenTag(token) != .identifier) token -= 1;
+        return tree.tokenSlice(token);
+    }
+
     /// Whether a `defer` or `errdefer` of the function, other than
     /// `errdefer_node` and armed before `point`, can undo `store`: one that
     /// names `holder` (`errdefer _ = self.names.pop();`,
     /// `defer self.pending = null;`), or one after the store that hands
     /// `name` to a call that does not free it (`errdefer self.disown(conn);`).
-    fn undone(r: *Rule, errdefer_node: Node.Index, store: Node.Index, name: []const u8, holder: []const u8, point: Node.Index) Allocator.Error!bool {
+    fn undone(r: *Rule, errdefer_node: Node.Index, store: Node.Index, name: []const u8, holder: Node.Index, point: Node.Index) Allocator.Error!bool {
         const tree = r.tree;
-        for (try r.defersIn(r.types.bodyAround(errdefer_node) orelse .root)) |node| {
-            if (tree.nodeMainToken(node) > tree.nodeMainToken(point)) break;
+        const text = tree.getNodeSource(holder);
+        const body = r.types.bodyAround(errdefer_node) orelse .root;
+        for (try r.defersNaming(body, lastIdentifier(tree, holder), point)) |node| {
             if (node == errdefer_node) continue;
-            if (std.mem.find(u8, tree.getNodeSource(node), holder) != null) return true;
-            if (tree.nodeMainToken(node) < tree.nodeMainToken(store)) continue;
-            var deferred = r.types.within(tree.nodeData(node).node, .and_defers);
-            while (deferred.next()) |d| {
-                var buffer: [1]Node.Index = undefined;
-                const call = tree.fullCall(&buffer, d) orelse continue;
-                if (refill.releaseCall(tree, d) != null) continue;
-                for (call.ast.params) |param| if (syntax.isName(tree, param, name)) return true;
-            }
+            if (std.mem.find(u8, tree.getNodeSource(node), text) != null) return true;
+        }
+        const naming = try r.defersNaming(body, name, point);
+        const after = std.sort.lowerBound(Node.Index, naming, Place{ .tree = tree, .token = tree.nodeMainToken(store) }, Place.order);
+        for (naming[after..]) |node| {
+            if (node != errdefer_node and r.handsOn(tree.nodeData(node).node, name)) return true;
+        }
+        return false;
+    }
+
+    const Place = struct {
+        tree: *const Ast,
+        token: Ast.TokenIndex,
+
+        fn order(p: Place, node: Node.Index) std.math.Order {
+            return std.math.order(p.token, p.tree.nodeMainToken(node));
+        }
+    };
+
+    /// Those of `defersIn` that mention `name` and are armed before `point`.
+    fn defersNaming(r: *Rule, body: Node.Index, name: []const u8, point: Node.Index) Allocator.Error![]const Node.Index {
+        const all = try r.allNaming(body, name);
+        return all[0..std.sort.upperBound(Node.Index, all, Place{ .tree = r.tree, .token = r.tree.nodeMainToken(point) }, Place.order)];
+    }
+
+    fn allNaming(r: *Rule, body: Node.Index, name: []const u8) Allocator.Error![]const Node.Index {
+        const words = r.types.mentionsIn(body, name);
+        if (words.len == 0) return &.{};
+        // Where the body first mentions the name stands for the name.
+        const entry = try r.naming.getOrPut(r.arena, .{ body, words[0].token });
+        if (entry.found_existing) return entry.value_ptr.*;
+        var found: std.ArrayList(Node.Index) = .empty;
+        const defers = try r.defersIn(body);
+        for (words) |word| {
+            // The last armed above the mention, if it holds it.
+            const armed = std.sort.upperBound(Node.Index, defers, Place{ .tree = r.tree, .token = word.token }, Place.order);
+            if (armed == 0 or r.tree.lastToken(defers[armed - 1]) < word.token) continue;
+            if (found.last() != defers[armed - 1]) try found.append(r.arena, defers[armed - 1]);
+        }
+        entry.value_ptr.* = found.items;
+        return found.items;
+    }
+
+    /// Whether `deferred`, what a `defer` runs, hands `name` to a call that
+    /// does not free it.
+    fn handsOn(r: *const Rule, deferred: Node.Index, name: []const u8) bool {
+        const tree = r.tree;
+        var nodes = r.types.within(deferred, .and_defers);
+        while (nodes.next()) |node| {
+            var buffer: [1]Node.Index = undefined;
+            const call = tree.fullCall(&buffer, node) orelse continue;
+            if (refill.releaseCall(tree, node) != null) continue;
+            for (call.ast.params) |param| if (syntax.isName(tree, param, name)) return true;
         }
         return false;
     }

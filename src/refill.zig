@@ -341,6 +341,8 @@ const Rule = struct {
     clearing: twice.Clearing = .{},
     /// The nodes read as places, by `path`.
     known: std.AutoHashMapUnmanaged(Node.Index, ?Path) = .empty,
+    /// The `errdefer`s of each body asked of, in source order.
+    errdefers: std.AutoHashMapUnmanaged(Node.Index, []const Node.Index) = .empty,
 
     const Stored = struct {
         at: Ast.TokenIndex,
@@ -438,16 +440,24 @@ const Rule = struct {
     /// `freed`, stores to the place or hands over what holds it.
     fn resetOnError(r: *Rule, freed: Release, point: Node.Index) Allocator.Error!bool {
         const t = r.tree;
-        const body = r.types.bodyAround(freed.call) orelse .root;
-        var nodes = r.types.within(body, .and_defers);
-        while (nodes.next()) |node| {
-            if (t.nodeTag(node) != .@"errdefer" or t.nodeMainToken(node) > t.nodeMainToken(point)) continue;
+        for (try r.errdefersIn(r.types.bodyAround(freed.call) orelse .root)) |node| {
+            if (t.nodeMainToken(node) > t.nodeMainToken(point)) break;
             var deferred = r.types.within(t.nodeData(node).node, .and_defers);
             while (deferred.next()) |d| {
                 if (try r.refills(d, freed.path) or try r.handsOver(d, freed.path)) return true;
             }
         }
         return false;
+    }
+
+    fn errdefersIn(r: *Rule, body: Node.Index) Allocator.Error![]const Node.Index {
+        const entry = try r.errdefers.getOrPut(r.arena, body);
+        if (entry.found_existing) return entry.value_ptr.*;
+        var found: std.ArrayList(Node.Index) = .empty;
+        var nodes = r.types.within(body, .and_defers);
+        while (nodes.next()) |node| if (r.tree.nodeTag(node) == .@"errdefer") try found.append(r.arena, node);
+        entry.value_ptr.* = found.items;
+        return found.items;
     }
 
     /// Whether `node` stores a new value to `place`.
@@ -502,9 +512,8 @@ const Rule = struct {
                 else => {},
             }
             var buffer: [2]Node.Index = undefined;
-            const statements = t.blockStatements(&buffer, parent) orelse continue;
-            const at = std.mem.findScalar(Node.Index, statements, child) orelse continue;
-            const decl = localIn(t, statements[0..at], name) orelse continue;
+            if (t.blockStatements(&buffer, parent) == null) continue;
+            const decl = r.types.localBefore(parent, child, name) orelse continue;
             return .{ .decl = decl, .block = parent, .looped = looped };
         }
         return null;
@@ -514,7 +523,8 @@ const Rule = struct {
     /// to the local `name` or hands its address on.
     fn touched(r: *Rule, block: Node.Index, name: []const u8, from: Ast.TokenIndex, to: Ast.TokenIndex) Allocator.Error!bool {
         const t = r.tree;
-        var nodes = r.types.within(block, .and_defers);
+        var buffer: [2]Node.Index = undefined;
+        var nodes = r.types.naming(t.blockStatements(&buffer, block).?, name, .and_defers);
         while (nodes.next()) |node| {
             const main = t.nodeMainToken(node);
             if (main <= from or main >= to) continue;
@@ -681,20 +691,16 @@ const Rule = struct {
         }) {
             if (t.nodeTag(parent) == .fn_decl or t.nodeTag(parent) == .test_decl) return false;
             var buffer: [2]Node.Index = undefined;
-            const statements = t.blockStatements(&buffer, parent) orelse continue;
-            for (statements) |statement| {
-                if (statement == child) break;
-                const decl = t.fullVarDecl(statement) orelse continue;
-                if (!std.mem.eql(u8, t.tokenSlice(decl.ast.mut_token + 1), root)) continue;
-                if (t.tokenTag(decl.ast.mut_token) != .keyword_var) return false;
-                if (decl.ast.type_node.unwrap()) |type_node| {
-                    if (t.fullPtrType(type_node) != null) return false;
-                }
-                if (decl.ast.init_node.unwrap()) |init| {
-                    if (t.nodeTag(init) == .address_of) return false;
-                }
-                return true;
+            if (t.blockStatements(&buffer, parent) == null) continue;
+            const decl = r.types.localBefore(parent, child, root) orelse continue;
+            if (t.tokenTag(decl.ast.mut_token) != .keyword_var) return false;
+            if (decl.ast.type_node.unwrap()) |type_node| {
+                if (t.fullPtrType(type_node) != null) return false;
             }
+            if (decl.ast.init_node.unwrap()) |init| {
+                if (t.nodeTag(init) == .address_of) return false;
+            }
+            return true;
         }
         return false;
     }
@@ -904,16 +910,6 @@ fn rootName(t: *const Ast, node: Node.Index) ?[]const u8 {
         .deref => n = t.nodeData(n).node,
         else => return null,
     };
-}
-
-/// The last of `statements` that declares `name`.
-fn localIn(t: *const Ast, statements: []const Node.Index, name: []const u8) ?Ast.full.VarDecl {
-    var found: ?Ast.full.VarDecl = null;
-    for (statements) |statement| {
-        const decl = t.fullVarDecl(statement) orelse continue;
-        if (std.mem.eql(u8, t.tokenSlice(decl.ast.mut_token + 1), name)) found = decl;
-    }
-    return found;
 }
 
 /// Whether `node` is a slice known to be empty, which a free of frees

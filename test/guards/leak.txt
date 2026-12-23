@@ -93,7 +93,7 @@ file src/leak.zig
 
 == a field of an empty value set to what makes nothing is not its first use (#339)
 -                if (!setsField(tree, between[k], name)) break k;
-+                if (true) break k;
++                if (true or !setsField(tree, between[k], name)) break k;
 
 == stored on the failing path
 -        if (try r.releaseIn(statement, name) != null or stores(r.types, statement, name)) return true;

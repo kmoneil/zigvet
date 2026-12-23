@@ -12,8 +12,8 @@ file src/kept.zig
 +            if (false and r.initializes(errdefer_node, store.holder)) continue;
 
 == a store another defer undoes
--            if (try r.undone(errdefer_node, store.node, name, holder, point)) continue;
-+            if (false and try r.undone(errdefer_node, store.node, name, holder, point)) continue;
+-            if (try r.undone(errdefer_node, store.node, name, store.holder, point)) continue;
++            if (false and try r.undone(errdefer_node, store.node, name, store.holder, point)) continue;
 
 == a store after the errdefer, not before it
 -        var nodes = r.types.naming(statements[at + 1 ..], name, .no_defers);
@@ -44,8 +44,8 @@ file src/kept.zig
 +        if (false and r.initializes(errdefer_node, optional)) return false;
 
 == an optional another errdefer sets back
--        if (try r.undone(errdefer_node, errdefer_node, "", holder, point)) return false;
-+        if (false and try r.undone(errdefer_node, errdefer_node, "", holder, point)) return false;
+-        if (try r.undone(errdefer_node, errdefer_node, "", optional, point)) return false;
++        if (false and try r.undone(errdefer_node, errdefer_node, "", optional, point)) return false;
 
 == an optional set before the errdefer, not after it
 -            if (before) |token| if (tree.nodeMainToken(n) >= token) continue;
@@ -92,24 +92,24 @@ file src/kept.zig
 +            if (false and parent == block) return null;
 
 == undone by a defer armed before what fails, not after
--            if (tree.nodeMainToken(node) > tree.nodeMainToken(point)) break;
-+            if (false and tree.nodeMainToken(node) > tree.nodeMainToken(point)) break;
+-        return all[0..std.sort.upperBound(Node.Index, all, Place{ .tree = r.tree, .token = r.tree.nodeMainToken(point) }, Place.order)];
++        return all[0..@max(all.len, std.sort.upperBound(Node.Index, all, Place{ .tree = r.tree, .token = r.tree.nodeMainToken(point) }, Place.order))];
 
 == undone by a defer that names what holds it
--            if (std.mem.find(u8, tree.getNodeSource(node), holder) != null) return true;
-+            if (false and std.mem.find(u8, tree.getNodeSource(node), holder) != null) return true;
+-            if (std.mem.find(u8, tree.getNodeSource(node), text) != null) return true;
++            if (false and std.mem.find(u8, tree.getNodeSource(node), text) != null) return true;
 
 == undone by a call a defer after the store makes, not one before it
--            if (tree.nodeMainToken(node) < tree.nodeMainToken(store)) continue;
-+            if (false and tree.nodeMainToken(node) < tree.nodeMainToken(store)) continue;
+-        for (naming[after..]) |node| {
++        for (naming[0 * after ..]) |node| {
 
 == undone by a call, not freed by it
--                if (refill.releaseCall(tree, d) != null) continue;
-+                if (false and refill.releaseCall(tree, d) != null) continue;
+-            if (refill.releaseCall(tree, node) != null) continue;
++            if (false and refill.releaseCall(tree, node) != null) continue;
 
 == undone by a call handed what was stored
--                for (call.ast.params) |param| if (syntax.isName(tree, param, name)) return true;
-+                for (call.ast.params) |param| if (false and syntax.isName(tree, param, name)) return true;
+-            for (call.ast.params) |param| if (syntax.isName(tree, param, name)) return true;
++            for (call.ast.params) |param| if (false and syntax.isName(tree, param, name)) return true;
 
 == a return of an error, not a plain one
 -            .@"return" => paths.returnsError(r.types, node) or r.returnedCall(node) != null,

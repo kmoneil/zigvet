@@ -652,9 +652,9 @@ const Rule = struct {
             if (tree.nodeTag(parent) == .fn_decl or tree.nodeTag(parent) == .test_decl) return false;
             var buffer: [2]Node.Index = undefined;
             const statements = tree.blockStatements(&buffer, parent) orelse continue;
-            for (statements) |statement| {
-                if (statement == child) break;
-                if (tree.nodeTag(statement) == .@"errdefer" and frees(tree, tree.nodeData(statement).node, name)) return true;
+            var naming = r.types.mentioning(statements[0 .. std.mem.findScalar(Node.Index, statements, child) orelse 0], name);
+            while (naming.next()) |at| {
+                if (tree.nodeTag(statements[at]) == .@"errdefer" and frees(tree, tree.nodeData(statements[at]).node, name)) return true;
             }
         }
         return false;
