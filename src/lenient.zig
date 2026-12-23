@@ -257,7 +257,7 @@ fn dateTime(arena: Allocator, t: Types, call: Node.Index, text: Node.Index, func
         else => return null,
     };
     const start = sliceStart(tree, text) orelse return null;
-    const after: Place = .{ .base = start.place.base, .offset = start.place.offset + bytes };
+    const after = start.place.plus(bytes);
     if (try onTheWay(arena, t, call, function, start.sliced, after, separators)) return field;
     const before = start.place.before() orelse return null;
     if (try onTheWay(arena, t, call, function, start.sliced, before, separators)) return field;
@@ -453,7 +453,7 @@ fn captured(t: Types, use: Node.Index) ?Node.Index {
 /// the same text.
 fn wholeChecked(tree: *const Ast, text: Node.Index, function: Node.Index) bool {
     const start = sliceStart(tree, text) orelse return false;
-    const end: Place = .{ .base = start.place.base, .offset = start.place.offset + (width(tree, text) orelse return false) };
+    const end = start.place.plus(width(tree, text) orelse return false);
     const body = tree.nodeData(function).node_and_node[1];
     for (0..tree.nodes.len) |n| {
         const node: Node.Index = @fromBackingInt(@intCast(n));
@@ -597,6 +597,12 @@ const Place = struct {
     fn before(p: Place) ?Place {
         if (p.offset == 0) return null;
         return .{ .base = p.base, .offset = p.offset - 1 };
+    }
+
+    /// The place `n` after this one. No text reaches 2^64, so one past
+    /// that is held there.
+    fn plus(p: Place, n: u64) Place {
+        return .{ .base = p.base, .offset = p.offset +| n };
     }
 
     fn eql(a: Place, b: Place) bool {
@@ -1202,6 +1208,14 @@ test "a field of a date or a time read with parseInt (#362)" {
         \\15:136 std.fmt.parseInt(text[5..7])
         \\
     );
+}
+
+test "a slice from a place near 2^64, which only hostile code writes (#460)" {
+    try expectLenient(
+        \\fn two(s: []const u8) !u8 { return std.fmt.parseInt(u8, s[18446744073709551615..][0..2], 10); }
+        \\fn four(s: []const u8) !u16 { return std.fmt.parseInt(u16, s[18446744073709551614..][0..4], 10); }
+        \\fn tested(s: []const u8) !u16 { if (s[18446744073709551613] != '-') return error.Bad; return std.fmt.parseInt(u16, s[18446744073709551614..][0..4], 10); }
+    , "3:94 std.fmt.parseInt(s[18446744073709551614..][0..4])\n");
 }
 
 test "not a lenient date or time: checked, another width, separator or base, tested after, two bytes unsigned" {

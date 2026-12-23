@@ -227,12 +227,17 @@ const Min = struct {
         return 64 - @clz(m.largest);
     }
 
+    /// The most that type holds.
+    fn top(m: Min) u64 {
+        return std.math.shl(u64, 1, m.bits()) -% 1;
+    }
+
     /// Where the arithmetic around `start`, the call or a use of a local
     /// that has its type, first passes that type, through parentheses and
     /// `+`, `*` or `<<` by a constant, and the least value of the call
     /// from which it does.
     fn overflow(m: Min, t: Types, start: Node.Index) ?Past {
-        const top = (@as(u64, 1) << @intCast(m.bits())) - 1;
+        const most = m.top();
         var steps: [8]Step = undefined;
         var count: usize = 0;
         var child = start;
@@ -245,8 +250,8 @@ const Min = struct {
             if (count == steps.len) return null;
             steps[count] = m.step(t, parent, child) orelse return null;
             count += 1;
-            if (apply(steps[0..count], m.largest) > top) {
-                return .{ .node = parent, .from = first(steps[0..count], m.largest, top), .shifted = steps[count - 1].tag == .shl, .least = leastStep(steps[0..count]) };
+            if (apply(steps[0..count], m.largest) > most) {
+                return .{ .node = parent, .from = first(steps[0..count], m.largest, most), .shifted = steps[count - 1].tag == .shl, .least = leastStep(steps[0..count]) };
             }
         }
         return null;
@@ -269,7 +274,7 @@ const Min = struct {
             else => return null,
         };
         // Past the type, Zig rejects the constant for an integer.
-        if (k > (@as(u64, 1) << @intCast(m.bits())) - 1 or (tag == .shl and k >= m.bits())) return null;
+        if (k > m.top() or (tag == .shl and k >= m.bits())) return null;
         return .{ .tag = tag, .k = k, .least = if (least) operand else null };
     }
 };
@@ -518,7 +523,7 @@ fn typeSize(t: Types, type_expr: Node.Index, depth: u8) ?Size {
             else => return null,
         };
         const element = typeSize(t, array.ast.elem_type, depth + 1) orelse return null;
-        const count = len + @intFromBool(array.ast.sentinel != .none);
+        const count = std.math.add(u64, len, @intFromBool(array.ast.sentinel != .none)) catch return null;
         return .{ .bytes = std.math.mul(u64, count, element.bytes) catch return null, .exact = element.exact };
     }
     const pointer = if (tree.nodeTag(n) == .optional_type) ints.unparen(tree, tree.nodeData(n).node) else n;
@@ -691,6 +696,24 @@ test "arithmetic on @min past the narrow type it gives (#314)" {
         \\9:32 @min(b, 1000) * 2 (u8 of 255, past from 128)
         \\10:58 @min(n, most) * 2 (u4 of 11, past from 8)
         \\11:40 2 * @min(h, 11) (u4 of 11, past from 8)
+        \\
+    );
+}
+
+test "a bound of 2^63 or more, whose narrow type is all of 64 bits (#455)" {
+    try expectCapped(
+        \\fn past(w: u128) u128 { return @min(w, 0xffff_ffff_ffff_ffff) + 1; }
+        \\fn doubled(w: u128) u128 { return @min(w, 1 << 63) * 2; }
+        \\fn shifted(w: u128) u128 { return @min(w, 1 << 63) << 1; }
+        \\fn low(w: u128) u64 { return @min(w, 0xffff_ffff_ffff_ffff); }
+        \\fn half(n: usize) usize { return @min(n, 1 << 63); }
+        \\fn room(w: u128) u128 { return @min(w, 1 << 63) + 1; }
+        \\fn size(n: usize) usize { return @min(n, 5) * @sizeOf([0xffff_ffff_ffff_ffff:0]u8); }
+        \\fn sizes(n: usize) usize { return @min(n, 5) * @sizeOf([0xffff_ffff_ffff_ffff]u64); }
+    ,
+        \\1:32 @min(w, 0xffff_ffff_ffff_ffff) + 1 (u64 of 18446744073709551615, past from 18446744073709551615)
+        \\2:35 @min(w, 1 << 63) * 2 (u64 of 9223372036854775808, past from 9223372036854775808)
+        \\3:35 @min(w, 1 << 63) << 1 (u64 of 9223372036854775808, past from 9223372036854775808, shifted)
         \\
     );
 }

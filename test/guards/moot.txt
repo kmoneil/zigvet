@@ -64,7 +64,7 @@ file src/moot.zig
 +            .ge => true,
 
 == above one less than the amount
--            .gt => m + 1 >= k,
+-            .gt => m >= k -| 1,
 +            .gt => true,
 
 == only !=, > and >= before -|

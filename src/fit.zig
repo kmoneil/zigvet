@@ -170,7 +170,7 @@ const Rule = struct {
         var widest: ?Line.Printed = null;
         for (line.numbers) |printed| {
             if (try r.bounded(printed.arg, call_node)) continue;
-            need += printed.worst;
+            need +|= printed.worst;
             if (widest == null or printed.worst > widest.?.worst) widest = printed;
         }
         return .{ need, widest orelse return null };
@@ -481,7 +481,7 @@ const Line = struct {
     /// The most bytes the line prints, every number at its longest.
     fn most(line: Line) u64 {
         var need = line.literal;
-        for (line.numbers) |printed| need += printed.worst;
+        for (line.numbers) |printed| need +|= printed.worst;
         return need;
     }
 };
@@ -527,7 +527,8 @@ const Float = enum {
     /// The most bytes `{d}` can print a value of this type in: the sign
     /// and digits of the largest, then a point and `precision` digits, or
     /// with no precision the smallest subnormal's shortest form, the
-    /// longest of all. At least `width`.
+    /// longest of all. At least `width`. A precision near 2^64 is as long
+    /// as 64 bits count.
     fn worst(float: Float, precision: ?Precision, width: u64) u64 {
         const whole: u64, const full: u64 = switch (float) {
             .f16 => .{ 6, 11 },
@@ -538,7 +539,7 @@ const Float = enum {
         const need = switch (p) {
             // A precision given at run time is at least 0.
             .unknown => whole,
-            .digits => |n| if (n == 0) whole else whole + 1 + n,
+            .digits => |n| if (n == 0) whole else whole +| 1 +| n,
         };
         return @max(need, width);
     }
@@ -770,6 +771,19 @@ test "a float printed in full into a buffer too small for it (#35)" {
         \\15:83 {d:>30} of f16 v: 30 > 20
         \\16:90 {d} of f64 v: 327 > 32
         \\17:106 {d} of f32 v: 48 > 47
+        \\
+    );
+}
+
+test "a width or a precision near 2^64, which only hostile code writes (#460)" {
+    try expectFits(
+        \\const std = @import("std");
+        \\fn precision(v: f64) void { var buf: [48]u8 = undefined; _ = std.fmt.bufPrint(&buf, "{d:.18446744073709551615}", .{v}) catch unreachable; }
+        \\fn widths(v: u64, w: u64) void { var buf: [48]u8 = undefined; _ = std.fmt.bufPrint(&buf, "{d:18446744073709551615}{d}", .{ v, w }) catch unreachable; }
+        \\fn past(v: u64) void { var buf: [48]u8 = undefined; _ = std.fmt.bufPrint(&buf, "{d:18446744073709551616}", .{v}) catch unreachable; }
+    ,
+        \\2:116 {d:.18446744073709551615} of f64 v: 18446744073709551615 > 48
+        \\3:124 {d:18446744073709551615} of u64 v: 18446744073709551615 > 48
         \\
     );
 }

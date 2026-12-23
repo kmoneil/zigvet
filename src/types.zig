@@ -494,6 +494,15 @@ const Names = struct {
     }
 };
 
+/// The name of `fn_decl`, empty for one declared with none
+/// (`fn (x: u8) void {}`), which parses and which only the compiler
+/// refuses.
+pub fn fnName(tree: *const Ast, fn_decl: Node.Index) []const u8 {
+    var buffer: [1]Node.Index = undefined;
+    const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
+    return if (proto.name_token) |token| tree.tokenSlice(token) else "";
+}
+
 /// The type `fn_decl` is declared to return, without the error set of an
 /// error union: `Store` of `!Store` and of `Allocator.Error!Store`.
 pub fn returned(tree: *const Ast, fn_decl: Node.Index) ?Node.Index {

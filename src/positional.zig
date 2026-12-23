@@ -60,6 +60,7 @@ const Allocator = std.mem.Allocator;
 
 const expect = @import("expect.zig");
 const freed = @import("freed.zig");
+const ints = @import("ints.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 
@@ -189,36 +190,33 @@ fn onStream(tree: *const Ast, node: Node.Index, kind: Kind, call: Ast.full.Call)
 /// `Io.failing`, `std.Io.failing`, or a `const` the function declares as
 /// one.
 fn failing(tree: *const Ast, node: Node.Index, io: Node.Index) bool {
-    switch (tree.nodeTag(io)) {
-        .enum_literal => return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(io)), "failing"),
+    const value = named(tree, node, io) orelse return false;
+    switch (tree.nodeTag(value)) {
+        .enum_literal => return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(value)), "failing"),
         .field_access => {
-            const receiver, const field = tree.nodeData(io).node_and_token;
+            const receiver, const field = tree.nodeData(value).node_and_token;
             return std.mem.eql(u8, tree.tokenSlice(field), "failing") and std.mem.endsWith(u8, tree.getNodeSource(receiver), "Io");
-        },
-        .identifier => {
-            const init = freed.constInFn(tree, node, tree.tokenSlice(tree.nodeMainToken(io))) orelse return false;
-            if (tree.nodeTag(init) == .identifier) return false;
-            return failing(tree, node, init);
         },
         else => return false,
     }
+}
+
+/// What `value`, written in the call `node`, is through parentheses: the
+/// initializer of the `const` the function declares, for a name, else
+/// `value` itself. One name is followed and no more, so a name made from
+/// itself (`const out = (out);`) ends here too.
+fn named(tree: *const Ast, node: Node.Index, value: Node.Index) ?Node.Index {
+    const bare = ints.unparen(tree, value);
+    if (tree.nodeTag(bare) != .identifier) return bare;
+    return ints.unparen(tree, freed.constInFn(tree, node, tree.tokenSlice(tree.nodeMainToken(bare))) orelse return null);
 }
 
 /// `stdout`, `stderr` or `stdin`, when `file`, written in the call `node`,
 /// is one: `std.Io.File.stdout()` and the like, `.stdout()`, or a `const`
 /// the function declares as one.
 fn streamOf(tree: *const Ast, node: Node.Index, file: Node.Index) ?[]const u8 {
-    switch (tree.nodeTag(file)) {
-        .grouped_expression => return streamOf(tree, node, tree.nodeData(file).node_and_token[0]),
-        .identifier => {
-            const init = freed.constInFn(tree, node, tree.tokenSlice(tree.nodeMainToken(file))) orelse return null;
-            if (tree.nodeTag(init) == .identifier) return null;
-            return streamOf(tree, node, init);
-        },
-        else => {},
-    }
     var buffer: [1]Node.Index = undefined;
-    const call = tree.fullCall(&buffer, file) orelse return null;
+    const call = tree.fullCall(&buffer, named(tree, node, file) orelse return null) orelse return null;
     if (call.ast.params.len != 0) return null;
     const name = switch (tree.nodeTag(call.ast.fn_expr)) {
         .enum_literal => tree.tokenSlice(tree.nodeMainToken(call.ast.fn_expr)),
@@ -300,6 +298,20 @@ test "a positional writer on stdout or stderr (#8)" {
         \\7:64 (File.stderr()).writer(...) on stderr (writerStreaming)
         \\8:74 File.Writer.init(...) on stdout (initStreaming)
         \\9:67 std.Io.File.stdout().writer(...) on stdout (writerStreaming)
+        \\
+    );
+}
+
+test "a stream or an io through parentheses, and a name made from itself (#461)" {
+    try expectPositional(
+        \\fn local(io: Io) void { const out = (Io.File.stdout()); var buf: [64]u8 = undefined; var w = (out).writer(io, &buf); _ = &w; }
+        \\fn itself(io: Io, buf: []u8) void { const out = (out); _ = out.writer(io, buf); }
+        \\fn each(io: Io, buf: []u8) void { const a = (b); const b = ((a)); _ = b.writer(io, buf); _ = a.writer(io, buf); }
+        \\fn failingItself(buf: []u8) void { const io = (io); _ = File.stdout().writer(io, buf); }
+        \\fn failingGrouped(buf: []u8) void { const io: Io = (.failing); _ = File.stdout().writer((io), buf); }
+    ,
+        \\1:94 (out).writer(...) on stdout (writerStreaming)
+        \\4:57 File.stdout().writer(...) on stdout (writerStreaming)
         \\
     );
 }
