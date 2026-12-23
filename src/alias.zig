@@ -899,6 +899,7 @@ test "not reported: a null test of what is not being initialized, or outside it"
     try expectAliases(
         \\fn other(o: *?P, q: ?P) void { o.* = .{ .x = 1, .y = if (q) |v| v.y else 0 }; }
         \\fn field(s: *S) void { s.* = .{ .a = 1, .b = s.c == null }; }
+        \\fn held(s: *S) void { s.p = .{ .a = 1, .b = s.p.c == null }; }
         \\fn noCapture(b: *B) void { b.* = .{ .x = 1, .y = if (b.ok) 1 else 0 }; }
         \\fn before(o: *?P) void { const was = o.* != null; o.* = .{ .x = 1, .y = was }; }
         \\fn returned(o: *?P) !void { o.* = .{ .x = 1, .y = f() catch return o.* == null }; }

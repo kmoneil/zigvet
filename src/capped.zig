@@ -813,12 +813,14 @@ test "arithmetic on a const set to @min with no type written, which has the narr
         \\fn shifted(n: usize) usize { const c = @min(n, 100); return c << 2; }
         \\fn inner(n: u32, deep: bool) u32 { const c = @min(n, 11); if (deep) { return 2 * c; } return c; }
         \\fn named(n: u32) u32 { const cap = 7; const k = 2; const c = @min(n, cap); return k * c; }
+        \\fn twice(n: u32, m: u32) u32 { { const c = @min(n, 11); g(c * 2); } const c = @min(m, 100); return c; }
     ,
         \\6:21 chunks * 32 (u8 of 173, past from 8)
         \\11:58 (c + 1) * 2 (u4 of 11, past from 7)
         \\12:61 c << 2 (u7 of 100, past from 32, shifted)
         \\13:78 2 * c (u4 of 11, past from 8)
         \\14:83 k * c (u3 of 7, past from 4)
+        \\15:59 c * 2 (u4 of 11, past from 8)
         \\
     );
 }
