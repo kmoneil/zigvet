@@ -68,16 +68,15 @@ const Types = types.Types;
 
 /// Appends a finding for every `return error.SkipZigTest` that runs an
 /// `errdefer` that prints or logs. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var t: ?Types = null;
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     // The nodes still to read of a statement, kept from one to the next.
     var scratch: std.ArrayList(Node.Index) = .empty;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         if (tree.nodeTag(node) == .test_decl) try unsaid(arena, tree, node, findings, &scratch);
         if (!isSkip(tree, node)) continue;
-        if (t == null) t = try .init(arena, tree);
-        const armed = try printing(arena, t.?, node) orelse continue;
+        const armed = try printing(arena, t, node) orelse continue;
         const at = report.location(tree.source, tree.tokenStart(tree.firstToken(armed.statement)));
         try findings.append(arena, .{
             .offset = tree.tokenStart(tree.firstToken(node)),
@@ -293,7 +292,7 @@ fn expectSkipped(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

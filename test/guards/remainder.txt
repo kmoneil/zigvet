@@ -8,12 +8,12 @@ file src/remainder.zig
 +        if (false and !isParameter(tree, function, wrap.rootName(tree, a) orelse continue)) continue;
 
 == declared a signed integer
--        if (!ints.isSignedInt(tree, ints.declaredType(t.?, a, 0) orelse continue)) continue;
-+        if (ints.declaredType(t.?, a, 0) == null) continue;
+-        if (!ints.isSignedInt(tree, ints.declaredType(t, a, 0) orelse continue)) continue;
++        if (ints.declaredType(t, a, 0) == null) continue;
 
 == nothing assigned between the division and the subtraction
--        if (wrap.changedBetween(tree, t.?.parents, function, quotient.call, node, a, quotient.local)) continue;
-+        if (false and wrap.changedBetween(tree, t.?.parents, function, quotient.call, node, a, quotient.local)) continue;
+-        if (wrap.changedBetween(tree, t.parents, function, quotient.call, node, a, quotient.local)) continue;
++        if (false and wrap.changedBetween(tree, t.parents, function, quotient.call, node, a, quotient.local)) continue;
 
 == a floor division, not a truncating one
 -    if (params.len != 2 or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(call)), "@divFloor")) return null;

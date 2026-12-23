@@ -20,9 +20,67 @@ pub const Types = struct {
     /// `member` and `localBefore`. Null in a value made from `parents`
     /// alone, which reads the block or the container from the top.
     names: ?*Names = null,
+    /// The file's nodes in the order they are written, for `within`. Empty
+    /// in a value made from `parents` alone, which cannot be asked it.
+    written: Written = .{},
+    /// Every name the file writes, for `mentions`. Null where `names` is.
+    words: ?*Words = null,
 
     pub fn init(arena: Allocator, tree: *const Ast) Allocator.Error!Types {
-        return .{ .tree = tree, .parents = try parentsOf(arena, tree), .names = try Names.create(arena, tree) };
+        const parents = try arena.alloc(Node.OptionalIndex, tree.nodes.len);
+        const written: Written = try .read(arena, tree, parents);
+        return .{ .tree = tree, .parents = parents, .names = try .create(arena, tree), .written = written, .words = try .create(arena, tree) };
+    }
+
+    /// Whether `node` writes the name `name` anywhere, as a use, a
+    /// declaration, a field or a capture. Not in a string or a comment.
+    pub fn mentions(t: Types, node: Node.Index, name: []const u8) bool {
+        return t.mentionsIn(node, name).len > 0;
+    }
+
+    /// Where `node` writes the name `name`, in source order.
+    pub fn mentionsIn(t: Types, node: Node.Index, name: []const u8) []const Word {
+        return t.words.?.between(t.tree, name, t.tree.firstToken(node), t.tree.lastToken(node));
+    }
+
+    /// Those of `statements`, which follow each other in a block, that
+    /// write the name `name`, by their place in it. A rule that follows a
+    /// local through the statements after it reads only those that can say
+    /// anything of it, however many there are (#458).
+    pub fn mentioning(t: Types, statements: []const Node.Index, name: []const u8) Mentioning {
+        if (statements.len == 0) return .{ .tree = t.tree, .statements = statements, .words = &.{} };
+        const words = t.words.?.between(t.tree, name, t.tree.firstToken(statements[0]), t.tree.lastToken(statements[statements.len - 1]));
+        return .{ .tree = t.tree, .statements = statements, .words = words };
+    }
+
+    /// `node` and every node under it, each before what is in it, as
+    /// written, up to what `reach` passes over. Nothing is allocated, and
+    /// a copy of what this gives reads the same nodes again.
+    pub fn within(t: Types, node: Node.Index, reach: Within.Reach) Within {
+        return t.withinEach((&node)[0..1], reach);
+    }
+
+    /// `within` each of `statements`, which follow each other in a block.
+    pub fn withinEach(t: Types, statements: []const Node.Index, reach: Within.Reach) Within {
+        var within_all: Within = .{ .tags = t.tree.nodes.items(.tag), .written = t.written, .at = 0, .end = 0, .reach = reach };
+        if (statements.len == 0) return within_all;
+        within_all.at = t.written.spans[@backingInt(statements[0])].from;
+        within_all.end = t.written.spans[@backingInt(statements[statements.len - 1])].end;
+        return within_all;
+    }
+
+    /// The body of the function or the test `node` is in. Null for one at
+    /// the file's top level or among a type's members there.
+    pub fn bodyAround(t: Types, node: Node.Index) ?Node.Index {
+        var up = t.parents[@backingInt(node)].unwrap();
+        while (up) |parent| : (up = t.parents[@backingInt(parent)].unwrap()) {
+            switch (t.tree.nodeTag(parent)) {
+                .fn_decl => return t.tree.nodeData(parent).node_and_node[1],
+                .test_decl => return t.tree.nodeData(parent).opt_token_and_node[1],
+                else => {},
+            }
+        }
+        return null;
     }
 
     /// The member `name` of `container`, of `kind`: the first so named, as
@@ -373,19 +431,131 @@ pub const Types = struct {
     }
 };
 
-/// Every node's parent in `tree`, by the node's place.
-pub fn parentsOf(arena: Allocator, tree: *const Ast) Allocator.Error![]const Node.OptionalIndex {
-    const parents = try arena.alloc(Node.OptionalIndex, tree.nodes.len);
-    @memset(parents, .none);
-    var nodes: std.ArrayList(Node.Index) = .empty;
-    for (0..tree.nodes.len) |i| {
-        const node: Node.Index = @fromBackingInt(@intCast(i));
-        nodes.clearRetainingCapacity();
-        try children.append(arena, tree, node, &nodes);
-        for (nodes.items) |child| parents[@backingInt(child)] = node.toOptional();
+/// The nodes under one, or under some statements of a block, read from the
+/// file's nodes as written: `Types.within`.
+pub const Within = struct {
+    tags: []const Node.Tag,
+    written: Written,
+    at: u32,
+    end: u32,
+    reach: Reach,
+
+    pub const Reach = enum {
+        /// Not what nested functions and types hold, and no `defer` or
+        /// `errdefer`, which run elsewhere: what runs where it is written.
+        no_defers,
+        /// Not what nested functions and types hold.
+        and_defers,
+        everything,
+    };
+
+    pub fn next(w: *Within) ?Node.Index {
+        while (w.at < w.end) {
+            const node = w.written.nodes[w.at];
+            if (w.passes(w.tags[@backingInt(node)])) {
+                w.at = w.written.spans[@backingInt(node)].end;
+                continue;
+            }
+            w.at += 1;
+            return node;
+        }
+        return null;
     }
-    return parents;
-}
+
+    /// Goes on after `node`, one of those there are, with none of what is
+    /// under it.
+    pub fn skip(w: *Within, node: Node.Index) void {
+        w.at = w.written.spans[@backingInt(node)].end;
+    }
+
+    fn passes(w: *const Within, tag: Node.Tag) bool {
+        return switch (w.reach) {
+            .everything => false,
+            .and_defers => children.isNested(tag),
+            .no_defers => children.isNested(tag) or tag == .@"defer" or tag == .@"errdefer",
+        };
+    }
+};
+
+/// A file's nodes in the order they are written, each before what is in
+/// it. What is under a node is then one run of them, which a rule reads as
+/// often as it likes and allocates nothing for. Gathered into a list for
+/// each release or each pointer, as the rules did, a function of 2,000
+/// releases took gigabytes (#458).
+const Written = struct {
+    nodes: []const Node.Index = &.{},
+    /// By node: where it is in `nodes`, and where what is under it ends.
+    spans: []const Span = &.{},
+
+    const Span = struct { from: u32, end: u32 };
+
+    /// Reads `tree`, and sets each node's parent in `parents`.
+    fn read(arena: Allocator, tree: *const Ast, parents: []Node.OptionalIndex) Allocator.Error!Written {
+        @memset(parents, .none);
+        const nodes = try arena.alloc(Node.Index, tree.nodes.len);
+        const spans = try arena.alloc(Span, tree.nodes.len);
+        // A node that has its place ends after it, so never at 0.
+        @memset(spans, .{ .from = 0, .end = 0 });
+        var order: Order = .{ .arena = arena, .tree = tree, .parents = parents, .nodes = nodes, .spans = spans };
+        try order.from(.root);
+        // What the parser made and let go of is under no other node: its
+        // parents first, then each of its tops.
+        if (order.len < nodes.len) {
+            for (spans, 0..) |span, i| {
+                if (span.end == 0) {
+                    _ = try order.adopt(@fromBackingInt(@intCast(i)));
+                    order.pending.clearRetainingCapacity();
+                }
+            }
+            for (0..nodes.len) |i| if (spans[i].end == 0 and parents[i] == .none) try order.from(@fromBackingInt(@intCast(i)));
+        }
+        // What is under a node ends where its last child's does.
+        var at = order.len;
+        while (at > 0) {
+            at -= 1;
+            const node = nodes[at];
+            const parent = parents[@backingInt(node)].unwrap() orelse continue;
+            const span = &spans[@backingInt(parent)];
+            span.end = @max(span.end, spans[@backingInt(node)].end);
+        }
+        return .{ .nodes = nodes[0..order.len], .spans = spans };
+    }
+
+    const Order = struct {
+        arena: Allocator,
+        tree: *const Ast,
+        parents: []Node.OptionalIndex,
+        nodes: []Node.Index,
+        spans: []Span,
+        len: u32 = 0,
+        /// One list for every node's children, and no recursion: a file
+        /// can nest as deep as it is long.
+        pending: std.ArrayList(Node.Index) = .empty,
+
+        /// Gives `top` and every node under it its place.
+        fn from(o: *Order, top: Node.Index) Allocator.Error!void {
+            try o.pending.append(o.arena, top);
+            while (o.pending.pop()) |node| {
+                const span = &o.spans[@backingInt(node)];
+                if (span.end != 0) continue;
+                o.nodes[o.len] = node;
+                span.* = .{ .from = o.len, .end = o.len + 1 };
+                o.len += 1;
+                std.mem.reverse(Node.Index, try o.adopt(node));
+            }
+        }
+
+        /// Appends the children of `node` to `pending`, and makes it their
+        /// parent.
+        fn adopt(o: *Order, node: Node.Index) Allocator.Error![]Node.Index {
+            const before = o.pending.items.len;
+            try children.append(o.arena, o.tree, node, &o.pending);
+            const found = o.pending.items[before..];
+            for (found) |child| o.parents[@backingInt(child)] = node.toOptional();
+            return found;
+        }
+    };
+};
 
 /// What a block or a container declares under a name.
 pub const Kind = enum(u8) {
@@ -518,6 +688,101 @@ const Names = struct {
     }
 };
 
+/// The statements that mention a name: `Types.mentioning`.
+pub const Mentioning = struct {
+    tree: *const Ast,
+    statements: []const Node.Index,
+    /// The mentions of the name not yet passed, in source order.
+    words: []const Word,
+    /// The first statement not yet passed.
+    from: usize = 0,
+
+    /// The last of them, or null for none.
+    pub fn last(m: Mentioning) ?usize {
+        if (m.words.len == 0) return null;
+        var end = m;
+        end.words = m.words[m.words.len - 1 ..];
+        return end.next();
+    }
+
+    pub fn next(m: *Mentioning) ?usize {
+        if (m.words.len == 0) return null;
+        // The last statement that starts at the mention or before it.
+        var low = m.from;
+        var high = m.statements.len;
+        while (high - low > 1) {
+            const middle = low + (high - low) / 2;
+            if (m.tree.firstToken(m.statements[middle]) <= m.words[0].token) low = middle else high = middle;
+        }
+        m.from = low + 1;
+        const end = m.tree.lastToken(m.statements[low]);
+        while (m.words.len > 0 and m.words[0].token <= end) m.words = m.words[1..];
+        return low;
+    }
+};
+
+/// A name written at `token`.
+pub const Word = struct { start: u32, length: u32, token: Ast.TokenIndex };
+
+/// Every name a file writes and where, sorted by the name and then by
+/// place, and found by a search. As in `Names`, nothing is hashed, room is
+/// made with the `Types`, and they are sorted at the first lookup.
+const Words = struct {
+    found: []Word,
+    ready: bool = false,
+
+    fn create(arena: Allocator, tree: *const Ast) Allocator.Error!*Words {
+        var count: usize = 0;
+        for (tree.tokens.items(.tag)) |tag| count += @intFromBool(tag == .identifier);
+        const words = try arena.create(Words);
+        words.* = .{ .found = try arena.alloc(Word, count) };
+        return words;
+    }
+
+    /// The mentions of `name` from the token `first` to the token `last`.
+    fn between(w: *Words, tree: *const Ast, name: []const u8, first: Ast.TokenIndex, last: Ast.TokenIndex) []const Word {
+        if (!w.ready) w.gather(tree);
+        const from = w.before(tree, name, first);
+        return w.found[from..@max(from, w.before(tree, name, last + 1))];
+    }
+
+    /// How many sort before a mention of `name` at the token `token`.
+    fn before(w: *const Words, tree: *const Ast, name: []const u8, token: Ast.TokenIndex) usize {
+        var low: usize = 0;
+        var high = w.found.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (order(tree, w.found[middle], name, token) == .lt) low = middle + 1 else high = middle;
+        }
+        return low;
+    }
+
+    fn gather(w: *Words, tree: *const Ast) void {
+        var len: usize = 0;
+        for (tree.tokens.items(.tag), 0..) |tag, i| {
+            if (tag != .identifier) continue;
+            const token: Ast.TokenIndex = @intCast(i);
+            w.found[len] = .{ .start = tree.tokenStart(token), .length = @intCast(tree.tokenSlice(token).len), .token = token };
+            len += 1;
+        }
+        std.mem.sortUnstable(Word, w.found, tree, struct {
+            fn less(source: *const Ast, a: Word, b: Word) bool {
+                return order(source, a, source.source[b.start..][0..b.length], b.token) == .lt;
+            }
+        }.less);
+        w.ready = true;
+    }
+
+    /// How `word` sorts against a mention of `name` at `token`: the
+    /// shorter name first, which most often settles it.
+    fn order(tree: *const Ast, word: Word, name: []const u8, token: Ast.TokenIndex) std.math.Order {
+        const by_length = std.math.order(word.length, name.len);
+        if (by_length != .eq) return by_length;
+        const by_name = std.mem.order(u8, tree.source[word.start..][0..word.length], name);
+        return if (by_name != .eq) by_name else std.math.order(word.token, token);
+    }
+};
+
 /// The name of `fn_decl`, empty for one declared with none
 /// (`fn (x: u8) void {}`), which parses and which only the compiler
 /// refuses.
@@ -642,6 +907,94 @@ pub fn payload(tree: *const Ast, type_expr: Node.Index) ?Node.Index {
         .error_union => tree.nodeData(type_expr).node_and_node[1],
         else => null,
     };
+}
+
+/// The nodes `Types.within` gives, by the walk it stands for: `node`, then
+/// each child in turn, but what `reach` passes over.
+fn gather(arena: Allocator, tree: *const Ast, node: Node.Index, reach: Within.Reach, out: *std.ArrayList(Node.Index)) Allocator.Error!void {
+    const tag = tree.nodeTag(node);
+    if (reach != .everything and children.isNested(tag)) return;
+    if (reach == .no_defers and (tag == .@"defer" or tag == .@"errdefer")) return;
+    try out.append(arena, node);
+    var nodes: std.ArrayList(Node.Index) = .empty;
+    try children.append(arena, tree, node, &nodes);
+    for (nodes.items) |child| try gather(arena, tree, child, reach, out);
+}
+
+/// Checks that `t.within` and `t.withinEach` give what `gather` does for
+/// `node`, and for the statements it holds if it is a block.
+fn expectSameWalk(arena: Allocator, t: Types, node: Node.Index) !void {
+    var walked: std.ArrayList(Node.Index) = .empty;
+    for (std.enums.values(Within.Reach)) |reach| {
+        walked.clearRetainingCapacity();
+        try gather(arena, t.tree, node, reach, &walked);
+        try expectNodes(walked.items, t.within(node, reach));
+    }
+    var buffer: [2]Node.Index = undefined;
+    const statements = t.tree.blockStatements(&buffer, node) orelse return;
+    walked.clearRetainingCapacity();
+    for (statements) |statement| try gather(arena, t.tree, statement, .no_defers, &walked);
+    try expectNodes(walked.items, t.withinEach(statements, .no_defers));
+}
+
+fn expectNodes(expected: []const Node.Index, found: Within) !void {
+    var nodes = found;
+    for (expected) |node| try std.testing.expectEqual(node, nodes.next());
+    try std.testing.expectEqual(null, nodes.next());
+}
+
+/// Checks that `t.mentions` and `t.mentioning` find the statements of
+/// `node`, if it is a block, that a reading of their tokens finds `name`
+/// in.
+fn expectSameMentions(t: Types, node: Node.Index, name: []const u8) !void {
+    const tree = t.tree;
+    var buffer: [2]Node.Index = undefined;
+    const statements = tree.blockStatements(&buffer, node) orelse return;
+    var mentioning = t.mentioning(statements, name);
+    for (statements, 0..) |statement, k| {
+        const written = for (tree.firstToken(statement)..tree.lastToken(statement) + 1) |token| {
+            if (tree.tokenTag(@intCast(token)) == .identifier and std.mem.eql(u8, tree.tokenSlice(@intCast(token)), name)) break true;
+        } else false;
+        try std.testing.expectEqual(written, t.mentions(statement, name));
+        if (written) try std.testing.expectEqual(k, mentioning.next());
+    }
+    try std.testing.expectEqual(null, mentioning.next());
+}
+
+test "what is under a node, and the statements that mention a name, are what a walk of the tree finds (#458)" {
+    const gpa = std.testing.allocator;
+    const sources = [_][:0]const u8{
+        @embedFile("types.zig"),
+        \\fn f(gpa: Allocator, u: U) !void {
+        \\    errdefer { gpa.free(u.a); defer done(); }
+        \\    const Kind = union(enum) { a: u8, fn g() !void { try h(); } };
+        \\    const Tag = enum(u8) { a, fn g() !void { try h(); } };
+        \\    while (next()) |n| : (i += 1) { defer free(n); try use(struct { fn g() void {} }.g, n); }
+        \\    defer gpa.destroy(u);
+        \\    return try h(Kind, Tag);
+        \\}
+        \\test { const x = 1; _ = x; }
+        \\
+        ,
+    };
+    for (sources) |source| {
+        var tree = try Ast.parse(gpa, source, .{});
+        defer tree.deinit(gpa);
+        try std.testing.expectEqual(0, tree.errors.len);
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const t: Types = try .init(arena, &tree);
+        try std.testing.expectEqual(tree.nodes.len, t.written.nodes.len);
+        for (0..tree.nodes.len) |i| {
+            const node: Node.Index = @fromBackingInt(@intCast(i));
+            var held: std.ArrayList(Node.Index) = .empty;
+            try children.append(arena, &tree, node, &held);
+            for (held.items) |child| try std.testing.expectEqual(node.toOptional(), t.parents[@backingInt(child)]);
+            try expectSameWalk(arena, t, node);
+            for ([_][]const u8{ "t", "tree", "n", "u", "free", "i", "none so named" }) |name| try expectSameMentions(t, node, name);
+        }
+    }
 }
 
 /// Checks that a `Types` with its names gathered finds, for every name

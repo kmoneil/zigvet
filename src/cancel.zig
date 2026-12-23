@@ -149,8 +149,9 @@ const Types = types.Types;
 
 /// Appends a finding for every Io call whose error is dropped in a task's
 /// loop. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings };
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
+    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .types = t };
 
     // Where tasks start: every function handed to `async` or `concurrent`.
     // And every name handed to any call, which may be a function something
@@ -224,21 +225,6 @@ fn isLoop(tag: Node.Tag) bool {
     };
 }
 
-/// A nested function or type, which is not the code around it.
-fn isNested(tag: Node.Tag) bool {
-    return switch (tag) {
-        .fn_decl,
-        .container_decl,
-        .container_decl_trailing,
-        .container_decl_two,
-        .container_decl_two_trailing,
-        .container_decl_arg,
-        .container_decl_arg_trailing,
-        => true,
-        else => false,
-    };
-}
-
 /// `name` or the last name of `a.b.name`.
 fn calleeName(tree: *const Ast, node: Node.Index) ?[]const u8 {
     return switch (tree.nodeTag(node)) {
@@ -267,7 +253,7 @@ const Rule = struct {
     tree: *const Ast,
     findings: *std.ArrayList(Finding),
     /// The file's types, for the calls that need them: `fileTypes`.
-    types: ?Types = null,
+    types: Types,
     /// Whether the file writes `Cancel` anywhere: `returnsCanceled`.
     writes_cancel: ?bool = null,
     /// Each catch `waitsDropped` reported, which a task's walk may come to
@@ -289,7 +275,7 @@ const Rule = struct {
             if (tree.nodeTag(node) != .@"catch" or !drops(tree, node)) continue;
             const callee = try r.ioCall(tree.nodeData(node).node_and_node[0]) orelse continue;
             if (!isWait(calleeName(tree, callee) orelse "")) continue;
-            const function = loopedIn(try r.fileTypes(), node) orelse continue;
+            const function = loopedIn(r.types, node) orelse continue;
             if (!takesIo(tree, function)) continue;
             if (try r.cannotCancel(callee)) continue;
             try r.dropped(node, hint);
@@ -339,7 +325,7 @@ const Rule = struct {
         const tree = r.tree;
         var buffer: [1]Node.Index = undefined;
         if (tree.fullCall(&buffer, node)) |call| {
-            if ((try r.fileTypes()).callee(call.ast.fn_expr)) |found| {
+            if (r.types.callee(call.ast.fn_expr)) |found| {
                 const fn_decl, _ = found;
                 if (callsRecancel(tree, tree.nodeData(fn_decl).node_and_node[1])) return true;
             }
@@ -354,7 +340,7 @@ const Rule = struct {
     /// written out, has no error.Canceled: no cancel comes back through it
     /// to be renamed or answered for (#295).
     fn cannotCancel(r: *Rule, callee: Node.Index) Allocator.Error!bool {
-        const t = try r.fileTypes();
+        const t = r.types;
         const fn_decl, _ = t.callee(callee) orelse return false;
         return writtenSet(t, fn_decl) != null;
     }
@@ -377,7 +363,7 @@ const Rule = struct {
         if (tree.nodeTag(callee) != .field_access) return null;
         const receiver, const name = tree.nodeData(callee).node_and_token;
         if (!client_calls.has(tree.tokenSlice(name))) return null;
-        const t = try r.fileTypes();
+        const t = r.types;
         const written = t.typeOf(receiver, 0) orelse return null;
         return if (namesStd(t, types.pointee(tree, written) orelse written, &.{ "std", "http", "Client" }, 0)) callee else null;
     }
@@ -393,15 +379,9 @@ const Rule = struct {
         if (!r.writes_cancel.?) return false;
         const name = calleeName(tree, callee) orelse return false;
         if (std.mem.eql(u8, name, "cancel") or std.mem.eql(u8, name, "await")) return false;
-        const t = try r.fileTypes();
+        const t = r.types;
         const fn_decl, _ = t.callee(callee) orelse return false;
         return holdsCanceled(t, errorSetOf(tree, fn_decl) orelse return false, 0);
-    }
-
-    /// The file's types, made the first time they are asked for.
-    fn fileTypes(r: *Rule) Allocator.Error!Types {
-        if (r.types == null) r.types = try .init(r.arena, r.tree);
-        return r.types.?;
     }
 
     /// Reports the Io call whose error is `taken`, `callee`, whose handler
@@ -410,7 +390,7 @@ const Rule = struct {
     /// error.Canceled (#271).
     fn renamed(r: *Rule, taken: Taken, callee: Node.Index, wait: bool, instead: []const u8) Allocator.Error!void {
         const tree = r.tree;
-        const promise: ?[]const u8 = if (wait) null else promisedSet(try r.fileTypes(), taken.node) orelse return;
+        const promise: ?[]const u8 = if (wait) null else promisedSet(r.types, taken.node) orelse return;
         const word = tree.tokenSlice(taken.at);
         try r.findings.append(r.arena, .{
             .offset = tree.tokenStart(taken.at),
@@ -439,7 +419,7 @@ const Rule = struct {
     /// cancel, and a callback's is its caller's to read.
     fn answered(r: *Rule, taken: Taken, handed: *const std.StringHashMapUnmanaged(void), callee: Node.Index, wait: bool, answer: []const u8) Allocator.Error!void {
         const tree = r.tree;
-        const t = try r.fileTypes();
+        const t = r.types;
         const function = enclosingFn(t, taken.node) orelse return;
         const promise: ?[]const u8 = if (wait) null else writtenSet(t, function) orelse return;
         var buffer: [1]Node.Index = undefined;
@@ -502,7 +482,7 @@ const Rule = struct {
     /// spent.
     fn endsTask(r: *Rule, ref: Node.Index, handed: *const std.StringHashMapUnmanaged(void)) Allocator.Error!bool {
         const tree = r.tree;
-        const t = try r.fileTypes();
+        const t = r.types;
         const call = t.parents[@backingInt(ref)].unwrap() orelse return false;
         var call_buffer: [1]Node.Index = undefined;
         if ((tree.fullCall(&call_buffer, call) orelse return false).ast.fn_expr != ref) return false;
@@ -541,7 +521,7 @@ const Rule = struct {
     /// with `deferred`, one in a `defer`.
     fn holdsWait(r: *Rule, node: Node.Index, deferred: bool) Allocator.Error!bool {
         const tree = r.tree;
-        if (isNested(tree.nodeTag(node))) return false;
+        if (children.isNested(tree.nodeTag(node))) return false;
         if (deferred and tree.nodeTag(node) == .@"defer") return r.holdsWait(node, false);
         if (!deferred) if (ioCallee(tree, node)) |callee| {
             if (isWait(calleeName(tree, callee) orelse "")) return true;
@@ -556,7 +536,7 @@ const Rule = struct {
     /// functions and types are not the task's code.
     fn walk(r: *Rule, node: Node.Index, deferred: bool, looping: bool) Allocator.Error!void {
         const tree = r.tree;
-        if (isNested(tree.nodeTag(node))) return;
+        if (children.isNested(tree.nodeTag(node))) return;
         const in_defer = deferred or switch (tree.nodeTag(node)) {
             .@"defer", .@"errdefer" => true,
             else => false,
@@ -571,7 +551,7 @@ const Rule = struct {
     /// Appends the name of every function `node` calls inside a loop.
     fn loopCalls(r: *Rule, node: Node.Index, looping: bool, out: *std.ArrayList([]const u8)) Allocator.Error!void {
         const tree = r.tree;
-        if (isNested(tree.nodeTag(node))) return;
+        if (children.isNested(tree.nodeTag(node))) return;
         const in_loop = looping or isLoop(tree.nodeTag(node));
         var buffer: [1]Node.Index = undefined;
         if (in_loop) if (tree.fullCall(&buffer, node)) |call| {
@@ -601,7 +581,7 @@ const Rule = struct {
     /// a loop of its own is `walk`'s, as a task's is.
     fn spent(r: *Rule, node: Node.Index, at: Spent) Allocator.Error!void {
         const tree = r.tree;
-        if (isNested(tree.nodeTag(node))) return;
+        if (children.isNested(tree.nodeTag(node))) return;
         var inner = at;
         inner.deferred = at.deferred or switch (tree.nodeTag(node)) {
             .@"defer", .@"errdefer" => true,
@@ -945,7 +925,7 @@ fn brokenLoop(t: Types, node: Node.Index) ?Node.Index {
     var child = node;
     var up = t.parents[@backingInt(node)].unwrap();
     while (up) |parent| : (up = t.parents[@backingInt(parent)].unwrap()) {
-        if (isNested(tree.nodeTag(parent))) return null;
+        if (children.isNested(tree.nodeTag(parent))) return null;
         const body = if (tree.fullWhile(parent)) |loop| loop.ast.then_expr else if (tree.fullFor(parent)) |loop| loop.ast.then_expr else {
             child = parent;
             continue;
@@ -1115,7 +1095,7 @@ fn expectDropped(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;

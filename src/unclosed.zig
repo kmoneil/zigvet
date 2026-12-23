@@ -49,17 +49,16 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
-const children = @import("children.zig");
 const expect = @import("expect.zig");
-const kept = @import("kept.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const types = @import("types.zig");
 
 /// Appends a finding for every file or directory opened into a local and
 /// never closed or handed on. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var parents: []const Node.OptionalIndex = &.{};
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
+    const parents = t.parents;
     for (0..tree.nodes.len) |i| {
         const block: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [2]Node.Index = undefined;
@@ -70,11 +69,9 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
             var call_buffer: [1]Node.Index = undefined;
             const call = tree.fullCall(&call_buffer, opener(tree, init) orelse continue).?;
             if (locksOnOpen(tree, call)) continue;
-            if (parents.len == 0) parents = try types.parentsOf(arena, tree);
             const name = tree.tokenSlice(decl.ast.mut_token + 1);
-            var nodes: std.ArrayList(Node.Index) = .empty;
-            for (statements[at + 1 ..]) |next| try within(arena, tree, next, &nodes);
-            if (try settled(arena, tree, parents, nodes.items, name)) continue;
+            const nodes = t.withinEach(statements[at + 1 ..], .and_defers);
+            if (try settled(arena, t, nodes, name)) continue;
             const method = tree.tokenSlice(tree.nodeData(call.ast.fn_expr).node_and_token[1]);
             const io = ioOf(tree, call);
             try findings.append(arena, .{
@@ -184,18 +181,20 @@ fn locksOnOpen(tree: *const Ast, call: Ast.full.Call) bool {
 /// what a reader, writer, iterator or walker keeps of it.
 const holders = [_][]const u8{ "handle", "file", "dir", "stream", "socket", "reader", "inner" };
 
-/// Whether the handle `name` is closed or handed on anywhere in `nodes`,
+/// Whether the handle `name` is closed or handed on anywhere in `rest`,
 /// the rest of its block, following the locals that come to hold it.
-fn settled(arena: Allocator, tree: *const Ast, parents: []const Node.OptionalIndex, nodes: []const Node.Index, name: []const u8) Allocator.Error!bool {
+fn settled(arena: Allocator, t: types.Types, rest: types.Within, name: []const u8) Allocator.Error!bool {
+    const tree = t.tree;
     const Followed = struct { name: []const u8, kind: Kind };
     var followed: std.ArrayList(Followed) = .empty;
     try followed.append(arena, .{ .name = name, .kind = .handle });
     var next: usize = 0;
     while (next < followed.items.len) : (next += 1) {
         const local = followed.items[next];
-        for (nodes) |node| {
+        var nodes = rest;
+        while (nodes.next()) |node| {
             if (!isNamed(tree, node, local.name)) continue;
-            switch (use(tree, parents, node, local.kind)) {
+            switch (use(tree, t.parents, node, local.kind)) {
                 .lets_go => {},
                 .closed, .handed => return true,
                 .local => |l| {
@@ -301,16 +300,6 @@ fn inLoop(tree: *const Ast, parents: []const Node.OptionalIndex, statement: Node
     return false;
 }
 
-/// Appends `node` and every node under it, `defer`s included, but not what
-/// nested functions and types hold.
-fn within(arena: Allocator, tree: *const Ast, node: Node.Index, out: *std.ArrayList(Node.Index)) Allocator.Error!void {
-    if (kept.isNested(tree.nodeTag(node))) return;
-    try out.append(arena, node);
-    var nodes: std.ArrayList(Node.Index) = .empty;
-    try children.append(arena, tree, node, &nodes);
-    for (nodes.items) |child| try within(arena, tree, child, out);
-}
-
 /// Runs the rule over `source` and compares one line per finding,
 /// `line:col local opener`, with ` looped` for one in a loop, in source
 /// order.
@@ -322,7 +311,7 @@ fn expectUnclosed(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;

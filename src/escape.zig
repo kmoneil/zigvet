@@ -101,8 +101,8 @@ const pointee = types.pointee;
 
 /// Appends a finding for every escape in `tree`. Everything, findings
 /// included, is allocated with `arena`, which must outlive the findings.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    return checkWalking(arena, tree, findings, walked_scope);
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    return checkWalking(arena, t, findings, walked_scope);
 }
 
 /// How many bindings in scope a name is looked for among by walking them.
@@ -112,8 +112,9 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
 const walked_scope = 128;
 
 /// `check`, with a scope walked for a name up to `walked` bindings.
-fn checkWalking(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding), walked: usize) Allocator.Error!void {
-    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .types = try .init(arena, tree), .walked = walked };
+fn checkWalking(arena: Allocator, t: Types, findings: *std.ArrayList(Finding), walked: usize) Allocator.Error!void {
+    const tree = t.tree;
+    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .types = t, .walked = walked };
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         if (tree.nodeTag(node) != .fn_decl) continue;
@@ -3438,7 +3439,7 @@ fn escapesWalking(gpa: Allocator, source: [:0]const u8, walked: usize) ![]u8 {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try checkWalking(arena_state.allocator(), &tree, &findings, walked);
+    try checkWalking(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings, walked);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;
@@ -3740,7 +3741,7 @@ test "the storage hint names the comptime fix in a function with a comptime para
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;
@@ -4301,7 +4302,7 @@ test "an if capture's hint: by pointer when the if is on a place" {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;
@@ -4328,7 +4329,7 @@ test "a loop capture's hint: by pointer when the loop walks memory that outlives
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;
@@ -4390,7 +4391,7 @@ test "each value a local is given is followed once, however many are made from i
     var findings: std.ArrayList(Finding) = .empty;
     // Followed again from each other, five deep, the twelve took 861 MB.
     var bytes: std.testing.FailingAllocator = .init(arena, .{});
-    try check(bytes.allocator(), &tree, &findings);
+    try check(bytes.allocator(), try .init(bytes.allocator(), &tree), &findings);
     try std.testing.expectEqual(0, findings.items.len);
     try std.testing.expect(bytes.allocated_bytes < 4 << 20);
 }

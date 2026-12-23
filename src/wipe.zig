@@ -37,8 +37,8 @@ const types = @import("types.zig");
 
 /// Appends a finding for every `@memset` of a local held by value that
 /// nothing reads after. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var t: ?types.Types = null;
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     for (0..tree.nodes.len) |i| {
         const block: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [2]Node.Index = undefined;
@@ -47,9 +47,8 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
             const deferred = tree.nodeTag(statement) == .@"defer";
             const wiping = if (deferred) tree.nodeData(statement).node else statement;
             const name = wiped(tree, wiping) orelse continue;
-            if (t == null) t = try .init(arena, tree);
-            if (!heldByValue(t.?, statements[0..at], name)) continue;
-            if (inTest(tree, t.?.parents, block)) continue;
+            if (!heldByValue(t, statements[0..at], name)) continue;
+            if (inTest(tree, t.parents, block)) continue;
             if (deferred) {
                 // A defer declared before it runs after it, and may read it.
                 if (names(tree, statements[0..at], name, true)) continue;
@@ -162,7 +161,7 @@ fn expectWipe(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;

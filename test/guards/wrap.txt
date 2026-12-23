@@ -8,8 +8,8 @@ file src/wrap.zig
 +        if (false and !sameTokens(tree, operand, unparen(tree, a)) and !sameTokens(tree, operand, unparen(tree, b))) continue;
 
 == nothing changed between the sum and the test
--        if (changedBetween(tree, t.?.parents, function, sum.add, node, operand, sum.local)) continue;
-+        if (false and changedBetween(tree, t.?.parents, function, sum.add, node, operand, sum.local)) continue;
+-        if (changedBetween(tree, t.parents, function, sum.add, node, operand, sum.local)) continue;
++        if (false and changedBetween(tree, t.parents, function, sum.add, node, operand, sum.local)) continue;
 
 == a loop around the test and not the sum counts whole
 -                if (sum_at >= first and sum_at <= last) continue;

@@ -48,18 +48,19 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
-const children = @import("children.zig");
 const expect = @import("expect.zig");
 const ints = @import("ints.zig");
 const kept = @import("kept.zig");
 const report = @import("report.zig");
+const Types = @import("types.zig").Types;
 const Finding = report.Finding;
 const Use = Finding.Opath.Use;
 
 /// Appends a finding for every directory a block opens without
 /// `.iterate = true` and then uses for what needs it. Everything is
 /// allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     // Most files open no directory: look before reading a node.
     for (std.enums.values(Opener)) |opener| {
         if (std.mem.find(u8, tree.source, @tagName(opener)) != null) break;
@@ -72,8 +73,8 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         for (statements, 0..) |statement, at| {
             const opened = pathOnly(tree, statement) orelse continue;
             // Read once, and only for a file that opens a directory so.
-            if (helpers == null) helpers = try helpersOf(arena, tree);
-            const need = try needIn(arena, tree, statements[at + 1 ..], opened.dir, helpers.?) orelse continue;
+            if (helpers == null) helpers = try helpersOf(arena, t);
+            const need = try needIn(arena, t, statements[at + 1 ..], opened.dir, helpers.?) orelse continue;
             try add(arena, tree, findings, opened, need);
         }
     }
@@ -189,7 +190,8 @@ const Helper = struct {
 /// body lists, syncs or changes it. What such a function hands on in turn
 /// is not followed, and a name two functions of the file have is left
 /// out: a call by it does not say which of them it reaches.
-fn helpersOf(arena: Allocator, tree: *const Ast) Allocator.Error![]const Helper {
+fn helpersOf(arena: Allocator, t: Types) Allocator.Error![]const Helper {
+    const tree = t.tree;
     var named: std.StringHashMapUnmanaged(usize) = .empty;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
@@ -217,7 +219,7 @@ fn helpersOf(arena: Allocator, tree: *const Ast) Allocator.Error![]const Helper 
             const param_name = param.name_token orelse continue;
             const param_type = param.type_expr orelse continue;
             if (!std.mem.endsWith(u8, tree.getNodeSource(param_type), "Dir")) continue;
-            const need = try needIn(arena, tree, &.{body}, .{ .name = tree.tokenSlice(param_name) }, &.{}) orelse continue;
+            const need = try needIn(arena, t, &.{body}, .{ .name = tree.tokenSlice(param_name) }, &.{}) orelse continue;
             try helpers.append(arena, .{
                 .name = tree.tokenSlice(name),
                 .param = index,
@@ -230,11 +232,15 @@ fn helpersOf(arena: Allocator, tree: *const Ast) Allocator.Error![]const Helper 
     return helpers.items;
 }
 
-/// The first of `nodes`, in source order, to need the descriptor of `dir`,
-/// or to hand it to one of `helpers`.
-fn needIn(arena: Allocator, tree: *const Ast, nodes: []const Node.Index, dir: Dir, helpers: []const Helper) Allocator.Error!?Need {
-    var search: Search = .{ .arena = arena, .tree = tree, .dir = dir, .helpers = helpers };
-    for (nodes) |node| if (try search.in(node)) |need| return need;
+/// The first thing in `statements`, in source order, to need the
+/// descriptor of `dir`, or to hand it to one of `helpers`.
+fn needIn(arena: Allocator, t: Types, statements: []const Node.Index, dir: Dir, helpers: []const Helper) Allocator.Error!?Need {
+    var search: Search = .{ .arena = arena, .tree = t.tree, .dir = dir, .helpers = helpers };
+    var nodes = t.withinEach(statements, .everything);
+    while (nodes.next()) |node| {
+        if (try search.in(node)) |need| return need;
+        if (search.reassigned) return null;
+    }
     return null;
 }
 
@@ -250,11 +256,11 @@ const Search = struct {
     /// another directory, opened another way.
     reassigned: bool = false,
 
-    /// What `node` or anything under it needs, up to where the local is
-    /// assigned again.
+    /// What `node`, the next one written, needs itself, with the locals
+    /// it makes from the handle noted and whether it assigns the local
+    /// again.
     fn in(s: *Search, node: Node.Index) Allocator.Error!?Need {
         const tree = s.tree;
-        if (s.reassigned) return null;
         if (tree.nodeTag(node) == .assign) {
             if (kept.rootOf(tree, tree.nodeData(node).node_and_node[0])) |root| {
                 s.reassigned = std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(root)), s.dir.name);
@@ -263,11 +269,7 @@ const Search = struct {
         if (tree.fullVarDecl(node)) |decl| if (decl.ast.init_node.unwrap()) |init| {
             if (s.holdsHandle(init)) try s.files.append(s.arena, tree.tokenSlice(decl.ast.mut_token + 1));
         };
-        if (s.at(node)) |need| return need;
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try children.append(s.arena, tree, node, &nodes);
-        for (nodes.items) |child| if (try s.in(child)) |need| return need;
-        return null;
+        return s.at(node);
     }
 
     /// What the call `node` needs of the directory, if it is a call that
@@ -386,7 +388,7 @@ fn expectOpath(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;
@@ -506,7 +508,7 @@ test "the message and the hint name the use, and the function it is handed to" {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;

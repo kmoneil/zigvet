@@ -66,8 +66,8 @@ const Types = types.Types;
 /// Appends a finding for every sum, product or shift of a constant and a
 /// `@min` call that its narrow type cannot hold. Everything is allocated
 /// with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var t: ?Types = null;
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         switch (tree.nodeTag(node)) {
@@ -75,14 +75,13 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
             else => continue,
         }
         if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@min")) continue;
-        if (t == null) t = try .init(arena, tree);
-        if (atComptime(t.?, node)) continue;
-        const min = Min.of(t.?, node) orelse continue;
-        if (min.overflow(t.?, node)) |past| {
+        if (atComptime(t, node)) continue;
+        const min = Min.of(t, node) orelse continue;
+        if (min.overflow(t, node)) |past| {
             try findings.append(arena, try found(arena, tree, min, past, null));
             continue;
         }
-        try onLocal(arena, t.?, min, findings);
+        try onLocal(arena, t, min, findings);
     }
 }
 
@@ -659,7 +658,7 @@ fn expectCapped(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

@@ -40,8 +40,8 @@ const Types = types.Types;
 
 /// Appends a finding for every narrow counter stepped in a loop it bounds
 /// only by a `.len`. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var t: ?Types = null;
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     var tests: std.ArrayList(Node.Index) = .empty;
     var reported: std.AutoHashMapUnmanaged(usize, void) = .empty;
     for (0..tree.nodes.len) |i| {
@@ -50,7 +50,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         tests.clearRetainingCapacity();
         try conjuncts(arena, tree, loop.ast.cond_expr, &tests);
         for (tests.items) |comparison| {
-            const finding = try counterIn(arena, tree, &t, node, comparison) orelse continue;
+            const finding = try counterIn(arena, t, node, comparison) orelse continue;
             // A loop inside another on the same counter finds the same step.
             if ((try reported.getOrPut(arena, finding.offset)).found_existing) continue;
             try findings.append(arena, finding);
@@ -60,16 +60,15 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
 
 /// The finding for `comparison`, one of the tests in the condition of
 /// `loop`, when it compares a narrow counter with a `.len` and the loop
-/// steps the counter and walks that slice with it. `t` is made the first
-/// time it is needed.
-fn counterIn(arena: Allocator, tree: *const Ast, t: *?Types, loop: Node.Index, comparison: Node.Index) Allocator.Error!?Finding {
+/// steps the counter and walks that slice with it.
+fn counterIn(arena: Allocator, t: Types, loop: Node.Index, comparison: Node.Index) Allocator.Error!?Finding {
+    const tree = t.tree;
     const x, const len = againstLen(tree, comparison) orelse return null;
-    if (t.* == null) t.* = try .init(arena, tree);
-    const declared = ints.declaredType(t.*.?, x, 0) orelse return null;
+    const declared = ints.declaredType(t, x, 0) orelse return null;
     const bits = ints.unsignedBits(tree, declared) orelse return null;
     if (bits >= 32) return null;
     const max = (@as(u64, 1) << @intCast(bits)) - 1;
-    if (arrayLen(t.*.?, len)) return null;
+    if (arrayLen(t, len)) return null;
     if (!walks(tree, loop, x, len)) return null;
     if (boundedIn(tree, loop, x, max)) return null;
     const step = stepIn(tree, tree.fullWhile(loop).?, x) orelse return null;
@@ -266,7 +265,7 @@ fn expectCounters(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;

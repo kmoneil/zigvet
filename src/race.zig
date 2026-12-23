@@ -78,7 +78,8 @@ const Read = struct {
 /// Appends a finding for every by-value null test or capture of a
 /// container-level optional whose payload holds atomics or a lock.
 /// Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     // Most files declare no optional `var`: look before reading a node.
     if (!optionalVarToken(tree)) return;
     const candidates = try optionalVars(arena, tree);
@@ -86,7 +87,6 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
     // Most of those are never asked by value: look by name before working
     // out what holds each node.
     if (!anyRead(tree, candidates)) return;
-    const t: Types = try .init(arena, tree);
     var globals: std.ArrayList(Global) = .empty;
     for (candidates) |decl| {
         if (try heldSync(arena, t, decl)) |g| try globals.append(arena, g);
@@ -352,7 +352,7 @@ fn expectRace(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

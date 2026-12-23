@@ -30,17 +30,16 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
-const children = @import("children.zig");
 const expect = @import("expect.zig");
-const kept = @import("kept.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const types = @import("types.zig");
 
 /// Appends a finding for every lock left held by an error between it and
 /// its unlock. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var parents: []const Node.OptionalIndex = &.{};
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
+    const parents = t.parents;
     for (0..tree.nodes.len) |i| {
         const block: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [2]Node.Index = undefined;
@@ -55,9 +54,8 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
             } else continue;
             const between = statements[at + 1 .. end];
             if (deferUnlocks(tree, between, holder, unlock_name)) continue;
-            if (parents.len == 0) parents = try types.parentsOf(arena, tree);
             if (inTest(tree, parents, statement)) continue;
-            const point = try failure(arena, tree, parents, between, holder, unlock_name) orelse continue;
+            const point = failure(t, between, holder, unlock_name) orelse continue;
             try findings.append(arena, .{
                 .offset = tree.tokenStart(tree.firstToken(statement)),
                 .hint = try arena.print("unlock it in a `defer` right after taking it (`defer {s}.{s}(...);`), so a failure cannot leave it held", .{ holder, unlock_name }),
@@ -116,18 +114,18 @@ fn deferUnlocks(tree: *const Ast, statements: []const Node.Index, holder: []cons
 /// The first error exit in `statements`, on a path that does not unlock
 /// `holder` first: a `try`, a `return error.X`, or a `return` of what a
 /// capture caught.
-fn failure(arena: Allocator, tree: *const Ast, parents: []const Node.OptionalIndex, statements: []const Node.Index, holder: []const u8, method: []const u8) Allocator.Error!?Node.Index {
+fn failure(t: types.Types, statements: []const Node.Index, holder: []const u8, method: []const u8) ?Node.Index {
+    const tree = t.tree;
     for (statements) |statement| {
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try within(arena, tree, statement, &nodes);
+        var nodes = t.within(statement, .no_defers);
         var first: ?Node.Index = null;
-        for (nodes.items) |node| {
+        while (nodes.next()) |node| {
             const fails = switch (tree.nodeTag(node)) {
                 .@"try" => true,
-                .@"return" => returnsError(tree, parents, node),
+                .@"return" => returnsError(tree, t.parents, node),
                 else => false,
             };
-            if (!fails or unlockedBefore(tree, parents, node, statement, holder, method)) continue;
+            if (!fails or unlockedBefore(tree, t.parents, node, statement, holder, method)) continue;
             if (first == null or tree.nodeMainToken(node) < tree.nodeMainToken(first.?)) first = node;
         }
         if (first) |point| return point;
@@ -216,20 +214,6 @@ pub fn what(tree: *const Ast, point: Node.Index) []const u8 {
     return tree.getNodeSource(operand);
 }
 
-/// Appends `node` and every node under it, but not what nested functions
-/// and types hold, or what a `defer` or `errdefer` runs.
-pub fn within(arena: Allocator, tree: *const Ast, node: Node.Index, out: *std.ArrayList(Node.Index)) Allocator.Error!void {
-    if (kept.isNested(tree.nodeTag(node))) return;
-    switch (tree.nodeTag(node)) {
-        .@"defer", .@"errdefer" => return,
-        else => {},
-    }
-    try out.append(arena, node);
-    var nodes: std.ArrayList(Node.Index) = .empty;
-    try children.append(arena, tree, node, &nodes);
-    for (nodes.items) |child| try within(arena, tree, child, out);
-}
-
 /// Runs the rule over `source` and compares one line per finding,
 /// `line:col lock <- what fails`, in source order.
 fn expectUnlock(source: [:0]const u8, expected: []const u8) !void {
@@ -240,7 +224,7 @@ fn expectUnlock(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;

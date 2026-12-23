@@ -79,7 +79,6 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
-const children = @import("children.zig");
 const expect = @import("expect.zig");
 const refill = @import("refill.zig");
 const report = @import("report.zig");
@@ -91,8 +90,9 @@ const unlock = @import("unlock.zig");
 /// Appends a finding for every errdefer that frees what its function has
 /// stored where the caller keeps it before something fails. Everything is
 /// allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings };
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
+    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .types = t };
     for (tree.nodes.items(.tag), 0..) |tag, i| {
         if (tag != .@"errdefer") continue;
         const node: Node.Index = @fromBackingInt(@intCast(i));
@@ -151,8 +151,7 @@ const Rule = struct {
     arena: Allocator,
     tree: *const Ast,
     findings: *std.ArrayList(Finding),
-    /// Every node's parent, made at the first errdefer that frees a name.
-    parents: []const Node.OptionalIndex = &.{},
+    types: types.Types,
 
     /// The field of a local that an errdefer's `deferred` frees, when it
     /// frees no name (#429): `it.name` of `errdefer gpa.free(it.name);`
@@ -167,9 +166,7 @@ const Rule = struct {
             _, const operand = refill.releaseCall(tree, statement) orelse continue;
             if (tree.nodeTag(operand) != .field_access) continue;
             const root = fieldRoot(tree, operand) orelse continue;
-            if (r.parents.len == 0) r.parents = try types.parentsOf(r.arena, tree);
-            const t: types.Types = .{ .tree = tree, .parents = r.parents };
-            if (t.localInit(root) == null) continue;
+            if (r.types.localInit(root) == null) continue;
             return .{ .root = tree.tokenSlice(tree.nodeMainToken(root)), .place = tree.getNodeSource(operand) };
         }
         return null;
@@ -181,20 +178,18 @@ const Rule = struct {
     fn errdeferred(r: *Rule, errdefer_node: Node.Index, freed: Freed) Allocator.Error!bool {
         const name = freed.root;
         const tree = r.tree;
-        if (r.parents.len == 0) r.parents = try types.parentsOf(r.arena, tree);
-        const block = r.parents[@backingInt(errdefer_node)].unwrap() orelse return false;
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try r.within(block, &nodes);
-        for (nodes.items) |node| {
+        const block = r.types.parents[@backingInt(errdefer_node)].unwrap() orelse return false;
+        var nodes = r.types.within(block, .no_defers);
+        while (nodes.next()) |node| {
             // A store before the errdefer may be of another binding of the
             // name, a capture of a loop that ended before it was declared.
             if (tree.nodeMainToken(node) < tree.nodeMainToken(errdefer_node)) continue;
             const store = r.storeOf(node, freed) orelse continue;
-            if (!callersKeep(tree, r.parents, store.holder)) continue;
-            if (try r.initializes(errdefer_node, store.holder)) continue;
+            if (!callersKeep(tree, r.types.parents, store.holder)) continue;
+            if (r.initializes(errdefer_node, store.holder)) continue;
             const holder = tree.getNodeSource(store.holder);
-            const point = try r.failsAfter(store.node, block, tree.nodeMainToken(errdefer_node), freed) orelse continue;
-            if (try r.undone(errdefer_node, store.node, name, holder, point)) continue;
+            const point = r.failsAfter(store.node, block, tree.nodeMainToken(errdefer_node), freed) orelse continue;
+            if (r.undone(errdefer_node, store.node, name, holder, point)) continue;
             try r.findings.append(r.arena, .{
                 .offset = tree.tokenStart(tree.nodeMainToken(errdefer_node)),
                 .hint = hint,
@@ -216,18 +211,17 @@ const Rule = struct {
     /// Whether it reported.
     fn unwrapped(r: *Rule, errdefer_node: Node.Index, operand: Node.Index) Allocator.Error!bool {
         const tree = r.tree;
-        if (r.parents.len == 0) r.parents = try types.parentsOf(r.arena, tree);
         const optional = r.optionalOf(operand) orelse return false;
-        if (!callersKeep(tree, r.parents, optional) or !torn.freedByDeinit(tree, optional)) return false;
+        if (!callersKeep(tree, r.types.parents, optional) or !torn.freedByDeinit(tree, optional)) return false;
         const holder = tree.getNodeSource(optional);
         const armed = tree.nodeMainToken(errdefer_node);
-        const body = r.bodyOf(errdefer_node) orelse return false;
-        if (!try r.assigned(body, holder, armed)) return false;
-        if (try r.assigned(tree.nodeData(errdefer_node).node, holder, null)) return false;
-        if (try r.initializes(errdefer_node, optional)) return false;
-        const block = r.parents[@backingInt(errdefer_node)].unwrap() orelse return false;
-        const point = try r.failsAfter(errdefer_node, block, armed, null) orelse return false;
-        if (try r.undone(errdefer_node, errdefer_node, "", holder, point)) return false;
+        const body = r.types.bodyAround(errdefer_node) orelse return false;
+        if (!r.assigned(body, holder, armed)) return false;
+        if (r.assigned(tree.nodeData(errdefer_node).node, holder, null)) return false;
+        if (r.initializes(errdefer_node, optional)) return false;
+        const block = r.types.parents[@backingInt(errdefer_node)].unwrap() orelse return false;
+        const point = r.failsAfter(errdefer_node, block, armed, null) orelse return false;
+        if (r.undone(errdefer_node, errdefer_node, "", holder, point)) return false;
         try r.findings.append(r.arena, .{
             .offset = tree.tokenStart(armed),
             .hint = try r.arena.print("set it back in the same errdefer (`{s} = null;`), so a failure leaves it unset", .{holder}),
@@ -255,34 +249,18 @@ const Rule = struct {
             .identifier => {
                 if (through_local) return null;
                 through_local = true;
-                const t: types.Types = .{ .tree = tree, .parents = r.parents };
-                n = pointerFrom(tree, t.localInit(n) orelse return null) orelse return null;
+                n = pointerFrom(tree, r.types.localInit(n) orelse return null) orelse return null;
             },
             else => return null,
         };
     }
 
-    /// The body of the function or test around `node`.
-    fn bodyOf(r: *Rule, node: Node.Index) ?Node.Index {
-        const tree = r.tree;
-        var up = r.parents[@backingInt(node)].unwrap();
-        while (up) |parent| : (up = r.parents[@backingInt(parent)].unwrap()) {
-            switch (tree.nodeTag(parent)) {
-                .fn_decl => return tree.nodeData(parent).node_and_node[1],
-                .test_decl => return tree.nodeData(parent).opt_token_and_node[1],
-                else => {},
-            }
-        }
-        return null;
-    }
-
     /// Whether `node` holds an assignment to `place`, as written, before
     /// token `before` when there is one.
-    fn assigned(r: *Rule, node: Node.Index, place: []const u8, before: ?Ast.TokenIndex) Allocator.Error!bool {
+    fn assigned(r: *Rule, node: Node.Index, place: []const u8, before: ?Ast.TokenIndex) bool {
         const tree = r.tree;
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try r.within(node, &nodes);
-        for (nodes.items) |n| {
+        var nodes = r.types.within(node, .no_defers);
+        while (nodes.next()) |n| {
             if (tree.nodeTag(n) != .assign) continue;
             if (before) |token| if (tree.nodeMainToken(n) >= token) continue;
             if (std.mem.eql(u8, tree.getNodeSource(tree.nodeData(n).node_and_node[0]), place)) return true;
@@ -316,11 +294,11 @@ const Rule = struct {
     /// through: it is named `init...`, or writes it whole
     /// (`self.* = .{ ... }`). Its caller holds nothing of it until it
     /// returns, and the errdefers are what free it when it fails.
-    fn initializes(r: *Rule, node: Node.Index, holder: Node.Index) Allocator.Error!bool {
+    fn initializes(r: *Rule, node: Node.Index, holder: Node.Index) bool {
         const tree = r.tree;
         const root = tree.tokenSlice(tree.nodeMainToken(rootOf(tree, holder).?));
         var function = node;
-        while (r.parents[@backingInt(function)].unwrap()) |parent| {
+        while (r.types.parents[@backingInt(function)].unwrap()) |parent| {
             function = parent;
             if (tree.nodeTag(function) == .fn_decl or tree.nodeTag(function) == .test_decl) break;
         }
@@ -336,9 +314,8 @@ const Rule = struct {
             const proto = tree.fullFnProto(&buffer, tree.nodeData(function).node_and_node[0]).?;
             if (proto.name_token) |token| if (std.mem.startsWith(u8, tree.tokenSlice(token), "init")) return true;
         }
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try r.within(body, &nodes);
-        for (nodes.items) |n| {
+        var nodes = r.types.within(body, .no_defers);
+        while (nodes.next()) |n| {
             if (tree.nodeTag(n) != .assign) continue;
             const lhs = tree.nodeData(n).node_and_node[0];
             if (tree.nodeTag(lhs) == .deref and isName(tree, tree.nodeData(lhs).node, root)) return true;
@@ -350,13 +327,13 @@ const Rule = struct {
     /// fail with the errdefer at `armed` armed, before `block`, the
     /// errdefer's, ends. Null if the path leaves first, or a statement on
     /// it assigns what is freed anew, leaving the errdefer to free that.
-    fn failsAfter(r: *Rule, store: Node.Index, block: Node.Index, armed: Ast.TokenIndex, name: ?Freed) Allocator.Error!?Node.Index {
+    fn failsAfter(r: *Rule, store: Node.Index, block: Node.Index, armed: Ast.TokenIndex, name: ?Freed) ?Node.Index {
         const tree = r.tree;
         var child = store;
-        var up = r.parents[@backingInt(store)].unwrap();
+        var up = r.types.parents[@backingInt(store)].unwrap();
         while (up) |parent| : ({
             child = parent;
-            up = r.parents[@backingInt(parent)].unwrap();
+            up = r.types.parents[@backingInt(parent)].unwrap();
         }) {
             switch (tree.nodeTag(parent)) {
                 .fn_decl, .test_decl => return null,
@@ -369,7 +346,7 @@ const Rule = struct {
                 if (name) |freed| {
                     if (tree.nodeTag(statement) == .assign and names(tree, tree.nodeData(statement).node_and_node[0], freed)) return null;
                 }
-                if (try r.failing(statement, armed)) |point| return point;
+                if (r.failing(statement, armed)) |point| return point;
                 switch (tree.nodeTag(statement)) {
                     .@"return", .@"break", .@"continue" => return null,
                     else => {},
@@ -385,24 +362,19 @@ const Rule = struct {
     /// names `holder` (`errdefer _ = self.names.pop();`,
     /// `defer self.pending = null;`), or one after the store that hands
     /// `name` to a call that does not free it (`errdefer self.disown(conn);`).
-    fn undone(r: *Rule, errdefer_node: Node.Index, store: Node.Index, name: []const u8, holder: []const u8, point: Node.Index) Allocator.Error!bool {
+    fn undone(r: *Rule, errdefer_node: Node.Index, store: Node.Index, name: []const u8, holder: []const u8, point: Node.Index) bool {
         const tree = r.tree;
-        var function = errdefer_node;
-        while (r.parents[@backingInt(function)].unwrap()) |parent| {
-            function = parent;
-            if (tree.nodeTag(function) == .fn_decl or tree.nodeTag(function) == .test_decl) break;
-        }
-        var errdefers: std.ArrayList(Node.Index) = .empty;
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try children.append(r.arena, tree, function, &nodes);
-        for (nodes.items) |child| try r.errdefersIn(child, &errdefers);
-        for (errdefers.items) |node| {
+        var nodes = r.types.within(r.types.bodyAround(errdefer_node) orelse .root, .and_defers);
+        while (nodes.next()) |node| {
+            switch (tree.nodeTag(node)) {
+                .@"defer", .@"errdefer" => nodes.skip(node),
+                else => continue,
+            }
             if (node == errdefer_node or tree.nodeMainToken(node) > tree.nodeMainToken(point)) continue;
             if (std.mem.find(u8, tree.getNodeSource(node), holder) != null) return true;
             if (tree.nodeMainToken(node) < tree.nodeMainToken(store)) continue;
-            var deferred: std.ArrayList(Node.Index) = .empty;
-            try r.withinAll(tree.nodeData(node).node, &deferred);
-            for (deferred.items) |d| {
+            var deferred = r.types.within(tree.nodeData(node).node, .and_defers);
+            while (deferred.next()) |d| {
                 var buffer: [1]Node.Index = undefined;
                 const call = tree.fullCall(&buffer, d) orelse continue;
                 if (refill.releaseCall(tree, d) != null) continue;
@@ -415,16 +387,15 @@ const Rule = struct {
     /// The first node of `statement`, after token `armed`, that makes the
     /// function fail: a `try`, a `return error.X`, or a `return` of what a
     /// capture around it caught.
-    fn failing(r: *Rule, statement: Node.Index, armed: Ast.TokenIndex) Allocator.Error!?Node.Index {
+    fn failing(r: *Rule, statement: Node.Index, armed: Ast.TokenIndex) ?Node.Index {
         const tree = r.tree;
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try r.within(statement, &nodes);
+        var nodes = r.types.within(statement, .no_defers);
         var first: ?Node.Index = null;
-        for (nodes.items) |node| {
+        while (nodes.next()) |node| {
             if (tree.nodeMainToken(node) <= armed) continue;
             const fails = switch (tree.nodeTag(node)) {
                 .@"try" => true,
-                .@"return" => unlock.returnsError(r.tree, r.parents, node) or r.returnedCall(node) != null,
+                .@"return" => unlock.returnsError(r.tree, r.types.parents, node) or r.returnedCall(node) != null,
                 else => false,
             };
             if (!fails) continue;
@@ -443,8 +414,7 @@ const Rule = struct {
         while (tree.nodeTag(value) == .grouped_expression) value = tree.nodeData(value).node_and_token[0];
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, value) orelse return null;
-        const t: types.Types = .{ .tree = tree, .parents = r.parents };
-        if (t.callee(call.ast.fn_expr)) |found| return if (types.canFail(tree, found[0])) call else null;
+        if (r.types.callee(call.ast.fn_expr)) |found| return if (types.canFail(tree, found[0])) call else null;
         if (tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
         const method = tree.tokenSlice(tree.nodeData(call.ast.fn_expr).node_and_token[1]);
         return if (allocating.has(method)) call else null;
@@ -464,75 +434,20 @@ const Rule = struct {
         const failing_expr = if (tree.fullCall(&buffer, operand)) |call| call.ast.fn_expr else operand;
         return r.arena.print("{s} fails", .{tree.getNodeSource(failing_expr)});
     }
-
-    /// Appends `node` and every node under it, but not what nested
-    /// functions and types hold, or what a `defer` or `errdefer` runs.
-    fn within(r: *Rule, node: Node.Index, out: *std.ArrayList(Node.Index)) Allocator.Error!void {
-        if (isNested(r.tree.nodeTag(node))) return;
-        switch (r.tree.nodeTag(node)) {
-            .@"defer", .@"errdefer" => return,
-            else => {},
-        }
-        try out.append(r.arena, node);
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try children.append(r.arena, r.tree, node, &nodes);
-        for (nodes.items) |child| try r.within(child, out);
-    }
-
-    /// Appends `node` and every node under it, but not what nested
-    /// functions and types hold.
-    fn withinAll(r: *Rule, node: Node.Index, out: *std.ArrayList(Node.Index)) Allocator.Error!void {
-        if (isNested(r.tree.nodeTag(node))) return;
-        try out.append(r.arena, node);
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try children.append(r.arena, r.tree, node, &nodes);
-        for (nodes.items) |child| try r.withinAll(child, out);
-    }
-
-    /// Appends every `defer` and `errdefer` in `node`, but not in nested
-    /// functions and types.
-    fn errdefersIn(r: *Rule, node: Node.Index, out: *std.ArrayList(Node.Index)) Allocator.Error!void {
-        if (isNested(r.tree.nodeTag(node))) return;
-        if (r.tree.nodeTag(node) == .@"errdefer" or r.tree.nodeTag(node) == .@"defer") return out.append(r.arena, node);
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try children.append(r.arena, r.tree, node, &nodes);
-        for (nodes.items) |child| try r.errdefersIn(child, out);
-    }
 };
-
-pub fn isNested(tag: Node.Tag) bool {
-    return switch (tag) {
-        .fn_decl,
-        .container_decl,
-        .container_decl_trailing,
-        .container_decl_two,
-        .container_decl_two_trailing,
-        .container_decl_arg,
-        .container_decl_arg_trailing,
-        .tagged_union,
-        .tagged_union_trailing,
-        .tagged_union_two,
-        .tagged_union_two_trailing,
-        .tagged_union_enum_tag,
-        .tagged_union_enum_tag_trailing,
-        => true,
-        else => false,
-    };
-}
 
 /// The first node of `statement`, after token `armed`, that makes the
 /// function fail, as kept reads one: a `try`, a `return error.X`, a
 /// `return` of what a capture caught, or of a call that can fail.
-/// `parents` gives every node's parent.
-pub fn failure(arena: Allocator, tree: *const Ast, parents: []const Node.OptionalIndex, statement: Node.Index, armed: Ast.TokenIndex) Allocator.Error!?Node.Index {
-    var r: Rule = .{ .arena = arena, .tree = tree, .findings = undefined, .parents = parents };
+pub fn failure(t: types.Types, statement: Node.Index, armed: Ast.TokenIndex) ?Node.Index {
+    var r: Rule = .{ .arena = undefined, .tree = t.tree, .findings = undefined, .types = t };
     return r.failing(statement, armed);
 }
 
 /// What fails at `point`, which `failure` found, as a message says it:
 /// `gpa.alloc fails`, or `it returns error.Busy`.
-pub fn failureText(arena: Allocator, tree: *const Ast, parents: []const Node.OptionalIndex, point: Node.Index) Allocator.Error![]const u8 {
-    var r: Rule = .{ .arena = arena, .tree = tree, .findings = undefined, .parents = parents };
+pub fn failureText(arena: Allocator, t: types.Types, point: Node.Index) Allocator.Error![]const u8 {
+    var r: Rule = .{ .arena = arena, .tree = t.tree, .findings = undefined, .types = t };
     return r.what(point);
 }
 
@@ -704,7 +619,7 @@ fn expectKept(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;

@@ -81,7 +81,6 @@ const children = @import("children.zig");
 const escape = @import("escape.zig");
 const expect = @import("expect.zig");
 const grow = @import("grow.zig");
-const kept = @import("kept.zig");
 const refill = @import("refill.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
@@ -90,18 +89,17 @@ const types = @import("types.zig");
 /// Appends a finding for every `return` of what a `defer` before it in its
 /// block frees, and for every reset of an arena in a loop over its memory.
 /// Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    // What the file shows of its types, made the first time a method's
-    // result, or a reset, is asked about.
-    var file_types: ?types.Types = null;
-    try checkReturns(arena, tree, &file_types, findings);
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
+    try checkReturns(arena, t, findings);
     // Most files reset nothing: look before reading a node.
-    if (std.mem.find(u8, tree.source, ".reset(") != null) try checkResets(arena, tree, &file_types, findings);
+    if (std.mem.find(u8, tree.source, ".reset(") != null) try checkResets(arena, t, findings);
 }
 
 /// Appends a finding for every `return` of what a `defer` before it in its
 /// block frees.
-fn checkReturns(arena: Allocator, tree: *const Ast, file_types: *?types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+fn checkReturns(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     for (0..tree.nodes.len) |i| {
         const block: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [2]Node.Index = undefined;
@@ -118,22 +116,23 @@ fn checkReturns(arena: Allocator, tree: *const Ast, file_types: *?types.Types, f
             const call, const operand = refill.releaseCall(tree, deferred) orelse continue;
             if (!isPlace(tree, operand)) continue;
             const name = tree.getNodeSource(operand);
-            var nodes: std.ArrayList(Node.Index) = .empty;
-            for (statements[at + 1 ..]) |next| try within(arena, tree, next, &nodes);
+            const nodes = t.withinEach(statements[at + 1 ..], .no_defers);
             // A `return` after `x` is given something else frees that, not
             // what it returns.
             var until: Ast.TokenIndex = std.math.maxInt(Ast.TokenIndex);
-            for (nodes.items) |node| {
+            var assigns = nodes;
+            while (assigns.next()) |node| {
                 if (tree.nodeTag(node) != .assign) continue;
                 if (!overlaps(tree.getNodeSource(tree.nodeData(node).node_and_node[0]), name)) continue;
                 until = @min(until, tree.nodeMainToken(node));
             }
-            for (nodes.items) |node| {
+            var returns = nodes;
+            while (returns.next()) |node| {
                 if (tree.nodeTag(node) != .@"return") continue;
                 if (tree.nodeMainToken(node) > until) continue;
                 const value = tree.nodeData(node).opt_node.unwrap() orelse continue;
                 var views: std.ArrayList(View) = .empty;
-                const scope: Scope = .{ .nodes = nodes.items, .at = tree.nodeMainToken(node), .types = file_types };
+                const scope: Scope = .{ .nodes = nodes, .at = tree.nodeMainToken(node), .types = t };
                 try viewsOf(arena, tree, value, name, scope, "", &views);
                 for (views.items) |view| try findings.append(arena, try findingOf(arena, tree, view, name, call, operand));
             }
@@ -143,12 +142,12 @@ fn checkReturns(arena: Allocator, tree: *const Ast, file_types: *?types.Types, f
 
 /// Appends a finding for every `x.reset(mode)` in the body of a loop that
 /// walks memory allocated from `x` (#356).
-fn checkResets(arena: Allocator, tree: *const Ast, file_types: *?types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+fn checkResets(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     for (0..tree.nodes.len) |i| {
         const call: Node.Index = @fromBackingInt(@intCast(i));
         const place = resetOf(tree, call) orelse continue;
-        if (file_types.* == null) file_types.* = try .init(arena, tree);
-        const resets: Resets = .{ .tree = tree, .t = file_types.*.?, .place = tree.getNodeSource(place) };
+        const resets: Resets = .{ .tree = tree, .t = t, .place = tree.getNodeSource(place) };
         const operand = resets.walked(call) orelse continue;
         const at = report.location(tree.source, tree.tokenStart(tree.firstToken(operand)));
         try findings.append(arena, .{
@@ -193,7 +192,7 @@ const Resets = struct {
             child = parent;
             up = r.t.parents[@backingInt(parent)].unwrap();
         }) {
-            if (kept.isNested(tree.nodeTag(parent))) return null;
+            if (children.isNested(tree.nodeTag(parent))) return null;
             switch (tree.nodeTag(parent)) {
                 // An `errdefer` runs as the function leaves.
                 .test_decl, .@"errdefer" => return null,
@@ -362,8 +361,8 @@ const View = struct { node: Node.Index, through: []const u8, owner: []const u8 =
 
 /// Where a name a `return` gives is looked up: the nodes after the
 /// `defer`, and the `return`'s token, which its `const` comes before; and
-/// the file's types, made when first needed.
-const Scope = struct { nodes: []const Node.Index, at: Ast.TokenIndex, types: *?types.Types };
+/// the file's types.
+const Scope = struct { nodes: types.Within, at: Ast.TokenIndex, types: types.Types };
 
 /// The finding for `view`, returned while `call` frees `operand`, which is
 /// `name` as written.
@@ -436,7 +435,8 @@ fn viewsOf(arena: Allocator, tree: *const Ast, value: Node.Index, name: []const 
 /// a field of it before the `return`.
 fn localViews(arena: Allocator, tree: *const Ast, local: []const u8, name: []const u8, scope: Scope, out: *std.ArrayList(View)) Allocator.Error!void {
     if (lastConst(tree, scope.nodes, local, 0, scope.at)) |init| try viewsOf(arena, tree, init, name, scope, local, out);
-    for (scope.nodes) |node| {
+    var nodes = scope.nodes;
+    while (nodes.next()) |node| {
         if (tree.nodeTag(node) != .assign or tree.nodeMainToken(node) > scope.at) continue;
         const target, const stored = tree.nodeData(node).node_and_node;
         if (tree.nodeTag(target) != .field_access) continue;
@@ -461,15 +461,14 @@ fn ownedResult(arena: Allocator, tree: *const Ast, scope: Scope, node: Node.Inde
     if (tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
     const receiver, const method_token = tree.nodeData(call.ast.fn_expr).node_and_token;
     if (!isName(tree, receiver, name)) return null;
-    if (scope.types.* == null) scope.types.* = try .init(arena, tree);
-    const t = scope.types.*.?;
+    const t = scope.types;
     const fn_decl, const by_method = t.callee(call.ast.fn_expr) orelse return null;
     if (by_method != 1) return null;
     const method = tree.tokenSlice(method_token);
     if (try grow.docComment(arena, tree, fn_decl)) |doc| {
         if (ownedDoc(doc)) return try arena.print("`{s}`'s doc comment ties to `{s}`", .{ method, name });
     }
-    const field = try arenaField(arena, tree, t, fn_decl) orelse return null;
+    const field = arenaField(t, fn_decl) orelse return null;
     return try arena.print("`{s}` allocates from `{s}.{s}`", .{ method, name, field });
 }
 
@@ -489,16 +488,16 @@ fn ownedDoc(doc: []const u8) bool {
 /// from: an allocator it makes of the field (`c.arena.allocator().dupe(u8,
 /// s)`), when the type's own `deinit` releases that field
 /// (`c.arena.deinit()`).
-fn arenaField(arena: Allocator, tree: *const Ast, t: types.Types, fn_decl: Node.Index) Allocator.Error!?[]const u8 {
+fn arenaField(t: types.Types, fn_decl: Node.Index) ?[]const u8 {
+    const tree = t.tree;
     var buffer: [1]Node.Index = undefined;
     const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
     var params = proto.iterate(tree);
     const self = tree.tokenSlice((params.next() orelse return null).name_token orelse return null);
     const container = t.enclosingContainer(fn_decl) orelse return null;
     const deinit = types.memberFn(tree, container, "deinit") orelse return null;
-    var nodes: std.ArrayList(Node.Index) = .empty;
-    try within(arena, tree, tree.nodeData(fn_decl).node_and_node[1], &nodes);
-    for (nodes.items) |node| {
+    var nodes = t.within(tree.nodeData(fn_decl).node_and_node[1], .no_defers);
+    while (nodes.next()) |node| {
         if (tree.nodeTag(node) != .@"return") continue;
         var value = tree.nodeData(node).opt_node.unwrap() orelse continue;
         if (tree.nodeTag(value) == .@"try") value = tree.nodeData(value).node;
@@ -610,12 +609,13 @@ pub fn constInFn(tree: *const Ast, node: Node.Index, name: []const u8) ?Node.Ind
 
 /// The value of the last `const name` declared between the tokens `from`
 /// and `to`, among `nodes`, or among every node in the file when null.
-fn lastConst(tree: *const Ast, nodes: ?[]const Node.Index, name: []const u8, from: Ast.TokenIndex, to: Ast.TokenIndex) ?Node.Index {
+fn lastConst(tree: *const Ast, nodes: ?types.Within, name: []const u8, from: Ast.TokenIndex, to: Ast.TokenIndex) ?Node.Index {
     var found: ?Node.Index = null;
     var found_at = from;
-    const count = if (nodes) |list| list.len else tree.nodes.len;
-    for (0..count) |i| {
-        const node: Node.Index = if (nodes) |list| list[i] else @fromBackingInt(@intCast(i));
+    var among = nodes;
+    var i: u32 = 0;
+    while (true) : (i += 1) {
+        const node = if (among) |*within| within.next() orelse break else if (i < tree.nodes.len) @as(Node.Index, @fromBackingInt(i)) else break;
         const decl = tree.fullVarDecl(node) orelse continue;
         const at = decl.ast.mut_token;
         if (at <= found_at or at >= to) continue;
@@ -699,20 +699,6 @@ fn overlaps(target: []const u8, place: []const u8) bool {
     return long.len == short.len or long[short.len] == '.' or long[short.len] == '[';
 }
 
-/// Appends `node` and every node under it, but not what nested functions
-/// and types hold, or what a `defer` or `errdefer` runs.
-fn within(arena: Allocator, tree: *const Ast, node: Node.Index, out: *std.ArrayList(Node.Index)) Allocator.Error!void {
-    if (kept.isNested(tree.nodeTag(node))) return;
-    switch (tree.nodeTag(node)) {
-        .@"defer", .@"errdefer" => return,
-        else => {},
-    }
-    try out.append(arena, node);
-    var nodes: std.ArrayList(Node.Index) = .empty;
-    try children.append(arena, tree, node, &nodes);
-    for (nodes.items) |child| try within(arena, tree, child, out);
-}
-
 /// Runs the rule over `source` and compares one line per finding,
 /// `line:col returned <- release`, then `(errdefer)` for the hint that
 /// says only to make the defer one, in source order. `as name` follows
@@ -725,7 +711,7 @@ fn expectFreed(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;

@@ -93,8 +93,9 @@ const unlock = @import("unlock.zig");
 
 /// Appends a finding for every local left unreleased by an error between
 /// it and its release by hand. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var rule: Rule = .{ .arena = arena, .tree = tree };
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
+    var rule: Rule = .{ .arena = arena, .tree = tree, .types = t };
     for (0..tree.nodes.len) |i| {
         const block: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [2]Node.Index = undefined;
@@ -106,11 +107,11 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
             rule.paired = made.release;
             const release = try rule.released(statements, at, name) orelse continue;
             const point = try rule.leakedAt(statements[at + 1 .. release.at + 1], name, made.empty, release) orelse continue;
-            if (unlock.inTest(tree, try rule.parentsOf(), statement)) continue;
+            if (unlock.inTest(tree, t.parents, statement)) continue;
             const release_source = tree.getNodeSource(release.call);
             try findings.append(arena, .{
                 .offset = tree.tokenStart(tree.firstToken(point)),
-                .hint = try hintFor(arena, tree, statements[at + 1 ..], name, release),
+                .hint = try hintFor(arena, t, statements[at + 1 ..], name, release),
                 .detail = .{ .leak = .{
                     .local = name,
                     .release = if (release.deferred) |keyword| try arena.print("{s} {s}", .{ keyword, release_source }) else release_source,
@@ -125,12 +126,13 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
 /// `later` the statements after it is made: move a `defer` or `errdefer`
 /// written too late up, or release it in a `defer` written right after it
 /// is made, an `errdefer` when the function hands it out or stores it.
-fn hintFor(arena: Allocator, tree: *const Ast, later: []const Node.Index, name: []const u8, release: Release) Allocator.Error![]const u8 {
+fn hintFor(arena: Allocator, t: types.Types, later: []const Node.Index, name: []const u8, release: Release) Allocator.Error![]const u8 {
+    const tree = t.tree;
     const release_source = tree.getNodeSource(release.call);
     if (release.deferred) |keyword| {
         return arena.print("move the `{s}` up to right after it is made (`{s} {s};`), so a failure cannot skip it", .{ keyword, keyword, release_source });
     }
-    if (try handedOut(arena, tree, later, name) or try storedIn(arena, tree, later, name)) {
+    if (handedOut(t, later, name) or storedIn(t, later, name)) {
         return arena.print("release it in an `errdefer` right after it is made (`errdefer {s};`), so a failure cannot skip it", .{release_source});
     }
     return arena.print("release it in a `defer` right after it is made (`defer {s};`, in place of the {s} below), so a failure cannot skip it", .{ release_source, if (release.branched) "ones" else "one" });
@@ -217,7 +219,7 @@ fn isType(tree: *const Ast, node: Node.Index) bool {
 const Rule = struct {
     arena: Allocator,
     tree: *const Ast,
-    parents: []const Node.OptionalIndex = &.{},
+    types: types.Types,
     /// The names the file declares at its top level, which a call through
     /// is a call through a namespace (`posix.close(fd)`), and `std`.
     namespaces: ?std.StringHashMapUnmanaged(void) = null,
@@ -225,11 +227,6 @@ const Rule = struct {
     /// what `create` made is released by `destroy`, not by its `deinit`,
     /// which releases what its `init` made.
     paired: ?[]const u8 = null,
-
-    fn parentsOf(r: *Rule) Allocator.Error![]const Node.OptionalIndex {
-        if (r.parents.len == 0) r.parents = try types.parentsOf(r.arena, r.tree);
-        return r.parents;
-    }
 
     /// Where the local `name`, made by `statements[at]`, is released by
     /// hand: a later statement that releases it, or one each branch of
@@ -240,15 +237,20 @@ const Rule = struct {
     /// function's own until then.
     fn released(r: *Rule, statements: []const Node.Index, at: usize, name: []const u8) Allocator.Error!?Release {
         const later = statements[at + 1 ..];
-        for (later, at + 1..) |statement, k| {
-            if (try r.releaseIn(statement, name)) |call| return .{ .at = k, .call = call, .branched = false };
-            if (try r.releasedInEach(statement, name)) |call| return .{ .at = k, .call = call, .branched = true };
-            if (try r.deferredRelease(statement, name)) |call| return .{ .at = k, .call = call, .branched = false, .deferred = r.tree.tokenSlice(r.tree.nodeMainToken(statement)) };
+        const naming = r.types.mentioning(later, name);
+        var whole = naming;
+        while (whole.next()) |k| {
+            const statement = later[k];
+            const place = at + 1 + k;
+            if (try r.releaseIn(statement, name)) |call| return .{ .at = place, .call = call, .branched = false };
+            if (try r.releasedInEach(statement, name)) |call| return .{ .at = place, .call = call, .branched = true };
+            if (try r.deferredRelease(statement, name)) |call| return .{ .at = place, .call = call, .branched = false, .deferred = r.tree.tokenSlice(r.tree.nodeMainToken(statement)) };
         }
-        for (later, at + 1..) |statement, k| {
-            const call = try r.releasedWithin(statement, name) orelse continue;
-            if (!try handedOut(r.arena, r.tree, later, name) and !try storedIn(r.arena, r.tree, later, name)) return null;
-            return .{ .at = k, .call = call, .branched = true };
+        var parts = naming;
+        while (parts.next()) |k| {
+            const call = try r.releasedWithin(later[k], name) orelse continue;
+            if (!handedOut(r.types, later, name) and !storedIn(r.types, later, name)) return null;
+            return .{ .at = at + 1 + k, .call = call, .branched = true };
         }
         return null;
     }
@@ -270,11 +272,10 @@ const Rule = struct {
     fn releasedWithin(r: *Rule, statement: Node.Index, name: []const u8) Allocator.Error!?Node.Index {
         const tree = r.tree;
         if (!mentionsWithRelease(tree, statement, name)) return null;
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try unlock.within(r.arena, tree, statement, &nodes);
+        var nodes = r.types.within(statement, .no_defers);
         // Each `try` comes before what it tries.
         var tried: std.ArrayList(Node.Index) = .empty;
-        for (nodes.items) |node| {
+        while (nodes.next()) |node| {
             if (tree.nodeTag(node) == .@"try") try tried.append(r.arena, tree.nodeData(node).node);
             if (std.mem.findScalar(Node.Index, tried.items, node) != null) continue;
             if (try r.releases(node, name)) return node;
@@ -298,26 +299,27 @@ const Rule = struct {
         // A release that is the statement itself has no way to it.
         var on_the_way = release.branched;
         // A `defer` or `errdefer` that names it covers what follows.
-        for (between, 0..) |later, k| {
-            if (deferred(tree, later, name)) {
+        var naming = r.types.mentioning(between, name);
+        while (naming.next()) |k| {
+            if (isDeferred(tree, between[k])) {
                 between = between[0..k];
                 on_the_way = false;
                 break;
             }
         }
-        if (try assigns(r.arena, tree, between, name)) return null;
+        if (assigns(r.types, between, name)) return null;
         // Made empty, it holds nothing until the first statement that uses
         // it, so a failure there leaks nothing.
         if (empty) {
-            const first = for (between, 0..) |later, k| {
-                if (mentions(tree, later, name) and !setsField(tree, later, name)) break k;
+            var using = r.types.mentioning(between, name);
+            const first = while (using.next()) |k| {
+                if (!setsField(tree, between[k], name)) break k;
             } else return null;
             // A call handed its address fills it, and one that fails part
             // way leaves what it had put in (#437).
             between = between[if (try r.filledBy(between[first], name)) first else first + 1..];
         }
         if (between.len == 0 and !on_the_way) return null;
-        _ = try r.parentsOf();
         if (try r.failure(between, name)) |point| return point;
         return if (on_the_way) try r.failureIn(end, end, name) else null;
     }
@@ -328,9 +330,8 @@ const Rule = struct {
     /// is the caller's to release (#437).
     fn filledBy(r: *Rule, statement: Node.Index, name: []const u8) Allocator.Error!bool {
         const tree = r.tree;
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try unlock.within(r.arena, tree, statement, &nodes);
-        for (nodes.items) |node| {
+        var nodes = r.types.within(statement, .no_defers);
+        while (nodes.next()) |node| {
             if (tree.nodeTag(node) != .@"try") continue;
             var buffer: [1]Node.Index = undefined;
             const call = tree.fullCall(&buffer, stripped(tree, tree.nodeData(node).node)) orelse continue;
@@ -462,19 +463,18 @@ const Rule = struct {
     /// it, as `failure` finds them.
     fn failureIn(r: *Rule, root: Node.Index, statement: Node.Index, name: []const u8) Allocator.Error!?Node.Index {
         const tree = r.tree;
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try unlock.within(r.arena, tree, root, &nodes);
+        var nodes = r.types.within(root, .no_defers);
         var first: ?Node.Index = null;
-        for (nodes.items) |node| {
+        while (nodes.next()) |node| {
             const fails = switch (tree.nodeTag(node)) {
                 .@"try" => !std.mem.startsWith(u8, unlock.what(tree, node), "expect") and
                     std.mem.find(u8, unlock.what(tree, node), ".expect") == null,
-                .@"return" => unlock.returnsError(tree, r.parents, node),
+                .@"return" => unlock.returnsError(tree, r.types.parents, node),
                 else => false,
             };
             if (!fails or try r.handledBefore(node, statement, name)) continue;
             // `return try self.makeDeferred(face, ...)` hands it on.
-            if (r.returned(node) and mentions(tree, node, name)) continue;
+            if (r.returned(node) and r.types.mentions(node, name)) continue;
             if (first == null or tree.nodeMainToken(node) < tree.nodeMainToken(first.?)) first = node;
         }
         return first;
@@ -483,7 +483,7 @@ const Rule = struct {
     /// Whether `node` is what a `return` returns, or under it.
     fn returned(r: *Rule, node: Node.Index) bool {
         var up: ?Node.Index = node;
-        while (up) |n| : (up = r.parents[@backingInt(n)].unwrap()) {
+        while (up) |n| : (up = r.types.parents[@backingInt(n)].unwrap()) {
             switch (r.tree.nodeTag(n)) {
                 .@"return" => return true,
                 .fn_decl, .test_decl => return false,
@@ -497,10 +497,10 @@ const Rule = struct {
     /// settles the local `name` before `node` is reached (`settledBy`).
     fn handledBefore(r: *Rule, node: Node.Index, statement: Node.Index, name: []const u8) Allocator.Error!bool {
         var child = node;
-        var up = r.parents[@backingInt(node)].unwrap();
+        var up = r.types.parents[@backingInt(node)].unwrap();
         while (up) |parent| : ({
             child = parent;
-            up = r.parents[@backingInt(parent)].unwrap();
+            up = r.types.parents[@backingInt(parent)].unwrap();
         }) {
             if (try r.settledBy(parent, child, name)) return true;
             if (parent == statement) return false;
@@ -525,20 +525,20 @@ const Rule = struct {
         const inner = tree.blockStatements(&buffer, parent) orelse return false;
         for (inner) |s| {
             if (s == child) return false;
-            if (try r.releaseIn(s, name) != null or try stores(r.arena, tree, s, name)) return true;
-            if (deferred(tree, s, name)) return true;
+            if (try r.releaseIn(s, name) != null or stores(r.types, s, name)) return true;
+            if (isDeferred(tree, s) and r.types.mentions(s, name)) return true;
             if (!exits(tree, s) and try r.releasedWithin(s, name) != null) return true;
         }
         return false;
     }
 };
 
-/// Whether `statement` is a `defer` or `errdefer` that names the local
-/// `name`, which covers what follows it in its block, whether it releases
-/// it or hands it back (`errdefer self.definitions.restore(gpa, &snapshot);`).
-fn deferred(tree: *const Ast, statement: Node.Index, name: []const u8) bool {
+/// Whether `statement` is a `defer` or an `errdefer`. One that names a
+/// local covers what follows it in its block, whether it releases it or
+/// hands it back (`errdefer self.definitions.restore(gpa, &snapshot);`).
+fn isDeferred(tree: *const Ast, statement: Node.Index) bool {
     return switch (tree.nodeTag(statement)) {
-        .@"defer", .@"errdefer" => mentions(tree, statement, name),
+        .@"defer", .@"errdefer" => true,
         else => false,
     };
 }
@@ -623,14 +623,14 @@ fn namesArena(tree: *const Ast, node: Node.Index) bool {
 /// Whether `statement` stores the local `name` somewhere else, an
 /// assignment whose value names it: `self.stmt = stmt;`,
 /// `out.* = .{ .stmt = stmt };`.
-fn stores(arena: Allocator, tree: *const Ast, statement: Node.Index, name: []const u8) Allocator.Error!bool {
-    var nodes: std.ArrayList(Node.Index) = .empty;
-    try unlock.within(arena, tree, statement, &nodes);
-    for (nodes.items) |node| {
+fn stores(t: types.Types, statement: Node.Index, name: []const u8) bool {
+    const tree = t.tree;
+    var nodes = t.within(statement, .no_defers);
+    while (nodes.next()) |node| {
         if (tree.nodeTag(node) != .assign) continue;
         const lhs, const rhs = tree.nodeData(node).node_and_node;
         const root = kept.rootOf(tree, lhs) orelse continue;
-        if (!isName(tree, root, name) and !isName(tree, root, "_") and mentions(tree, rhs, name)) return true;
+        if (!isName(tree, root, name) and !isName(tree, root, "_") and t.mentions(rhs, name)) return true;
     }
     return false;
 }
@@ -638,15 +638,15 @@ fn stores(arena: Allocator, tree: *const Ast, statement: Node.Index, name: []con
 /// Whether a `return` in `statements` returns the local `name` or what
 /// holds it, so that a `defer` releasing it would free what the caller
 /// gets.
-fn handedOut(arena: Allocator, tree: *const Ast, statements: []const Node.Index, name: []const u8) Allocator.Error!bool {
-    for (statements) |statement| {
-        if (!mentions(tree, statement, name)) continue;
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try unlock.within(arena, tree, statement, &nodes);
-        for (nodes.items) |node| {
+fn handedOut(t: types.Types, statements: []const Node.Index, name: []const u8) bool {
+    const tree = t.tree;
+    var naming = t.mentioning(statements, name);
+    while (naming.next()) |k| {
+        var nodes = t.within(statements[k], .no_defers);
+        while (nodes.next()) |node| {
             if (tree.nodeTag(node) != .@"return") continue;
             const value = tree.nodeData(node).opt_node.unwrap() orelse continue;
-            if (mentions(tree, value, name)) return true;
+            if (t.mentions(value, name)) return true;
         }
     }
     return false;
@@ -656,12 +656,12 @@ fn handedOut(arena: Allocator, tree: *const Ast, statements: []const Node.Index,
 /// assignment of it whole (`outer = simple;`, `self.buf = buf;`,
 /// `out.* = .{ .stmt = stmt };`): not one that only reads it
 /// (`blade_ran = try bladeRunning(mower);`).
-fn storedIn(arena: Allocator, tree: *const Ast, statements: []const Node.Index, name: []const u8) Allocator.Error!bool {
-    for (statements) |statement| {
-        if (!mentions(tree, statement, name)) continue;
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try unlock.within(arena, tree, statement, &nodes);
-        for (nodes.items) |node| {
+fn storedIn(t: types.Types, statements: []const Node.Index, name: []const u8) bool {
+    const tree = t.tree;
+    var naming = t.mentioning(statements, name);
+    while (naming.next()) |k| {
+        var nodes = t.within(statements[k], .no_defers);
+        while (nodes.next()) |node| {
             if (tree.nodeTag(node) != .assign) continue;
             const lhs, const rhs = tree.nodeData(node).node_and_node;
             const root = kept.rootOf(tree, lhs) orelse continue;
@@ -734,11 +734,12 @@ fn isZero(tree: *const Ast, node: Node.Index) bool {
 
 /// Whether one of `statements` assigns to the local `name` whole, which
 /// leaves it something else to release.
-fn assigns(arena: Allocator, tree: *const Ast, statements: []const Node.Index, name: []const u8) Allocator.Error!bool {
-    for (statements) |statement| {
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try unlock.within(arena, tree, statement, &nodes);
-        for (nodes.items) |node| {
+fn assigns(t: types.Types, statements: []const Node.Index, name: []const u8) bool {
+    const tree = t.tree;
+    var naming = t.mentioning(statements, name);
+    while (naming.next()) |k| {
+        var nodes = t.within(statements[k], .no_defers);
+        while (nodes.next()) |node| {
             if (tree.nodeTag(node) == .assign and isName(tree, tree.nodeData(node).node_and_node[0], name)) return true;
         }
     }
@@ -761,14 +762,6 @@ fn mentionsWithRelease(tree: *const Ast, node: Node.Index, name: []const u8) boo
     return false;
 }
 
-/// Whether a token of `node` is the name `name`.
-fn mentions(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    for (tree.firstToken(node)..tree.lastToken(node) + 1) |token| {
-        if (tree.tokenTag(@intCast(token)) == .identifier and std.mem.eql(u8, tree.tokenSlice(@intCast(token)), name)) return true;
-    }
-    return false;
-}
-
 /// Runs the rule over `source` and compares one line per finding,
 /// `line:col local <- what fails, release`, in source order, with `errdefer`
 /// after it when the hint says one.
@@ -780,7 +773,7 @@ fn expectLeaks(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;

@@ -50,7 +50,6 @@ const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
 const expect = @import("expect.zig");
-const ints = @import("ints.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const types = @import("types.zig");
@@ -59,19 +58,18 @@ const Types = types.Types;
 /// Appends a finding for every `@hasDecl` that names a declaration its
 /// type does not make `pub`, and for every call of a generic function
 /// that makes one so. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var t: ?Types = null;
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         const asked = hasDecl(tree, node) orelse continue;
-        if (t == null) t = try .init(arena, tree);
-        if (checked(t.?, node)) continue;
-        if (t.?.containerOf(asked.type, 0)) |container| {
+        if (checked(t, node)) continue;
+        if (t.containerOf(asked.type, 0)) |container| {
             const decl = hidden(tree, container, asked.name) orelse continue;
             try findings.append(arena, finding(tree, node, asked, decl, null));
             continue;
         }
-        try generic(arena, t.?, node, asked, findings);
+        try generic(arena, t, node, asked, findings);
     }
 }
 
@@ -242,7 +240,7 @@ fn expectUnseen(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.sort(Finding, findings.items, {}, struct {
         fn before(_: void, a: Finding, b: Finding) bool {
             return a.offset < b.offset;

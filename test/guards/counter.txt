@@ -8,8 +8,8 @@ file src/counter.zig
 +    if (bits >= 64) return null;
 
 == an array's length, known where the code is written
--    if (arrayLen(t.*.?, len)) return null;
-+    if (false and arrayLen(t.*.?, len)) return null;
+-    if (arrayLen(t, len)) return null;
++    if (false and arrayLen(t, len)) return null;
 
 == the loop walks the slice whose length it compares
 -    if (!walks(tree, loop, x, len)) return null;

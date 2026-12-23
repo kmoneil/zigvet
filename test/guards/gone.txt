@@ -36,9 +36,9 @@ file src/gone.zig
 +            return same(tree, operand, place) and false;
 
 == a deferred read
--            if (tree.nodeTag(node) == .@"defer" or tree.nodeTag(node) == .@"errdefer") continue;
-+            if (false) continue;
+-        var nodes = r.types.within(statement, .no_defers);
++        var nodes = r.types.within(statement, .and_defers);
 
 == a nested function or type
--            if (kept.isNested(tree.nodeTag(node))) continue;
-+            if (false and kept.isNested(tree.nodeTag(node))) continue;
+-        var nodes = r.types.within(statement, .no_defers);
++        var nodes = r.types.within(statement, .everything);

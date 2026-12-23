@@ -50,20 +50,19 @@ const wrap = @import("wrap.zig");
 /// Appends a finding for every saturating `-|` or `+|` whose saturating
 /// case an assert before it rules out. Everything is allocated with
 /// `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var t: ?Types = null;
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         const up = saturatesUp(tree.nodeTag(node)) orelse continue;
         const lhs, const rhs = tree.nodeData(node).node_and_node;
         const operand = ints.unparen(tree, lhs);
         if (!isPlace(tree, operand)) continue;
-        if (t == null) t = try .init(arena, tree);
-        const function = wrap.enclosingFn(tree, t.?.parents, node) orelse continue;
-        const signed = ints.signOf(t.?, operand, 0) == .signed;
+        const function = wrap.enclosingFn(tree, t.parents, node) orelse continue;
+        const signed = ints.signOf(t, operand, 0) == .signed;
         const sat: Saturating = .{ .node = node, .operand = operand, .amount = ints.unparen(tree, rhs), .up = up, .signed = signed };
-        const ruled = ruledOut(t.?, sat) orelse continue;
-        if (wrap.changedBetween(tree, t.?.parents, function, ruled.statement, node, operand, null)) continue;
+        const ruled = ruledOut(t, sat) orelse continue;
+        if (wrap.changedBetween(tree, t.parents, function, ruled.statement, node, operand, null)) continue;
         if (tree.nodeTag(operand) != .identifier and calledBetween(tree, ruled.statement, node)) continue;
         const operator = tree.tokenSlice(tree.nodeMainToken(node));
         try findings.append(arena, .{
@@ -338,7 +337,7 @@ fn expectMoot(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

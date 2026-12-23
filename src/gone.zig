@@ -52,9 +52,7 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
-const children = @import("children.zig");
 const expect = @import("expect.zig");
-const kept = @import("kept.zig");
 const refill = @import("refill.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
@@ -62,12 +60,13 @@ const types = @import("types.zig");
 
 /// Appends a finding for every read through a value a statement earlier in
 /// its block released. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     // Most files release nothing: look before reading a node.
     for ([_][]const u8{ "destroy", "free", "deinit" }) |word| {
         if (std.mem.find(u8, tree.source, word) != null) break;
     } else return;
-    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .destroying = try destroyingNames(arena, tree) };
+    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .destroying = try destroyingNames(arena, tree), .types = t };
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         switch (tree.nodeTag(node)) {
@@ -92,16 +91,11 @@ const Rule = struct {
     arena: Allocator,
     tree: *const Ast,
     findings: *std.ArrayList(Finding),
-    types: ?types.Types = null,
+    types: types.Types,
     /// The names of the file's functions that destroy a parameter
     /// (`destroyedParam`), so that a call to none of them, and no `free`,
     /// `destroy`, `rawFree` or `deinit`, is passed over at once.
     destroying: std.StringHashMapUnmanaged(void),
-
-    fn typesOf(r: *Rule) Allocator.Error!types.Types {
-        if (r.types == null) r.types = try .init(r.arena, r.tree);
-        return r.types.?;
-    }
 
     /// Checks each statement of `node`, a block, that releases a place,
     /// against the statements after it.
@@ -126,7 +120,7 @@ const Rule = struct {
         const own = r.destroying.contains(name);
         if (!own and !isReleaseName(name)) return null;
         if (own) {
-            if ((try r.typesOf()).callee(call.ast.fn_expr)) |found| {
+            if (r.types.callee(call.ast.fn_expr)) |found| {
                 const fn_decl, const receiver = found;
                 return ownRelease(tree, s, call, destroyedParam(tree, fn_decl) orelse return null, receiver);
             }
@@ -144,7 +138,7 @@ const Rule = struct {
         const call, const operand = refill.releaseCall(tree, node) orelse return null;
         const place = placeOf(tree, operand) orelse return null;
         if (isDeinit(tree, call)) {
-            const type_expr = (try r.typesOf()).typeOf(place, 0) orelse return null;
+            const type_expr = r.types.typeOf(place, 0) orelse return null;
             return if (isStdContainer(tree, type_expr)) .{ .call = call, .place = place } else null;
         }
         var buffer: [1]Node.Index = undefined;
@@ -159,7 +153,7 @@ const Rule = struct {
     fn after(r: *Rule, release: Release, rest: []const Node.Index) Allocator.Error!void {
         const tree = r.tree;
         const first = for (rest) |statement| {
-            if (try r.firstUse(statement, release.place)) |use| break use;
+            if (r.firstUse(statement, release.place)) |use| break use;
         } else return;
         if (!first.read) return;
         const at = report.location(tree.source, tree.tokenStart(tree.firstToken(release.call)));
@@ -178,15 +172,11 @@ const Rule = struct {
     /// What `statement` first does with `place`, in source order: reads
     /// through it, stores to it whole or takes its address, or releases it
     /// again. Not in a `defer`, a nested function or a type.
-    fn firstUse(r: *Rule, statement: Node.Index, place: Node.Index) Allocator.Error!?Use {
+    fn firstUse(r: *Rule, statement: Node.Index, place: Node.Index) ?Use {
         const tree = r.tree;
         var first: ?Use = null;
-        var pending: std.ArrayList(Node.Index) = .empty;
-        try pending.append(r.arena, statement);
-        while (pending.pop()) |node| {
-            if (kept.isNested(tree.nodeTag(node))) continue;
-            if (tree.nodeTag(node) == .@"defer" or tree.nodeTag(node) == .@"errdefer") continue;
-            try children.append(r.arena, tree, node, &pending);
+        var nodes = r.types.within(statement, .no_defers);
+        while (nodes.next()) |node| {
             const use = useOf(tree, node, place) orelse continue;
             if (first == null or use.at < first.?.at) first = use;
         }
@@ -468,7 +458,7 @@ fn expectGone(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {
@@ -597,7 +587,7 @@ test "the message and the hint" {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

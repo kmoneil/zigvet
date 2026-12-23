@@ -91,11 +91,11 @@ file src/unrun.zig
 
 == a build script may open a directory
 -            .below => if (within(path, std.Io.Dir.path.dirname(file.path) orelse ".")) return true,
-+            .below => {},
++            .below => if (false and within(path, std.Io.Dir.path.dirname(file.path) orelse ".")) return true,
 
 == but only one below it
 -            .below => if (within(path, std.Io.Dir.path.dirname(file.path) orelse ".")) return true,
-+            .below => return true,
++            .below => if (true or within(path, std.Io.Dir.path.dirname(file.path) orelse ".")) return true,
 
 == a file that cannot be read may name any
 -            .anything => return true,

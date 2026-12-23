@@ -47,7 +47,8 @@ const types = @import("types.zig");
 
 /// Appends a finding for every `@tagName` or `{t}` on a value of an enum
 /// the file declares open. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     // An open enum needs its tag type written: look before reading a node.
     if (std.mem.find(u8, tree.source, "enum(") == null) return;
     if (std.mem.find(u8, tree.source, "@tagName") == null and std.mem.find(u8, tree.source, "t}") == null) return;
@@ -57,7 +58,7 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         if (isOpenEnum(tree, node)) try open.put(arena, node, {});
     }
     if (open.count() == 0) return;
-    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .types = try .init(arena, tree), .open = open };
+    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .types = t, .open = open };
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         switch (tree.nodeTag(node)) {
@@ -286,7 +287,7 @@ fn expectNameless(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {
@@ -363,7 +364,7 @@ test "the message and the hint" {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

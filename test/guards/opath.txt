@@ -24,12 +24,12 @@ file src/opath.zig
 +            if (false and !std.mem.eql(u8, tree.tokenSlice(field), "dir")) return false;
 
 == after the open, not before it
--            const need = try needIn(arena, tree, statements[at + 1 ..], opened.dir, helpers.?) orelse continue;
-+            const need = try needIn(arena, tree, statements[0 * at ..], opened.dir, helpers.?) orelse continue;
+-            const need = try needIn(arena, t, statements[at + 1 ..], opened.dir, helpers.?) orelse continue;
++            const need = try needIn(arena, t, statements[0 * at ..], opened.dir, helpers.?) orelse continue;
 
 == up to where the local is assigned again
--        if (s.reassigned) return null;
-+        if (false and s.reassigned) return null;
+-        if (search.reassigned) return null;
++        if (false and search.reassigned) return null;
 
 == only the methods that need the descriptor
 -                if (methods.get(name)) |use| return .{ .use = use, .call = node };
@@ -64,5 +64,5 @@ file src/opath.zig
 +        if (helper.param == index) return helper;
 
 == one call followed, and no further
--            const need = try needIn(arena, tree, &.{body}, .{ .name = tree.tokenSlice(param_name) }, &.{}) orelse continue;
-+            const need = try needIn(arena, tree, &.{body}, .{ .name = tree.tokenSlice(param_name) }, helpers.items) orelse continue;
+-            const need = try needIn(arena, t, &.{body}, .{ .name = tree.tokenSlice(param_name) }, &.{}) orelse continue;
++            const need = try needIn(arena, t, &.{body}, .{ .name = tree.tokenSlice(param_name) }, helpers.items) orelse continue;

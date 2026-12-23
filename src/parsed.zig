@@ -48,15 +48,14 @@ const wrap = @import("wrap.zig");
 /// Appends a finding for every plain sum or difference with an unbounded
 /// full-width `parseInt` result as an operand. Everything is allocated
 /// with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var t: ?Types = null;
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         const tag = tree.nodeTag(node);
         if (tag != .sub and tag != .add) continue;
-        if (t == null) t = try .init(arena, tree);
         const lhs, const rhs = tree.nodeData(node).node_and_node;
-        const value = unbounded(t.?, node, lhs, rhs) orelse unbounded(t.?, node, rhs, lhs) orelse continue;
+        const value = unbounded(t, node, lhs, rhs) orelse unbounded(t, node, rhs, lhs) orelse continue;
         const operator = tree.tokenSlice(tree.nodeMainToken(node));
         const operand = tree.getNodeSource(value.operand);
         try findings.append(arena, .{
@@ -225,7 +224,7 @@ fn expectParsed(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

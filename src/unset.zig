@@ -80,16 +80,14 @@ const expect = @import("expect.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const types = @import("types.zig");
-const unlock = @import("unlock.zig");
 const unrun = @import("unrun.zig");
 
 /// Appends a finding for every struct made by `create`, filled field by
 /// field and handed on, with a field whose default is never set.
 /// Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding), across: ?Elsewhere) Allocator.Error!void {
+pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding), across: ?Elsewhere) Allocator.Error!void {
+    const tree = t.tree;
     try unfilled(arena, tree, findings, across);
-    // Made at the first `create`, so a file with none pays nothing.
-    var t: ?types.Types = null;
     for (0..tree.nodes.len) |i| {
         const block: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [2]Node.Index = undefined;
@@ -97,11 +95,10 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         for (statements, 0..) |statement, at| {
             const decl = tree.fullVarDecl(statement) orelse continue;
             const made = createdType(tree, decl.ast.init_node.unwrap() orelse continue) orelse continue;
-            if (t == null) t = try .init(arena, tree);
-            const container = t.?.containerOf(made, 0) orelse continue;
+            const container = t.containerOf(made, 0) orelse continue;
             const shared = try arena.create(Local.Shared);
             shared.* = .{};
-            var local: Local = .{ .t = t.?, .name = tree.tokenSlice(decl.ast.mut_token + 1), .container = container, .shared = shared };
+            var local: Local = .{ .t = t, .name = tree.tokenSlice(decl.ast.mut_token + 1), .container = container, .shared = shared };
             if (!try local.follow(arena, statements[at + 1 ..])) continue;
             try local.add(arena, findings, decl.ast.mut_token + 1, made);
         }
@@ -413,9 +410,8 @@ const Local = struct {
     /// may fill it some other way.
     fn walk(l: *Local, arena: Allocator, node: Node.Index) Allocator.Error!bool {
         const tree = l.t.tree;
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try unlock.within(arena, tree, node, &nodes);
-        for (nodes.items) |n| {
+        var nodes = l.t.within(node, .no_defers);
+        while (nodes.next()) |n| {
             if (tree.nodeTag(n) != .identifier) continue;
             if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(n)), l.name)) continue;
             switch (try l.use(arena, n)) {
@@ -636,7 +632,7 @@ fn expectUnset(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings, null);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings, null);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {
@@ -900,7 +896,7 @@ fn expectUnfilledAcross(sources: []const [2][:0]const u8, expected: []const u8) 
     defer out.deinit();
     for (sources, trees, 0..) |file, *tree, f| {
         var findings: std.ArrayList(Finding) = .empty;
-        try check(arena, tree, &findings, .{ .fillers = filling, .resolver = &resolver, .file = f });
+        try check(arena, try .init(arena, tree), &findings, .{ .fillers = filling, .resolver = &resolver, .file = f });
         for (findings.items) |finding| {
             const loc = report.location(file[1], finding.offset);
             const u = finding.detail.unset;

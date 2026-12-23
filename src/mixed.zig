@@ -33,11 +33,13 @@ const Writer = std.Io.Writer;
 
 const expect = @import("expect.zig");
 const report = @import("report.zig");
+const Types = @import("types.zig").Types;
 const Finding = report.Finding;
 
 /// Appends a finding for every chain of `&`, `^` and `|` Zig and C group
 /// differently. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     // The operators that are the left operand of another in their chain,
     // which is read once, from its last operator. The parser adds a node
     // after its operands, so the last is met first going backwards.
@@ -185,7 +187,7 @@ fn expectMixed(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     std.mem.reverse(Finding, findings.items);
     var out: Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -298,6 +300,6 @@ test "a chain as long as a file is read once" {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     try std.testing.expectEqual(1, findings.items.len);
 }

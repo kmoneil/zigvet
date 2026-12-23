@@ -40,8 +40,8 @@ const Types = types.Types;
 
 /// Appends a finding for every test of a plain sum for wraparound.
 /// Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var t: ?Types = null;
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         const tag = tree.nodeTag(node);
@@ -51,13 +51,12 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         const sum_side, const operand_side = if (tag == .less_than) .{ lhs, rhs } else .{ rhs, lhs };
         const operand = unparen(tree, operand_side);
         if (!isPlace(tree, operand)) continue;
-        if (t == null) t = try .init(arena, tree);
-        const sum = sumOf(t.?, sum_side) orelse continue;
+        const sum = sumOf(t, sum_side) orelse continue;
         const a, const b = tree.nodeData(sum.add).node_and_node;
         if (!sameTokens(tree, operand, unparen(tree, a)) and !sameTokens(tree, operand, unparen(tree, b))) continue;
-        const function = enclosingFn(tree, t.?.parents, node) orelse continue;
-        if (changedBetween(tree, t.?.parents, function, sum.add, node, operand, sum.local)) continue;
-        if (!unsignedSum(t.?, sum, function)) continue;
+        const function = enclosingFn(tree, t.parents, node) orelse continue;
+        if (changedBetween(tree, t.parents, function, sum.add, node, operand, sum.local)) continue;
+        if (!unsignedSum(t, sum, function)) continue;
         try findings.append(arena, .{
             .offset = tree.tokenStart(tree.firstToken(node)),
             .hint = hint,
@@ -248,7 +247,7 @@ fn expectWraps(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

@@ -48,8 +48,8 @@ const wrap = @import("wrap.zig");
 
 /// Appends a finding for every remainder taken by hand from a floor
 /// division of a signed integer. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    var t: ?Types = null;
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         if (tree.nodeTag(node) != .sub) continue;
@@ -57,13 +57,12 @@ pub fn check(arena: Allocator, tree: *const Ast, findings: *std.ArrayList(Findin
         const product = ints.unparen(tree, rhs);
         if (tree.nodeTag(product) != .mul) continue;
         const a = ints.unparen(tree, lhs);
-        if (t == null) t = try .init(arena, tree);
         const x, const y = tree.nodeData(product).node_and_node;
-        const quotient = quotientOf(t.?, x, y, a) orelse quotientOf(t.?, y, x, a) orelse continue;
-        const function = wrap.enclosingFn(tree, t.?.parents, node) orelse continue;
+        const quotient = quotientOf(t, x, y, a) orelse quotientOf(t, y, x, a) orelse continue;
+        const function = wrap.enclosingFn(tree, t.parents, node) orelse continue;
         if (!isParameter(tree, function, wrap.rootName(tree, a) orelse continue)) continue;
-        if (!ints.isSignedInt(tree, ints.declaredType(t.?, a, 0) orelse continue)) continue;
-        if (wrap.changedBetween(tree, t.?.parents, function, quotient.call, node, a, quotient.local)) continue;
+        if (!ints.isSignedInt(tree, ints.declaredType(t, a, 0) orelse continue)) continue;
+        if (wrap.changedBetween(tree, t.parents, function, quotient.call, node, a, quotient.local)) continue;
         const dividend = tree.getNodeSource(a);
         const divisor = tree.getNodeSource(quotient.divisor);
         try findings.append(arena, .{
@@ -124,7 +123,7 @@ fn expectRemainders(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), &tree, &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {
