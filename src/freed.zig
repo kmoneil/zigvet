@@ -107,6 +107,7 @@ fn checkReturns(arena: Allocator, t: types.Types, findings: *std.ArrayList(Findi
         const block: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [2]Node.Index = undefined;
         const statements = tree.blockStatements(&buffer, block) orelse continue;
+        var uses: std.StringHashMapUnmanaged(Uses) = .empty;
         for (statements, 0..) |statement, at| {
             if (tree.nodeTag(statement) != .@"defer") continue;
             var deferred = tree.nodeData(statement).node;
@@ -118,7 +119,10 @@ fn checkReturns(arena: Allocator, t: types.Types, findings: *std.ArrayList(Findi
             }
             const call, const operand = refill.releaseCall(tree, deferred) orelse continue;
             if (!syntax.isPlace(tree, operand)) continue;
-            const freeing: Freeing = .{ .t = t, .call = call, .operand = operand, .rest = statements[at + 1 ..] };
+            const root = tree.tokenSlice(tree.firstToken(operand));
+            const of = try uses.getOrPut(arena, root);
+            if (!of.found_existing) of.value_ptr.* = try .in(arena, t, statements, root);
+            const freeing: Freeing = .{ .t = t, .call = call, .operand = operand, .rest = statements[at + 1 ..], .uses = of.value_ptr };
             try freeing.check(arena, findings);
         }
     }
@@ -131,6 +135,8 @@ const Freeing = struct {
     call: Node.Index,
     operand: Node.Index,
     rest: []const Node.Index,
+    /// What the block does with the name `operand` is reached through.
+    uses: *const Uses,
 
     /// Appends a finding for every `return` of what the `defer` frees.
     fn check(f: Freeing, arena: Allocator, findings: *std.ArrayList(Finding)) Allocator.Error!void {
@@ -145,37 +151,21 @@ const Freeing = struct {
             var views: std.ArrayList(View) = .empty;
             const scope: Scope = .{ .rest = f.rest, .at = tree.nodeMainToken(node), .types = f.t };
             try viewsOf(arena, tree, value, name, scope, "", &views);
-            for (views.items) |view| try findings.append(arena, try findingOf(arena, tree, view, name, f.call, f.operand));
+            for (views.items) |view| try findings.append(arena, try findingOf(arena, scope.types, view, name, f.call, f.operand));
         }
     }
 
-    /// The name what is freed is reached through: `t` of `t.buf`.
-    fn root(f: Freeing) []const u8 {
-        return f.t.tree.tokenSlice(f.t.tree.firstToken(f.operand));
-    }
-
-    /// Each `return` of something that names what is freed, or a local
-    /// that something naming it is declared with or stored in a field of.
+    /// Each `return` after the `defer` of something that names what is
+    /// freed, or a local that something naming it is declared with or
+    /// stored in a field of.
     fn returns(f: Freeing, arena: Allocator) Allocator.Error![]const Node.Index {
         const tree = f.t.tree;
+        const armed = tree.nodeMainToken(f.call);
         var found: std.array_hash_map.Auto(Node.Index, void) = .empty;
-        var holding: std.array_hash_map.String(void) = .empty;
-        var nodes = f.t.naming(f.rest, f.root(), .no_defers);
-        while (nodes.next()) |node| {
-            if (tree.nodeTag(node) == .@"return") try found.put(arena, node, {});
-            if (tree.fullVarDecl(node)) |decl| {
-                const init = decl.ast.init_node.unwrap() orelse continue;
-                if (f.t.mentions(init, f.root())) try holding.put(arena, tree.tokenSlice(decl.ast.mut_token + 1), {});
-            }
-            var stores = syntax.stores(tree, node);
-            while (stores.next()) |store| {
-                if (tree.nodeTag(store.place) != .field_access) continue;
-                if (f.t.mentions(store.value orelse continue, f.root())) try holding.put(arena, tree.tokenSlice(tree.firstToken(store.place)), {});
-            }
-        }
-        for (holding.keys()) |local| {
-            var using = f.t.naming(f.rest, local, .no_defers);
-            while (using.next()) |node| if (tree.nodeTag(node) == .@"return") try found.put(arena, node, {});
+        for (f.uses.returns) |node| if (tree.nodeMainToken(node) > armed) try found.put(arena, node, {});
+        for (f.uses.holders) |holder| {
+            if (holder.at < armed) continue;
+            for (holder.returns) |node| if (tree.nodeMainToken(node) > armed) try found.put(arena, node, {});
         }
         return found.keys();
     }
@@ -185,15 +175,72 @@ const Freeing = struct {
     fn renewedAt(f: Freeing) Ast.TokenIndex {
         const tree = f.t.tree;
         const by_deinit = refill.deinits(tree, f.call, f.operand);
-        var first: Ast.TokenIndex = std.math.maxInt(Ast.TokenIndex);
-        var nodes = f.t.naming(f.rest, f.root(), .no_defers);
+        for (f.uses.stores) |store| {
+            if (store.at > tree.nodeMainToken(f.call) and renews(tree, store.place, f.operand, by_deinit)) return store.at;
+        }
+        return std.math.maxInt(Ast.TokenIndex);
+    }
+};
+
+/// What a block does with a name, outside a `defer`: read once for every
+/// `defer` in the block that frees something reached through it.
+const Uses = struct {
+    /// Each `return` of something that names it.
+    returns: []const Node.Index,
+    /// The locals something that names it is declared with or stored in a
+    /// field of, from the token `at` on, and what returns each.
+    holders: []const Holder,
+    /// The places stored to in a statement that names it, in source order.
+    stores: []const Stored,
+
+    const Holder = struct { at: Ast.TokenIndex, returns: []const Node.Index };
+
+    const Stored = struct {
+        place: Node.Index,
+        at: Ast.TokenIndex,
+
+        fn before(_: void, a: Stored, b: Stored) bool {
+            return a.at < b.at;
+        }
+    };
+
+    fn in(arena: Allocator, t: types.Types, statements: []const Node.Index, root: []const u8) Allocator.Error!Uses {
+        const tree = t.tree;
+        var returned: std.ArrayList(Node.Index) = .empty;
+        var holding: std.array_hash_map.String(Ast.TokenIndex) = .empty;
+        var stored: std.ArrayList(Stored) = .empty;
+        var nodes = t.naming(statements, root, .no_defers);
         while (nodes.next()) |node| {
+            const at = tree.nodeMainToken(node);
+            if (tree.nodeTag(node) == .@"return") try returned.append(arena, node);
+            if (tree.fullVarDecl(node)) |decl| {
+                const init = decl.ast.init_node.unwrap() orelse continue;
+                // The last: what it holds before a `defer` it may hold no
+                // more after it.
+                if (t.mentions(init, root)) try holding.put(arena, tree.tokenSlice(decl.ast.mut_token + 1), at);
+            }
             var stores = syntax.stores(tree, node);
             while (stores.next()) |store| {
-                if (renews(tree, store.place, f.operand, by_deinit)) first = @min(first, tree.nodeMainToken(node));
+                try stored.append(arena, .{ .place = store.place, .at = at });
+                if (tree.nodeTag(store.place) != .field_access) continue;
+                if (t.mentions(store.value orelse continue, root)) try holding.put(arena, tree.tokenSlice(tree.firstToken(store.place)), at);
             }
         }
-        return first;
+        std.mem.sortUnstable(Stored, stored.items, {}, Stored.before);
+        return .{ .returns = returned.items, .holders = try holdersOf(arena, t, statements, holding), .stores = stored.items };
+    }
+
+    /// Those of `holding`, each a local and where it is given what it
+    /// holds, that a `return` names.
+    fn holdersOf(arena: Allocator, t: types.Types, statements: []const Node.Index, holding: std.array_hash_map.String(Ast.TokenIndex)) Allocator.Error![]const Holder {
+        var holders: std.ArrayList(Holder) = .empty;
+        for (holding.keys(), holding.values()) |local, at| {
+            var of: std.ArrayList(Node.Index) = .empty;
+            var nodes = t.naming(statements, local, .no_defers);
+            while (nodes.next()) |node| if (t.tree.nodeTag(node) == .@"return") try of.append(arena, node);
+            if (of.items.len > 0) try holders.append(arena, .{ .at = at, .returns = of.items });
+        }
+        return holders.items;
     }
 };
 
@@ -423,10 +470,11 @@ const Scope = struct { rest: []const Node.Index, at: Ast.TokenIndex, types: type
 
 /// The finding for `view`, returned while `call` frees `operand`, which is
 /// `name` as written.
-fn findingOf(arena: Allocator, tree: *const Ast, view: View, name: []const u8, call: Node.Index, operand: Node.Index) Allocator.Error!Finding {
+fn findingOf(arena: Allocator, t: types.Types, view: View, name: []const u8, call: Node.Index, operand: Node.Index) Allocator.Error!Finding {
+    const tree = t.tree;
     const offset = tree.tokenStart(tree.firstToken(view.node));
     const release = tree.getNodeSource(call);
-    if (borrows(tree, view.node, name)) |input| {
+    if (borrows(t, view.node, name)) |input| {
         var buffer: [1]Node.Index = undefined;
         const parse = tree.fullCall(&buffer, view.node).?;
         return .{ .offset = offset, .hint = hint_borrow, .detail = .{ .freed = .{
@@ -450,7 +498,7 @@ fn findingOf(arena: Allocator, tree: *const Ast, view: View, name: []const u8, c
 /// the rest the file comment lists. `through` is the `const` that holds
 /// `value`, or empty.
 fn viewsOf(arena: Allocator, tree: *const Ast, value: Node.Index, name: []const u8, scope: Scope, through: []const u8, out: *std.ArrayList(View)) Allocator.Error!void {
-    if (isView(tree, value, name) or borrows(tree, value, name) != null) return out.append(arena, .{ .node = value, .through = through });
+    if (isView(tree, value, name) or borrows(scope.types, value, name) != null) return out.append(arena, .{ .node = value, .through = through });
     if (try ownedResult(arena, tree, scope, value, name)) |owner| return out.append(arena, .{ .node = value, .through = through, .owner = owner });
     switch (tree.nodeTag(value)) {
         .grouped_expression => return viewsOf(arena, tree, tree.nodeData(value).node_and_token[0], name, scope, through, out),
@@ -484,7 +532,7 @@ fn viewsOf(arena: Allocator, tree: *const Ast, value: Node.Index, name: []const 
 /// a field of it before the `return`.
 fn localViews(arena: Allocator, tree: *const Ast, local: []const u8, name: []const u8, scope: Scope, out: *std.ArrayList(View)) Allocator.Error!void {
     var nodes = scope.types.naming(scope.rest, local, .no_defers);
-    if (lastConst(tree, nodes, local, 0, scope.at)) |init| try viewsOf(arena, tree, init, name, scope, local, out);
+    if (lastConst(tree, nodes, local, scope.at)) |init| try viewsOf(arena, tree, init, name, scope, local, out);
     while (nodes.next()) |node| {
         if (tree.nodeMainToken(node) > scope.at) continue;
         var stores = syntax.stores(tree, node);
@@ -601,7 +649,8 @@ fn partsOf(arena: Allocator, tree: *const Ast, value: Node.Index, name: []const 
 /// The input of `node` when it is a `std.json.parseFromSlice` or
 /// `parseFromSliceLeaky` call on a view of `name` whose value can hold a
 /// string, with options that leave its strings pointing into the input.
-fn borrows(tree: *const Ast, node: Node.Index, name: []const u8) ?Node.Index {
+fn borrows(t: types.Types, node: Node.Index, name: []const u8) ?Node.Index {
+    const tree = t.tree;
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, node) orelse return null;
     if (call.ast.params.len != 4 or tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
@@ -617,18 +666,16 @@ fn borrows(tree: *const Ast, node: Node.Index, name: []const u8) ?Node.Index {
     const of_type, _, const input, const options = call.ast.params[0..4].*;
     // `u32` or `bool` holds no string to point anywhere.
     if (tree.nodeTag(of_type) == .identifier and std.zig.primitives.isPrimitive(tree.tokenSlice(tree.nodeMainToken(of_type)))) return null;
-    if (!isView(tree, input, name) or !borrowing(tree, node, options)) return null;
+    if (!isView(tree, input, name) or !borrowing(t, options)) return null;
     return input;
 }
 
-/// Whether `options`, the `std.json.ParseOptions` of `call`, are written
+/// Whether `options`, a call's `std.json.ParseOptions`, are written
 /// out with `.allocate` left at `.alloc_if_needed`: an initializer, or a
 /// `const` the function declares with one.
-fn borrowing(tree: *const Ast, call: Node.Index, options: Node.Index) bool {
-    const init = if (tree.nodeTag(options) == .identifier)
-        constInFn(tree, call, tree.tokenSlice(tree.nodeMainToken(options))) orelse return false
-    else
-        options;
+fn borrowing(t: types.Types, options: Node.Index) bool {
+    const tree = t.tree;
+    const init = if (tree.nodeTag(options) == .identifier) t.localConst(options) orelse return false else options;
     var buffer: [2]Node.Index = undefined;
     const full = tree.fullStructInit(&buffer, init) orelse return false;
     for (full.ast.fields) |field| {
@@ -638,32 +685,13 @@ fn borrowing(tree: *const Ast, call: Node.Index, options: Node.Index) bool {
     return true;
 }
 
-/// The value of the `const name` that the function around `node` declares
-/// before it, if it declares one. positional reads a stream's name with it.
-pub fn constInFn(tree: *const Ast, node: Node.Index, name: []const u8) ?Node.Index {
-    const at = tree.nodeMainToken(node);
-    var body_start: ?Ast.TokenIndex = null;
-    for (0..tree.nodes.len) |i| {
-        const fn_decl: Node.Index = @fromBackingInt(@intCast(i));
-        if (tree.nodeTag(fn_decl) != .fn_decl) continue;
-        const body = tree.nodeData(fn_decl).node_and_node[1];
-        const first = tree.firstToken(body);
-        if (first >= at or tree.lastToken(body) <= at) continue;
-        // The innermost function around it.
-        if (body_start == null or first > body_start.?) body_start = first;
-    }
-    return lastConst(tree, null, name, body_start orelse return null, at);
-}
-
-/// The value of the last `const name` declared between the tokens `from`
-/// and `to`, among `nodes`, or among every node in the file when null.
-fn lastConst(tree: *const Ast, nodes: ?types.Naming, name: []const u8, from: Ast.TokenIndex, to: Ast.TokenIndex) ?Node.Index {
+/// The value of the last `const name` declared among `nodes`, before the
+/// token `to`.
+fn lastConst(tree: *const Ast, nodes: types.Naming, name: []const u8, to: Ast.TokenIndex) ?Node.Index {
     var found: ?Node.Index = null;
-    var found_at = from;
+    var found_at: Ast.TokenIndex = 0;
     var among = nodes;
-    var i: u32 = 0;
-    while (true) : (i += 1) {
-        const node = if (among) |*within| within.next() orelse break else if (i < tree.nodes.len) @as(Node.Index, @fromBackingInt(i)) else break;
+    while (among.next()) |node| {
         const decl = tree.fullVarDecl(node) orelse continue;
         const at = decl.ast.mut_token;
         if (at <= found_at or at >= to) continue;
@@ -911,6 +939,8 @@ test "not reported: a method's result copied, said nothing of, an errdefer, a re
         \\    fn finish(c: *Call) []const u8 { return c.status; }
         \\    /// The call's numeric code.
         \\    fn code(c: *Call) u32 { _ = c; return 3; }
+        \\    /// The call's verb, in capitals.
+        \\    fn verb(c: *Call) []const u8 { _ = c; return "GET"; }
         \\    fn message(c: *Call) ![]const u8 { return c.pool.allocator().dupe(u8, "kept"); }
         \\    fn deinit(c: *Call) void { c.arena.deinit(); }
         \\};
@@ -922,6 +952,9 @@ test "not reported: a method's result copied, said nothing of, an errdefer, a re
         \\fn unknown(gpa: Allocator, s: *Session) []const u8 { defer s.deinit(); return s.name(); }
         \\const Result = struct { status: []const u8, code: u32 = 0 };
         \\fn another(gpa: Allocator) !Result { var call: Call = .{ .arena = .init(gpa), .pool = .init(gpa) }; defer call.deinit(); var out: Result = .{ .status = "" }; var scratch: Result = .{ .status = "" }; scratch.status = call.finish(); _ = scratch; return out; }
+        \\fn whenEmpty(gpa: Allocator) !Result { var call: Call = .{ .arena = .init(gpa), .pool = .init(gpa) }; defer call.deinit(); var out: Result = .{ .status = "" }; var scratch: Result = .{ .status = "" }; out.code = call.code(); if (out.code == 3) scratch.status = call.finish(); _ = scratch; return out; }
+        \\fn beside(gpa: Allocator, kept: *Call) Result { var call: Call = .{ .arena = .init(gpa), .pool = .init(gpa) }; defer call.deinit(); return .{ .status = kept.finish(), .code = call.code() }; }
+        \\fn verb(gpa: Allocator) []const u8 { var call: Call = .{ .arena = .init(gpa), .pool = .init(gpa) }; defer call.deinit(); return call.verb(); }
     , "");
 }
 

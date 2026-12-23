@@ -234,15 +234,31 @@ fn helpersOf(arena: Allocator, t: Types) Allocator.Error![]const Helper {
 }
 
 /// The first thing in `statements`, in source order, to need the
-/// descriptor of `dir`, or to hand it to one of `helpers`.
+/// descriptor of `dir`, or to hand it to one of `helpers`: a use of the
+/// directory by its name, or of a file made from its handle by that one's.
 fn needIn(arena: Allocator, t: Types, statements: []const Node.Index, dir: Dir, helpers: []const Helper) Allocator.Error!?Need {
-    var search: Search = .{ .arena = arena, .tree = t.tree, .dir = dir, .helpers = helpers };
-    var nodes = t.withinEach(statements, .everything);
+    const tree = t.tree;
+    var search: Search = .{ .arena = arena, .tree = tree, .dir = dir, .helpers = helpers };
+    var first: ?Need = null;
+    var end: Ast.TokenIndex = @intCast(tree.tokens.len);
+    var nodes = t.naming(statements, dir.name, .everything);
     while (nodes.next()) |node| {
-        if (try search.in(node)) |need| return need;
-        if (search.reassigned) return null;
+        first = try search.in(node);
+        if (first == null and !search.reassigned) continue;
+        end = tree.firstToken(node);
+        break;
     }
-    return null;
+    for (search.files.items) |file| {
+        var uses = t.naming(statements, file.name, .everything);
+        while (uses.next()) |node| {
+            if (tree.firstToken(node) >= end) break;
+            if (tree.firstToken(node) < file.made) continue;
+            first = search.at(node) orelse continue;
+            end = tree.firstToken(node);
+            break;
+        }
+    }
+    return first;
 }
 
 const Search = struct {
@@ -252,7 +268,7 @@ const Search = struct {
     helpers: []const Helper,
     /// The locals made from the directory's handle: `as_file` of
     /// `const as_file: Io.File = .{ .handle = d.handle, ... };`.
-    files: std.ArrayList([]const u8) = .empty,
+    files: std.ArrayList(struct { name: []const u8, made: Ast.TokenIndex }) = .empty,
     /// Set where the local is assigned again: from there on it may be
     /// another directory, opened another way.
     reassigned: bool = false,
@@ -268,7 +284,7 @@ const Search = struct {
             s.reassigned = s.reassigned or syntax.isName(tree, root, s.dir.name);
         }
         if (tree.fullVarDecl(node)) |decl| if (decl.ast.init_node.unwrap()) |init| {
-            if (s.holdsHandle(init)) try s.files.append(s.arena, tree.tokenSlice(decl.ast.mut_token + 1));
+            if (s.holdsHandle(init)) try s.files.append(s.arena, .{ .name = tree.tokenSlice(decl.ast.mut_token + 1), .made = decl.ast.mut_token });
         };
         return s.at(node);
     }
@@ -308,7 +324,7 @@ const Search = struct {
         const n = ints.unparen(s.tree, node);
         if (s.tree.nodeTag(n) != .identifier) return s.holdsHandle(n);
         const name = s.tree.tokenSlice(s.tree.nodeMainToken(n));
-        for (s.files.items) |file| if (std.mem.eql(u8, file, name)) return true;
+        for (s.files.items) |file| if (std.mem.eql(u8, file.name, name)) return true;
         return false;
     }
 
@@ -410,12 +426,14 @@ test "a directory opened without iterate, then synced through its handle (#208)"
         \\fn made(io: Io, root: Io.Dir) !void { var staging = try root.createDirPathOpen(io, "staging", .{}); defer staging.close(io); const f: Io.File = .{ .handle = staging.handle, .flags = .{ .nonblocking = false } }; try f.sync(io); }
         \\fn absolute(io: Io, path: []const u8) !void { const d = Io.Dir.openDirAbsolute(io, path, .{ .iterate = false }) catch return; defer d.close(io); try std.posix.fdatasync(d.handle); }
         \\fn raw(io: Io, dir: Io.Dir) void { const d = dir.openDir(io, "wal", .{}) catch return; defer d.close(io); _ = std.c.fsync(d.handle); }
+        \\fn listedFirst(io: Io, dir: Io.Dir) !void { var d = try dir.openDir(io, "wal", .{}); defer d.close(io); const f: Io.File = .{ .handle = d.handle, .flags = .{ .nonblocking = false } }; var it = d.iterate(); _ = &it; try f.sync(io); }
     ,
         \\1:72 d synced as_file.sync(io)
         \\2:53 d synced sync(...)
         \\3:57 staging synced f.sync(io)
         \\4:57 d synced std.posix.fdatasync(d.handle)
         \\5:46 d synced std.c.fsync(d.handle)
+        \\6:57 d listed d.iterate()
         \\
     );
 }
@@ -471,6 +489,8 @@ test "not reported: opened to iterate, options not written there, a use O_PATH a
         \\fn allowed(io: Io, dir: Io.Dir) !void { var d = try dir.openDir(io, "src", .{}); defer d.close(io); _ = try d.stat(io); const f = try d.openFile(io, "a", .{}); f.close(io); try d.access(io, "b", .{}); }
         \\fn statted(io: Io, dir: Io.Dir) !void { var d = try dir.openDir(io, "src", .{}); defer d.close(io); const f: Io.File = .{ .handle = d.handle, .flags = .{ .nonblocking = false } }; _ = try f.stat(io); }
         \\fn other(io: Io, dir: Io.Dir, all: Io.Dir) !void { var d = try dir.openDir(io, "src", .{}); defer d.close(io); var it = all.iterate(); _ = &it; const f: Io.File = .{ .handle = all.handle, .flags = .{ .nonblocking = false } }; try f.sync(io); }
+        \\fn earlier(io: Io, dir: Io.Dir) !void { var d = try dir.openDir(io, "src", .{}); defer d.close(io); { const f = try d.createFile(io, "log", .{}); defer f.close(io); try f.sync(io); } const f: Io.File = .{ .handle = d.handle, .flags = .{ .nonblocking = false } }; _ = try f.stat(io); }
+        \\fn beside(io: Io, dir: Io.Dir, log: Log) !void { var d = try dir.openDir(io, "src", .{}); defer d.close(io); try log.sync(d); try std.posix.fsync(log.fileIn(d).handle); }
         \\fn wal(io: Io, dir: Io.Dir) !void { var d = try dir.openDir(io, "wal", .{}); defer d.close(io); const f = try d.createFile(io, "log", .{}); defer f.close(io); try f.sync(io); try std.posix.fdatasync(f.handle); }
         \\fn handedIn(io: Io, dir: Io.Dir) !void { var it = dir.iterate(); _ = try it.next(io); }
         \\fn field(self: *Self, io: Io) !void { self.dir = try self.root.openDir(io, "src", .{}); var it = self.dir.iterate(); _ = &it; }

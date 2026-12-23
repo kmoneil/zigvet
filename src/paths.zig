@@ -134,6 +134,9 @@ pub fn neverReturns(t: Types, statement: Node.Index) bool {
     for ([_][]const u8{ "exit", "abort", "panic", "fatal" }) |word| {
         if (std.mem.eql(u8, name, word)) return true;
     }
+    // Most files have no function that says so, and what a call calls takes
+    // a search.
+    if (!t.mentions(.root, "noreturn")) return false;
     const fn_decl = (t.callee(call.ast.fn_expr) orelse return false)[0];
     const return_type = types.returned(tree, fn_decl) orelse return false;
     return std.mem.eql(u8, tree.getNodeSource(return_type), "noreturn");

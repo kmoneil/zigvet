@@ -8,7 +8,7 @@ file src/cached.zig
 +        if (false) continue;
 
 == told of the path, or of a directory above it
--            if (!try toldOf(arena, tree, &seen, b, probedPath(tree, call))) try addProbe(arena, tree, findings, call, b);
+-            if (!try toldOf(arena, &seen, b, probedPath(tree, call))) try addProbe(arena, tree, findings, call, b);
 +            if (true) try addProbe(arena, tree, findings, call, b);
 
 == a directory above the path, not a name that starts as it does
@@ -98,8 +98,8 @@ file src/cached.zig
 +                entry.value_ptr.* = node;
 
 == a local told of by what it is declared from
--    return tree.nodeTag(path) == .identifier and toldOfSource(tree, seen, b, tree.getNodeSource(path));
-+    return false and tree.nodeTag(path) == .identifier and toldOfSource(tree, seen, b, tree.getNodeSource(path));
+-    return tree.nodeTag(path) == .identifier and toldOfSource(seen, b, tree.getNodeSource(path));
++    return false and tree.nodeTag(path) == .identifier and toldOfSource(seen, b, tree.getNodeSource(path));
 
 == not by the build parameter, which every call is handed
 -            if (std.mem.eql(u8, name, b)) continue;
@@ -133,24 +133,24 @@ file src/cached.zig
 +        .run, .runFallible, .runAllowFail => if (call.ast.params.len > 0 and (true or syntax.isName(tree, receiver, b))) try seen.runs.append(arena, node),
 
 == a probed name resolved to the string its const is made from
--    const known = try knownPath(arena, tree, seen.body, path, 0);
-+    const known = if (literal) try knownPath(arena, tree, seen.body, path, 0) else null;
+-    const known = try knownPath(arena, seen, path, 0);
++    const known = if (literal) try knownPath(arena, seen, path, 0) else null;
 
 == a const of the function, not only of the file
--    while (locals.next()) |found| {
-+    while (if (false) locals.next() else null) |found| {
+-            const value = seen.types.constInit(path) orelse return null;
++            const value = (if (seen.types.isLocal(path)) null else seen.types.constInit(path)) orelse return null;
 
 == a const of the file, not a var
--        if (tree.tokenTag(decl.ast.mut_token) != .keyword_const) return null;
-+        if (false and tree.tokenTag(decl.ast.mut_token) != .keyword_const) return null;
+-            const value = seen.types.constInit(path) orelse return null;
++            const value = seen.types.constInit(path) orelse seen.types.declaredValue(path) orelse return null;
 
-== a local var, not a const
--        return if (tree.tokenTag(decl.ast.mut_token) == .keyword_const) decl.ast.init_node.unwrap() else null;
-+        return decl.ast.init_node.unwrap();
+== a local const, not a var
+-            const value = seen.types.constInit(path) orelse return null;
++            const value = seen.types.constInit(path) orelse seen.types.localInit(path) orelse return null;
 
 == a ++ whose right side is not a string, its start alone known
--            const right = try knownPath(arena, tree, body, rhs, depth + 1) orelse return .{ .text = left.text, .whole = false };
-+            const right = try knownPath(arena, tree, body, rhs, depth + 1) orelse return .{ .text = left.text, .whole = true };
+-            const right = try knownPath(arena, seen, rhs, depth + 1) orelse return .{ .text = left.text, .whole = false };
++            const right = try knownPath(arena, seen, rhs, depth + 1) orelse return .{ .text = left.text, .whole = true };
 
 == of a start alone, only the directories it holds whole
 -    const asked = if (path.whole) path.text else path.text[0 .. std.mem.findScalarLast(u8, path.text, '/') orelse return false];

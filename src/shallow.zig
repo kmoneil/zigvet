@@ -65,7 +65,7 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         const statements = tree.blockStatements(&buffer, block) orelse continue;
         for (statements, 0..) |statement, at| {
             const box = boxRelease(tree, statement) orelse continue;
-            const fill = filled(tree, statements[at + 1 ..], box) orelse continue;
+            const fill = filled(t, statements[at + 1 ..], box) orelse continue;
             if (t.inTest(statement)) continue;
             const after = statements[at + 1 + fill.at + 1 ..];
             const point, const failing = failsAfter(t, after, box) orelse continue;
@@ -111,8 +111,11 @@ fn boxRelease(tree: *const Ast, statement: Node.Index) ?Box {
 /// stores to, `p.*` or a field of `p`.
 const Fill = struct { at: usize, function: Node.Index, place: Node.Index };
 
-fn filled(tree: *const Ast, statements: []const Node.Index, box: Box) ?Fill {
-    for (statements, 0..) |statement, at| {
+fn filled(t: Types, statements: []const Node.Index, box: Box) ?Fill {
+    const tree = t.tree;
+    var naming = t.mentioning(statements, box.name);
+    while (naming.next()) |at| {
+        const statement = statements[at];
         if (releases(tree, statement, box.name)) return null;
         if (tree.nodeTag(statement) != .assign) continue;
         const place, const value = tree.nodeData(statement).node_and_node;
@@ -181,7 +184,9 @@ fn empties(tree: *const Ast, statement: Node.Index, name: []const u8) bool {
 /// write one right after the fill.
 fn hintFor(arena: Allocator, t: Types, later: []const Node.Index, box: Box, fill: Fill) Allocator.Error![]const u8 {
     const tree = t.tree;
-    for (later) |statement| {
+    var naming = t.mentioning(later, box.name);
+    while (naming.next()) |at| {
+        const statement = later[at];
         if (!releases(tree, statement, box.name)) continue;
         return arena.print("move `{s};` up to right after the fill, so a failure before it cannot skip it", .{tree.getNodeSource(statement)});
     }
@@ -356,6 +361,14 @@ test "not reported: released after the fill, nothing fails after it, another all
         \\    const t = try gpa.create(Tree);
         \\    errdefer gpa.destroy(t);
         \\    other.* = try Tree.build(gpa);
+        \\    try check(gpa);
+        \\    return t;
+        \\}
+        \\fn listed(gpa: Allocator, all: []Tree) !*Tree {
+        \\    const t = try gpa.create(Tree);
+        \\    errdefer gpa.destroy(t);
+        \\    t.index = 0;
+        \\    all[t.index] = try Tree.build(gpa);
         \\    try check(gpa);
         \\    return t;
         \\}

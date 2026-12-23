@@ -28,8 +28,8 @@ file src/remainder.zig
 +        if (false and wrap.calledBetween(t, function, quotient.call, tree.firstToken(quotient.call), node, a)) continue;
 
 == nothing assigned between the division and the subtraction
--        if (wrap.changedBetween(tree, t.parents, function, quotient.call, node, a, quotient.local)) continue;
-+        if (false and wrap.changedBetween(tree, t.parents, function, quotient.call, node, a, quotient.local)) continue;
+-        if (wrap.changedBetween(t, function, quotient.call, node, a, quotient.local)) continue;
++        if (false and wrap.changedBetween(t, function, quotient.call, node, a, quotient.local)) continue;
 
 == a floor division, not a truncating one
 -    if (params.len != 2 or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(call)), "@divFloor")) return null;

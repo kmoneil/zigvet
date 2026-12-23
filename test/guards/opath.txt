@@ -28,8 +28,8 @@ file src/opath.zig
 +            const need = try needIn(arena, t, statements[0 * at ..], opened.dir, helpers.?) orelse continue;
 
 == up to where the local is assigned again
--        if (search.reassigned) return null;
-+        if (false and search.reassigned) return null;
+-        if (first == null and !search.reassigned) continue;
++        if (first == null) continue;
 
 == only the methods that need the descriptor
 -                if (methods.get(name)) |use| return .{ .use = use, .call = node };
@@ -40,7 +40,7 @@ file src/opath.zig
 +            } else if (s.isFile(receiver)) {
 
 == a file made from the directory's handle, not one opened under it
--        for (s.files.items) |file| if (std.mem.eql(u8, file, name)) return true;
+-        for (s.files.items) |file| if (std.mem.eql(u8, file.name, name)) return true;
 +        if (name.len > 0) return true;
 
 == fsync of the directory's handle, not another's
@@ -66,3 +66,11 @@ file src/opath.zig
 == one call followed, and no further
 -            const need = try needIn(arena, t, &.{body}, .{ .name = tree.tokenSlice(param_name) }, &.{}) orelse continue;
 +            const need = try needIn(arena, t, &.{body}, .{ .name = tree.tokenSlice(param_name) }, helpers.items) orelse continue;
+
+== a file's own use before the directory's, not after it
+-            if (tree.firstToken(node) >= end) break;
++            if (end == 0) break;
+
+== a file used after it is made, not another of its name before
+-            if (tree.firstToken(node) < file.made) continue;
++            if (file.made == 0) continue;

@@ -118,41 +118,41 @@ file src/cancel.zig
 +        _ = handed.contains(tree.tokenSlice(proto.name_token orelse return false));
 
 == a task with no wait in a defer (#287)
--        if (try r.holdsWait(body, true)) return false;
-+        if (false and try r.holdsWait(body, true)) return false;
+-        if (try r.defersWait(body)) return false;
++        if (false and try r.defersWait(body)) return false;
 
 == a wait by name, not any Io call (#287)
--            if (isWait(syntax.lastName(tree, callee) orelse "")) return true;
-+            if (true or isWait(syntax.lastName(tree, callee) orelse "")) return true;
+-            if (isWait(syntax.lastName(r.tree, callee) orelse "")) return true;
++            if (true or isWait(syntax.lastName(r.tree, callee) orelse "")) return true;
 
 == a while with no else (#287)
--            return loop.ast.cond_expr == call and loop.ast.else_expr == .none and try r.endsBody(body, use);
-+            return loop.ast.cond_expr == call and try r.endsBody(body, use);
+-            return loop.ast.cond_expr == call and loop.ast.else_expr == .none and r.endsBody(body, use);
++            return loop.ast.cond_expr == call and r.endsBody(body, use);
 
 == a loop that is a statement of the task's body (#287)
 -        const at = std.mem.findScalar(Node.Index, statements, loop) orelse return false;
 +        const at = std.mem.findScalar(Node.Index, statements, loop) orelse return true;
 
 == nothing after the loop but a return (#287)
--            if (r.tree.nodeTag(statement) != .@"return" or try r.holdsWait(statement, false)) return false;
-+            if (try r.holdsWait(statement, false)) return false;
+-            if (r.tree.nodeTag(statement) != .@"return" or r.holdsWait(statement)) return false;
++            if (r.holdsWait(statement)) return false;
 
 == a return after the loop that does not wait (#287)
--            if (r.tree.nodeTag(statement) != .@"return" or try r.holdsWait(statement, false)) return false;
+-            if (r.tree.nodeTag(statement) != .@"return" or r.holdsWait(statement)) return false;
 +            if (r.tree.nodeTag(statement) != .@"return") return false;
 
 == orelse return that does not wait (#287)
--            .@"return" => !try r.holdsWait(handler, false),
+-            .@"return" => !r.holdsWait(handler),
 +            .@"return" => true,
 
 == orelse break out of a loop that ends the task (#287)
--            .@"break" => if (brokenLoop(t, handler)) |loop| try r.endsBody(body, loop) else false,
+-            .@"break" => if (brokenLoop(t, handler)) |loop| r.endsBody(body, loop) else false,
 +            .@"break" => true,
 
 == not orelse continue, or anything else (#287)
--            .@"break" => if (brokenLoop(t, handler)) |loop| try r.endsBody(body, loop) else false,
+-            .@"break" => if (brokenLoop(t, handler)) |loop| r.endsBody(body, loop) else false,
 -            else => false,
-+            .@"break" => if (brokenLoop(t, handler)) |loop| try r.endsBody(body, loop) else false,
++            .@"break" => if (brokenLoop(t, handler)) |loop| r.endsBody(body, loop) else false,
 +            else => true,
 
 == a callee of the file's own whose written-out set has no Canceled (#295)

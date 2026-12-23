@@ -64,7 +64,7 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         const signed = ints.signOf(t, operand, 0) == .signed;
         const sat: Saturating = .{ .node = node, .operand = operand, .amount = ints.unparen(tree, rhs), .up = up, .signed = signed };
         const ruled = ruledOut(t, sat) orelse continue;
-        if (wrap.changedBetween(tree, t.parents, function, ruled.statement, node, operand, null)) continue;
+        if (wrap.changedBetween(t, function, ruled.statement, node, operand, null)) continue;
         if (wrap.calledBetween(t, function, ruled.statement, tree.lastToken(ruled.statement), node, operand)) continue;
         const operator = tree.tokenSlice(tree.nodeMainToken(node));
         try findings.append(arena, .{

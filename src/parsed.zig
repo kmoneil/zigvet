@@ -89,7 +89,7 @@ fn unbounded(lengths: *Lengths, node: Node.Index, side: Node.Index, other: Node.
     if (try lengths.short(value.call, value.text)) return null;
     const local = value.local orelse return value;
     const function = t.enclosingFn(node) orelse return null;
-    if (wrap.changedBetween(tree, t.parents, function, value.call, node, local, null)) return null;
+    if (wrap.changedBetween(t, function, value.call, node, local, null)) return null;
     if (boundedBefore(tree, tree.tokenSlice(tree.nodeMainToken(local)), tree.lastToken(value.call), tree.firstToken(node))) return null;
     return value;
 }
@@ -167,10 +167,11 @@ const Lengths = struct {
             at -= 1;
             const held = l.held.?[at];
             const token = tree.nodeMainToken(held.comparison);
+            // The rest are of other functions.
             if (token < tree.firstToken(function)) break;
             if (token >= tree.firstToken(call) or !syntax.sameTokens(tree, held.text, n)) continue;
             if (!holdsAt(t, held.comparison, held.when, call)) continue;
-            return !wrap.changedBetween(tree, t.parents, function, held.comparison, call, n, null);
+            return !wrap.changedBetween(t, function, held.comparison, call, n, null);
         }
         return false;
     }

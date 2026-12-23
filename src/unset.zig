@@ -438,7 +438,8 @@ const Local = struct {
     /// fill it some other way than field by field, or none of its fields
     /// is assigned through it, or it is not handed on.
     fn follow(l: *Local, arena: Allocator, later: []const Node.Index) Allocator.Error!bool {
-        for (later) |statement| if (!try l.walk(arena, statement)) return false;
+        var naming = l.t.mentioning(later, l.name);
+        while (naming.next()) |at| if (!try l.walk(arena, later[at])) return false;
         return l.assigned and l.leaves;
     }
 

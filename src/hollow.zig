@@ -90,7 +90,7 @@ fn judge(arena: Allocator, t: types.Types, node: Node.Index, store: Store, findi
     };
     const body = t.bodyAround(node) orelse return;
     const unwrap = try unwrapped(arena, t, body, store, node) orelse return;
-    if (kind == .generic and asksTypeInfo(tree, body, given.payload)) return;
+    if (kind == .generic and asksTypeInfo(t, body, given.payload)) return;
     try findings.append(arena, .{
         .offset = tree.tokenStart(store.first),
         .hint = hint,
@@ -232,14 +232,14 @@ fn typeParameter(t: types.Types, name: Node.Index) bool {
 
 /// Whether `body` asks `@typeInfo` about `payload`, written the same way:
 /// code that decides by its kind, as one that reads a pointer aside does.
-fn asksTypeInfo(tree: *const Ast, body: Node.Index, payload: Node.Index) bool {
+fn asksTypeInfo(t: types.Types, body: Node.Index, payload: Node.Index) bool {
+    const tree = t.tree;
     const first = tree.firstToken(payload);
     const last = tree.lastToken(payload);
-    var token = tree.firstToken(body);
-    while (token + 2 <= tree.lastToken(body)) : (token += 1) {
-        if (tree.tokenTag(token) != .builtin or !std.mem.eql(u8, tree.tokenSlice(token), "@typeInfo")) continue;
-        if (tree.tokenTag(token + 1) != .l_paren) continue;
-        if (sameTokens(tree, token + 2, first, last) and tree.tokenTag(token + 2 + (last - first) + 1) == .r_paren) return true;
+    for (t.mentionsIn(body, tree.tokenSlice(first))) |mention| {
+        const token = mention.token;
+        if (!std.mem.eql(u8, tree.tokenSlice(token - 2), "@typeInfo")) continue;
+        if (sameTokens(tree, token, first, last) and tree.tokenTag(token + (last - first) + 1) == .r_paren) return true;
     }
     return false;
 }

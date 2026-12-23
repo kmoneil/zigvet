@@ -8,8 +8,8 @@ file src/parsed.zig
 +    if (false and widerThan(t, other, value.bits)) return null;
 
 == a local assigned again before the arithmetic
--    if (wrap.changedBetween(tree, t.parents, function, value.call, node, local, null)) return null;
-+    if (false and wrap.changedBetween(tree, t.parents, function, value.call, node, local, null)) return null;
+-    if (wrap.changedBetween(t, function, value.call, node, local, null)) return null;
++    if (false and wrap.changedBetween(t, function, value.call, node, local, null)) return null;
 
 == a value bounded before the arithmetic
 -    if (boundedBefore(tree, tree.tokenSlice(tree.nodeMainToken(local)), tree.lastToken(value.call), tree.firstToken(node))) return null;
@@ -60,7 +60,7 @@ file src/parsed.zig
 +            if (false and !holdsAt(t, held.comparison, held.when, call)) continue;
 
 == the text is the one whose length was held (#501)
--            return !wrap.changedBetween(tree, t.parents, function, held.comparison, call, n, null);
+-            return !wrap.changedBetween(t, function, held.comparison, call, n, null);
 +            return true;
 
 == the length is the text's own (#501)
@@ -71,9 +71,6 @@ file src/parsed.zig
 -            if (token >= tree.firstToken(call) or !syntax.sameTokens(tree, held.text, n)) continue;
 +            if (!syntax.sameTokens(tree, held.text, n)) continue;
 
-== held in the same function (#501)
--            if (token < tree.firstToken(function)) break;
-+            if (false and token < tree.firstToken(function)) break;
 
 == one side of an `and` that is false says nothing (#501)
 -                if ((tag == .bool_and) != when) return false;

@@ -243,6 +243,10 @@ const Rule = struct {
     /// Each catch `waitsDropped` reported, which a task's walk may come to
     /// again and is to report once.
     waited: std.AutoHashMapUnmanaged(Node.Index, void) = .empty,
+    /// By a function's name, where it is declared: `endsTasks`.
+    ending: std.AutoHashMapUnmanaged(Ast.TokenIndex, bool) = .empty,
+    /// By a task's body, whether it waits in a `defer`: `defersWait`.
+    deferring: std.AutoHashMapUnmanaged(Node.Index, bool) = .empty,
 
     /// Reports every wait whose error is dropped in a loop, with
     /// `catch {}` or `catch continue`, in a function that is given its Io,
@@ -483,7 +487,14 @@ const Rule = struct {
     fn endsTasks(r: *Rule, proto: Ast.full.FnProto, handed: *const std.StringHashMapUnmanaged(void)) Allocator.Error!bool {
         const tree = r.tree;
         if (proto.visib_token != null or proto.extern_export_inline_token != null) return false;
-        const name = tree.tokenSlice(proto.name_token orelse return false);
+        const token = proto.name_token orelse return false;
+        const known = try r.ending.getOrPut(r.arena, token);
+        if (!known.found_existing) known.value_ptr.* = try r.calledAsTasksOnly(tree.tokenSlice(token), handed);
+        return known.value_ptr.*;
+    }
+
+    fn calledAsTasksOnly(r: *Rule, name: []const u8, handed: *const std.StringHashMapUnmanaged(void)) Allocator.Error!bool {
+        const tree = r.tree;
         var called = false;
         for (0..tree.nodes.len) |i| {
             const node: Node.Index = @fromBackingInt(@intCast(i));
@@ -511,45 +522,53 @@ const Rule = struct {
         const proto = tree.fullFnProto(&proto_buffer, tree.nodeData(task).node_and_node[0]).?;
         if (!handed.contains(tree.tokenSlice(proto.name_token orelse return false))) return false;
         const body = tree.nodeData(task).node_and_node[1];
-        if (try r.holdsWait(body, true)) return false;
+        if (try r.defersWait(body)) return false;
         const use = t.parents[@backingInt(call)].unwrap() orelse return false;
         if (tree.fullWhile(use)) |loop| {
-            return loop.ast.cond_expr == call and loop.ast.else_expr == .none and try r.endsBody(body, use);
+            return loop.ast.cond_expr == call and loop.ast.else_expr == .none and r.endsBody(body, use);
         }
         if (tree.nodeTag(use) != .@"orelse" or tree.nodeData(use).node_and_node[0] != call) return false;
         const handler = tree.nodeData(use).node_and_node[1];
         return switch (tree.nodeTag(handler)) {
-            .@"return" => !try r.holdsWait(handler, false),
-            .@"break" => if (brokenLoop(t, handler)) |loop| try r.endsBody(body, loop) else false,
+            .@"return" => !r.holdsWait(handler),
+            .@"break" => if (brokenLoop(t, handler)) |loop| r.endsBody(body, loop) else false,
             else => false,
         };
     }
 
     /// Whether `loop` is a statement of `body`, a task's, with nothing after
     /// it but a `return` that does not wait: leaving the loop ends the task.
-    fn endsBody(r: *Rule, body: Node.Index, loop: Node.Index) Allocator.Error!bool {
+    fn endsBody(r: *const Rule, body: Node.Index, loop: Node.Index) bool {
         var buffer: [2]Node.Index = undefined;
         const statements = r.tree.blockStatements(&buffer, body) orelse return false;
         const at = std.mem.findScalar(Node.Index, statements, loop) orelse return false;
         for (statements[at + 1 ..]) |statement| {
-            if (r.tree.nodeTag(statement) != .@"return" or try r.holdsWait(statement, false)) return false;
+            if (r.tree.nodeTag(statement) != .@"return" or r.holdsWait(statement)) return false;
         }
         return true;
     }
 
-    /// Whether `node` holds a wait, outside nested functions and types;
-    /// with `deferred`, one in a `defer`.
-    fn holdsWait(r: *Rule, node: Node.Index, deferred: bool) Allocator.Error!bool {
-        const tree = r.tree;
-        if (children.isNested(tree.nodeTag(node))) return false;
-        if (deferred and tree.nodeTag(node) == .@"defer") return r.holdsWait(node, false);
-        if (!deferred) if (ioCallee(tree, node)) |callee| {
-            if (isWait(syntax.lastName(tree, callee) orelse "")) return true;
-        };
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try children.append(r.arena, tree, node, &nodes);
-        for (nodes.items) |child| if (try r.holdsWait(child, deferred)) return true;
+    /// Whether `node` holds a wait, outside nested functions and types.
+    fn holdsWait(r: *const Rule, node: Node.Index) bool {
+        var nodes = r.types.within(node, .and_defers);
+        while (nodes.next()) |n| {
+            const callee = ioCallee(r.tree, n) orelse continue;
+            if (isWait(syntax.lastName(r.tree, callee) orelse "")) return true;
+        }
         return false;
+    }
+
+    /// Whether a `defer` in `body`, a task's, waits. Read once for each,
+    /// however many calls there are in it.
+    fn defersWait(r: *Rule, body: Node.Index) Allocator.Error!bool {
+        const known = try r.deferring.getOrPut(r.arena, body);
+        if (known.found_existing) return known.value_ptr.*;
+        known.value_ptr.* = false;
+        var nodes = r.types.within(body, .and_defers);
+        while (nodes.next()) |n| {
+            if (r.tree.nodeTag(n) == .@"defer" and r.holdsWait(n)) known.value_ptr.* = true;
+        }
+        return known.value_ptr.*;
     }
 
     /// Reports what `node` drops in a loop and outside a `defer`. Nested

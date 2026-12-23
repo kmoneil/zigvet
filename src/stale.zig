@@ -99,7 +99,9 @@ const Local = struct {
     /// block after its declaration, that the original is used after.
     fn check(l: *Local, arena: Allocator, t: Types, later: []const Node.Index, findings: *std.ArrayList(Finding)) Allocator.Error!void {
         const tree = t.tree;
-        for (later, 0..) |statement, k| {
+        var naming = t.mentioning(later, l.name);
+        while (naming.next()) |k| {
+            const statement = later[k];
             var nodes = t.within(statement, .no_defers);
             while (nodes.next()) |node| {
                 const copy = l.copyAt(tree, node) orelse continue;
@@ -169,7 +171,7 @@ const Local = struct {
         if (copy.literal != null) return false;
         const parent = t.parents[@backingInt(copy.value)].unwrap() orelse return false;
         const mark = if (tree.fullVarDecl(parent)) |decl| tree.tokenSlice(decl.ast.mut_token + 1) else tree.getNodeSource(tree.nodeData(parent).node_and_node[0]);
-        var nodes = t.withinEach(rest, .and_defers);
+        var nodes = t.naming(rest, l.name, .and_defers);
         while (nodes.next()) |node| {
             if (tree.nodeTag(node) != .assign) continue;
             const place, const value = tree.nodeData(node).node_and_node;

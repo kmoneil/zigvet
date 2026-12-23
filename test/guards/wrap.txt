@@ -8,8 +8,8 @@ file src/wrap.zig
 +        if (false and !syntax.sameTokens(tree, operand, unparen(tree, a)) and !syntax.sameTokens(tree, operand, unparen(tree, b))) continue;
 
 == nothing changed between the sum and the test
--        if (changedBetween(tree, t.parents, function, sum.add, node, operand, sum.local)) continue;
-+        if (false and changedBetween(tree, t.parents, function, sum.add, node, operand, sum.local)) continue;
+-        if (changedBetween(t, function, sum.add, node, operand, sum.local)) continue;
++        if (false and changedBetween(t, function, sum.add, node, operand, sum.local)) continue;
 
 == a loop around the test and not the sum counts whole
 -                if (sum_at >= first and sum_at <= last) continue;
@@ -22,9 +22,6 @@ file src/wrap.zig
 -    const local = sum.local orelse return false;
 +    const local = sum.local orelse return true;
 
-== nothing in the sum shown signed
--    if (sign == .signed) return false;
-+    if (false and sign == .signed) return false;
 
 == both operands show their sign, or one is as wide as usize (#499)
 -        if (signShown(t, a, 0) and signShown(t, b, 0)) return true;

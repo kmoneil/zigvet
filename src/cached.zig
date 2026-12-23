@@ -144,7 +144,8 @@ const ints = @import("ints.zig");
 const kept = @import("kept.zig");
 const report = @import("report.zig");
 const syntax = @import("syntax.zig");
-const Types = @import("types.zig").Types;
+const types = @import("types.zig");
+const Types = types.Types;
 const Finding = report.Finding;
 
 /// Appends a finding for every directory a build function lists, every
@@ -165,13 +166,14 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         const param = buildParam(tree, proto);
         if (param) |own| try fed(arena, tree, findings, body, own);
         const b = param orelse buildLocal(tree, proto, body) orelse continue;
-        var seen: Seen = .{ .body = body, .handed = param == null };
+        var held: [2]Node.Index = undefined;
+        var seen: Seen = .{ .types = t, .statements = tree.blockStatements(&held, body).?, .handed = param == null };
         try scan(arena, tree, body, b, false, &seen, &helpers);
         if (seen.poisoned) continue;
         try addReads(arena, tree, findings, &seen, b, &before_cache);
         if (seen.handed) continue;
         for (seen.probes.items) |call| {
-            if (!try toldOf(arena, tree, &seen, b, probedPath(tree, call))) try addProbe(arena, tree, findings, call, b);
+            if (!try toldOf(arena, &seen, b, probedPath(tree, call))) try addProbe(arena, tree, findings, call, b);
         }
         try addRuns(arena, tree, findings, &seen, b, &before_cache);
         // Told of the directory, when a walk goes on into those under it.
@@ -484,8 +486,10 @@ fn buildLocal(tree: *const Ast, proto: Ast.full.FnProto, body: Node.Index) ?[]co
 
 /// What a function's body does that the rule asks about.
 const Seen = struct {
-    /// The function's body, where a local a call is made on is declared.
-    body: Node.Index,
+    types: Types,
+    /// The function's statements, where a local a call is made on is
+    /// declared.
+    statements: []const Node.Index,
     /// Whether the build is named by a local (`buildLocal`), not a
     /// parameter: only its reads of the environment are noted.
     handed: bool = false,
@@ -537,7 +541,8 @@ const Helpers = struct {
     /// What the function of the file named `name` tells by its own calls;
     /// null when no function, or more than one, has the name. What it
     /// calls in turn is not followed.
-    fn of(helpers: *Helpers, arena: Allocator, tree: *const Ast, name: []const u8) Allocator.Error!?Tells {
+    fn of(helpers: *Helpers, arena: Allocator, t: Types, name: []const u8) Allocator.Error!?Tells {
+        const tree = t.tree;
         if (helpers.tells.get(name)) |tells| return tells;
         const fns = helpers.fns orelse fns: {
             var fns: std.StringHashMapUnmanaged(?Node.Index) = .empty;
@@ -554,7 +559,8 @@ const Helpers = struct {
         };
         const decl = (fns.get(name) orelse return null) orelse return null;
         const body = tree.nodeData(decl).node_and_node[1];
-        var seen: Seen = .{ .body = body };
+        var held: [2]Node.Index = undefined;
+        var seen: Seen = .{ .types = t, .statements = tree.blockStatements(&held, body).? };
         try scan(arena, tree, body, "", false, &seen, null);
         const tells: Tells = .{
             .told = seen.told.items.len > 0,
@@ -577,7 +583,7 @@ fn scan(arena: Allocator, tree: *const Ast, node: Node.Index, b: []const u8, in_
     try noteCall(arena, tree, node, b, in_loop, seen, helpers);
     try noteEnviron(arena, tree, node, b, seen);
     if (!seen.handed) if (answered(tree, node)) |asked| {
-        if (probesRoot(tree, asked, b, seen.body)) try seen.probes.append(arena, asked);
+        if (probesRoot(seen, asked, b)) try seen.probes.append(arena, asked);
     };
     const loop = in_loop or tree.fullWhile(node) != null or tree.fullFor(node) != null;
     var nodes: std.ArrayList(Node.Index) = .empty;
@@ -752,7 +758,7 @@ fn program(tree: *const Ast, node: Node.Index) []const u8 {
 /// calls, taken as them: a `dependOn...` there tells of what `call` is
 /// handed, and a `poisonCache` there turns the cache off here.
 fn noteHelper(arena: Allocator, tree: *const Ast, node: Node.Index, call: Ast.full.Call, in_loop: bool, seen: *Seen, helpers: *Helpers) Allocator.Error!void {
-    const tells = try helpers.of(arena, tree, tree.tokenSlice(tree.nodeMainToken(call.ast.fn_expr))) orelse return;
+    const tells = try helpers.of(arena, seen.types, tree.tokenSlice(tree.nodeMainToken(call.ast.fn_expr))) orelse return;
     if (tells.told) try seen.told.append(arena, node);
     if (tells.depends) seen.depends = true;
     if (tells.depends and (in_loop or tells.depends_in_loop)) seen.depends_in_loop = true;
@@ -835,9 +841,10 @@ fn callsOff(tree: *const Ast, node: Node.Index) bool {
 
 /// Whether `node`, a call, asks after a path of the build root: `access`,
 /// `statFile`, `openFile`, or `openDir` without `.iterate = true`, which is
-/// a listing, with the root in it or called on a local of `body` declared
+/// a listing, with the root in it or called on a local declared
 /// from it.
-fn probesRoot(tree: *const Ast, node: Node.Index, b: []const u8, body: Node.Index) bool {
+fn probesRoot(seen: *const Seen, node: Node.Index, b: []const u8) bool {
+    const tree = seen.types.tree;
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, node).?;
     if (tree.nodeTag(call.ast.fn_expr) != .field_access) return false;
@@ -850,7 +857,7 @@ fn probesRoot(tree: *const Ast, node: Node.Index, b: []const u8, body: Node.Inde
     if (hasField(tree, call.ast.params[call.ast.params.len - 1], "iterate", "true")) return false;
     if (namesRoot(tree, tree.firstToken(node), tree.lastToken(node), b)) return true;
     if (tree.nodeTag(receiver) != .identifier) return false;
-    return declaredFromRoot(tree, body, tree.tokenSlice(tree.nodeMainToken(receiver)), b);
+    return declaredFromRoot(seen, tree.tokenSlice(tree.nodeMainToken(receiver)), b);
 }
 
 /// Whether the tokens from `first` to `last` reach a build's root: `b.root`
@@ -867,23 +874,22 @@ fn namesRoot(tree: *const Ast, first: Ast.TokenIndex, last: Ast.TokenIndex, b: [
     return false;
 }
 
-/// Whether the local `name` is declared in `body`, alone or as one of a
+/// Whether the local `name` is declared in the function, alone or as one of a
 /// destructure's, from something that reaches a build's root.
-fn declaredFromRoot(tree: *const Ast, body: Node.Index, name: []const u8, b: []const u8) bool {
-    var declarations: Declarations = .{ .tree = tree, .body = body, .name = name };
+fn declaredFromRoot(seen: *const Seen, name: []const u8, b: []const u8) bool {
+    const tree = seen.types.tree;
+    var declarations: Declarations = .of(seen, name);
     while (declarations.next()) |found| {
         if (namesRoot(tree, tree.firstToken(found.node), tree.lastToken(found.node), b)) return true;
     }
     return false;
 }
 
-/// The declarations in a function's `body` of the local `name`, alone or
-/// as one of a destructure's.
+/// The declarations in a function of the local `name`, alone or as one of
+/// a destructure's, in source order.
 const Declarations = struct {
-    tree: *const Ast,
-    body: Node.Index,
+    nodes: types.Naming,
     name: []const u8,
-    at: usize = 0,
 
     const Found = struct {
         /// The declaration, or the whole destructure.
@@ -892,15 +898,19 @@ const Declarations = struct {
         value: ?Node.Index,
     };
 
+    fn of(seen: *const Seen, name: []const u8) Declarations {
+        // Nothing declares most names asked about, a parameter's: each
+        // mention of one is not looked into.
+        const declared = for (seen.types.mentioning(seen.statements, name).words) |word| switch (seen.types.tree.tokenTag(word.token - 1)) {
+            .keyword_const, .keyword_var => break true,
+            else => {},
+        } else false;
+        return .{ .nodes = seen.types.naming(if (declared) seen.statements else &.{}, name, .everything), .name = name };
+    }
+
     fn next(it: *Declarations) ?Found {
-        const tree = it.tree;
-        const first = tree.firstToken(it.body);
-        const last = tree.lastToken(it.body);
-        while (it.at < tree.nodes.len) {
-            const node: Node.Index = @fromBackingInt(@intCast(it.at));
-            it.at += 1;
-            const at = tree.firstToken(node);
-            if (at < first or at > last) continue;
+        const tree = it.nodes.t.tree;
+        while (it.nodes.next()) |node| {
             if (tree.fullVarDecl(node)) |decl| {
                 if (std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token + 1), it.name)) return .{ .node = node, .value = decl.ast.init_node.unwrap() };
             } else if (tree.nodeTag(node) == .assign_destructure) {
@@ -925,9 +935,10 @@ fn probedPath(tree: *const Ast, node: Node.Index) Node.Index {
 /// calls to a function that makes one, names `path`: its tokens, or for a
 /// path whose text the syntax shows a directory above it, `"db"` or `"."`
 /// for `"db/seeds.zig"`; or, for a local, what it is declared from.
-fn toldOf(arena: Allocator, tree: *const Ast, seen: *const Seen, b: []const u8, path: Node.Index) Allocator.Error!bool {
+fn toldOf(arena: Allocator, seen: *const Seen, b: []const u8, path: Node.Index) Allocator.Error!bool {
+    const tree = seen.types.tree;
     const literal = tree.nodeTag(path) == .string_literal;
-    const known = try knownPath(arena, tree, seen.body, path, 0);
+    const known = try knownPath(arena, seen, path, 0);
     for (seen.told.items) |call| {
         const last = tree.lastToken(call);
         var token = tree.firstToken(call);
@@ -936,7 +947,7 @@ fn toldOf(arena: Allocator, tree: *const Ast, seen: *const Seen, b: []const u8, 
             if (!literal and sameTokensAt(tree, token, last, path)) return true;
         }
     }
-    return tree.nodeTag(path) == .identifier and toldOfSource(tree, seen, b, tree.getNodeSource(path));
+    return tree.nodeTag(path) == .identifier and toldOfSource(seen, b, tree.getNodeSource(path));
 }
 
 /// What the syntax shows of a path's text: all of it, or its start.
@@ -947,53 +958,37 @@ const Known = struct {
 };
 
 /// The text of `path` as far as the syntax shows it: a string's, or, for
-/// a name, that of the `const` of the function's `body` or of the file it
-/// is declared from; through `++`, the strings up to the first part that is
+/// a name, that of the `const` of the function or of the file it is, not a
+/// `var`, which may be given another; through `++`, the strings up to the first part that is
 /// not one (`"patches/"` of `"patches/" ++ version`, #374). Null when it
 /// does not start with a string.
-fn knownPath(arena: Allocator, tree: *const Ast, body: Node.Index, path: Node.Index, depth: u8) Allocator.Error!?Known {
+fn knownPath(arena: Allocator, seen: *const Seen, path: Node.Index, depth: u8) Allocator.Error!?Known {
+    const tree = seen.types.tree;
     if (depth > 8) return null;
     switch (tree.nodeTag(path)) {
-        .grouped_expression => return knownPath(arena, tree, body, tree.nodeData(path).node_and_token[0], depth + 1),
+        .grouped_expression => return knownPath(arena, seen, tree.nodeData(path).node_and_token[0], depth + 1),
         .string_literal => return .{ .text = std.mem.trim(u8, tree.tokenSlice(tree.nodeMainToken(path)), "\""), .whole = true },
         .array_cat => {
             const lhs, const rhs = tree.nodeData(path).node_and_node;
-            const left = try knownPath(arena, tree, body, lhs, depth + 1) orelse return null;
+            const left = try knownPath(arena, seen, lhs, depth + 1) orelse return null;
             if (!left.whole) return left;
-            const right = try knownPath(arena, tree, body, rhs, depth + 1) orelse return .{ .text = left.text, .whole = false };
+            const right = try knownPath(arena, seen, rhs, depth + 1) orelse return .{ .text = left.text, .whole = false };
             return .{ .text = try std.mem.concat(arena, u8, &.{ left.text, right.text }), .whole = right.whole };
         },
         .identifier => {
-            const value = constValue(tree, body, tree.tokenSlice(tree.nodeMainToken(path))) orelse return null;
-            return knownPath(arena, tree, body, value, depth + 1);
+            const value = seen.types.constInit(path) orelse return null;
+            return knownPath(arena, seen, value, depth + 1);
         },
         else => return null,
     }
 }
 
-/// The value of the `const` named `name`, declared in `body` or at the top
-/// of the file. Not a `var`, which may be given another, nor one of a
-/// destructure.
-fn constValue(tree: *const Ast, body: Node.Index, name: []const u8) ?Node.Index {
-    var locals: Declarations = .{ .tree = tree, .body = body, .name = name };
-    while (locals.next()) |found| {
-        const decl = tree.fullVarDecl(found.node) orelse return null;
-        return if (tree.tokenTag(decl.ast.mut_token) == .keyword_const) decl.ast.init_node.unwrap() else null;
-    }
-    for (tree.rootDecls()) |member| {
-        const decl = tree.fullVarDecl(member) orelse continue;
-        if (!std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token + 1), name)) continue;
-        if (tree.tokenTag(decl.ast.mut_token) != .keyword_const) return null;
-        return decl.ast.init_node.unwrap();
-    }
-    return null;
-}
-
 /// Whether one of `seen.told` names a name of what the local `local` is
 /// declared from, other than `b`: `dir` for `sub` of `const root, const
 /// sub = switch (dir) { ... }` (#248).
-fn toldOfSource(tree: *const Ast, seen: *const Seen, b: []const u8, local: []const u8) bool {
-    var declarations: Declarations = .{ .tree = tree, .body = seen.body, .name = local };
+fn toldOfSource(seen: *const Seen, b: []const u8, local: []const u8) bool {
+    const tree = seen.types.tree;
+    var declarations: Declarations = .of(seen, local);
     while (declarations.next()) |found| {
         const value = found.value orelse continue;
         const last = tree.lastToken(value);
