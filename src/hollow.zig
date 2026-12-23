@@ -39,7 +39,9 @@
 //! Not reported: a payload type that keeps a flag (an integer, a struct,
 //! an array), or one the file does not show (`Session`, from another
 //! file); a place assigned whole, or whose address is taken (`&dst.*`),
-//! before the unwrap, which may store a defined value; an unwrap in
+//! before the unwrap, or a method called on what holds it, or a call
+//! handed that (`p.scan()` for `p.peeked`, #486), any of which may store a
+//! defined value; an unwrap in
 //! another branch of an `if` or a `switch` than the store; a store or an
 //! unwrap in a `defer` or `errdefer`, which runs when the block is left; a
 //! generic payload whose type the function asks `@typeInfo` about, as code
@@ -67,29 +69,41 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
     if (std.mem.find(u8, tree.source, "undefined") == null) return;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
-        const store = stored(tree, node) orelse continue;
-        const given = undefinedGiven(tree, node, store.value) orelse continue;
-        const kind: Kind = switch (given) {
-            .whole => .whole,
-            .payload => |payload| holdsNull(t, payload, 0) orelse continue,
-        };
-        const body = t.bodyAround(node) orelse continue;
-        if (kind == .generic and asksTypeInfo(tree, body, given.payload)) continue;
-        const unwrap = try unwrapped(arena, t, body, store, node) orelse continue;
-        try findings.append(arena, .{
-            .offset = tree.tokenStart(store.first),
-            .hint = hint,
-            .detail = .{ .hollow = .{
-                .place = tree.source[tree.tokenStart(store.first)..tokenEnd(tree, store.last)],
-                .payload = switch (given) {
-                    .whole => null,
-                    .payload => |payload| tree.getNodeSource(payload),
-                },
-                .unwrap = unwrap,
-                .generic = kind == .generic,
-            } },
-        });
+        if (declared(tree, node)) |store| try judge(arena, t, node, store, findings);
+        var stores = syntax.stores(tree, node);
+        while (stores.next()) |s| {
+            const value = s.value orelse continue;
+            const store: Store = .{ .first = tree.firstToken(s.place), .last = tree.lastToken(s.place), .value = value };
+            try judge(arena, t, node, store, findings);
+        }
     }
+}
+
+/// Appends a finding for `store`, which `node` makes, when it leaves an
+/// optional undefined that is then unwrapped.
+fn judge(arena: Allocator, t: types.Types, node: Node.Index, store: Store, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    const tree = t.tree;
+    const given = undefinedGiven(tree, node, store.value) orelse return;
+    const kind: Kind = switch (given) {
+        .whole => .whole,
+        .payload => |payload| holdsNull(t, payload, 0) orelse return,
+    };
+    const body = t.bodyAround(node) orelse return;
+    const unwrap = try unwrapped(arena, t, body, store, node) orelse return;
+    if (kind == .generic and asksTypeInfo(tree, body, given.payload)) return;
+    try findings.append(arena, .{
+        .offset = tree.tokenStart(store.first),
+        .hint = hint,
+        .detail = .{ .hollow = .{
+            .place = tree.source[tree.tokenStart(store.first)..tokenEnd(tree, store.last)],
+            .payload = switch (given) {
+                .whole => null,
+                .payload => |payload| tree.getNodeSource(payload),
+            },
+            .unwrap = unwrap,
+            .generic = kind == .generic,
+        } },
+    });
 }
 
 const hint = "store a defined value in it first, as a copy of the source, then write the payload through `.?`; or build the payload in a local and assign the optional once";
@@ -101,20 +115,11 @@ const Store = struct {
     value: Node.Index,
 };
 
-/// `node` as a store: an assignment, or a local's declaration with a value.
-fn stored(tree: *const Ast, node: Node.Index) ?Store {
-    switch (tree.nodeTag(node)) {
-        .assign => {
-            const place, const value = tree.nodeData(node).node_and_node;
-            return .{ .first = tree.firstToken(place), .last = tree.lastToken(place), .value = value };
-        },
-        .simple_var_decl, .local_var_decl, .aligned_var_decl => {
-            const decl = tree.fullVarDecl(node).?;
-            const name = decl.ast.mut_token + 1;
-            return .{ .first = name, .last = name, .value = decl.ast.init_node.unwrap() orelse return null };
-        },
-        else => return null,
-    }
+/// `node` as a store, when it declares a local with a value.
+fn declared(tree: *const Ast, node: Node.Index) ?Store {
+    const decl = tree.fullVarDecl(node) orelse return null;
+    const name = decl.ast.mut_token + 1;
+    return .{ .first = name, .last = name, .value = decl.ast.init_node.unwrap() orelse return null };
 }
 
 /// What a store of `undefined` leaves undefined: the payload of an
@@ -131,8 +136,7 @@ const Given = union(enum) { payload: Node.Index, whole };
 fn undefinedGiven(tree: *const Ast, node: Node.Index, value: Node.Index) ?Given {
     const n = ungrouped(tree, value);
     if (isUndefined(tree, n)) {
-        if (tree.nodeTag(node) == .assign) return .whole;
-        const decl = tree.fullVarDecl(node).?;
+        const decl = tree.fullVarDecl(node) orelse return .whole;
         if (tree.tokenTag(decl.ast.mut_token) != .keyword_var) return null;
         const type_node = decl.ast.type_node.unwrap() orelse return null;
         return if (tree.nodeTag(type_node) == .optional_type) .whole else null;
@@ -243,29 +247,59 @@ fn asksTypeInfo(tree: *const Ast, body: Node.Index, payload: Node.Index) bool {
 /// What `body` does first with `store`'s place after `stored_by`, the
 /// store, when that is to unwrap it: the unwrap as a message names it
 /// (`dst.*.?`, `if (dst.*)`). Null when the first is a store of the whole
-/// place or a taking of its address, or when nothing after unwraps it.
+/// place, a taking of its address or a call that may set it (`touches`),
+/// or when nothing after unwraps it. What runs after the store is in a
+/// statement after the one it is in, of a block around it: not in another
+/// branch of an `if` or a `switch` it is in one of.
 fn unwrapped(arena: Allocator, t: types.Types, body: Node.Index, store: Store, stored_by: Node.Index) Allocator.Error!?[]const u8 {
     const tree = t.tree;
     // Runs when the block is left, not where it is written.
     if (deferred(tree, t.parents, stored_by)) return null;
-    var first: ?struct { at: Ast.TokenIndex, node: Node.Index, by: By } = null;
-    // Not in a `defer`, run when the block is left.
-    var nodes = t.within(body, .no_defers);
-    while (nodes.next()) |node| {
-        const use = useOf(tree, node) orelse continue;
-        if (!isPlace(tree, use.operand, store)) continue;
-        const at = tree.firstToken(use.operand);
-        if (at <= tree.lastToken(stored_by)) continue;
-        if (first) |f| if (f.at <= at) continue;
-        if (!reachedAfter(tree, t.parents, stored_by, use.operand)) continue;
-        first = .{ .at = at, .node = node, .by = use.by };
+    // An unwrap writes the place out, so none is after the last mention of
+    // a name in it.
+    var name = store.last;
+    while (name > store.first and tree.tokenTag(name) != .identifier) name -= 1;
+    const mentions = t.mentionsIn(body, tree.tokenSlice(name));
+    if (mentions.len == 0) return null;
+    const last = mentions[mentions.len - 1].token;
+    if (last <= tree.lastToken(stored_by)) return null;
+    var child = stored_by;
+    while (child != body) {
+        const around = t.parents[@backingInt(child)].unwrap() orelse return null;
+        defer child = around;
+        var buffer: [2]Node.Index = undefined;
+        const statements = tree.blockStatements(&buffer, around) orelse continue;
+        const at = std.mem.findScalar(Node.Index, statements, child) orelse continue;
+        const f = firstIn(t, statements[at + 1 ..], store, last) orelse continue;
+        return named(arena, tree, f.node, f.by, tree.source[tree.tokenStart(store.first)..tokenEnd(tree, store.last)]);
     }
-    const f = first orelse return null;
-    return named(arena, tree, f.node, f.by, tree.source[tree.tokenStart(store.first)..tokenEnd(tree, store.last)]);
+    return null;
 }
 
-/// Whether `node` is in a `defer` or an `errdefer` of the function it is
-/// in.
+/// The node that does something with a place, and what, which starts at
+/// the token `at`.
+const Found = struct { at: Ast.TokenIndex, node: Node.Index, by: By };
+
+/// What `statements` do first with `store`'s place, up to the token
+/// `last`.
+fn firstIn(t: types.Types, statements: []const Node.Index, store: Store, last: Ast.TokenIndex) ?Found {
+    const tree = t.tree;
+    var first: ?Found = null;
+    // Not in a `defer`, run when the block is left.
+    var nodes = t.withinEach(statements, .no_defers);
+    while (nodes.next()) |node| {
+        const until = if (first) |f| f.at else last;
+        if (tree.firstToken(node) > until) break;
+        const use: Use = if (touches(tree, node, store)) |operand| .{ .operand = operand, .by = .touch } else useOf(tree, node) orelse continue;
+        if (use.by != .touch and !isPlace(tree, use.operand, store)) continue;
+        const at = tree.firstToken(use.operand);
+        if (first) |f| if (f.at <= at) continue;
+        first = .{ .at = at, .node = node, .by = use.by };
+    }
+    return first;
+}
+
+/// Whether `node` is in a `defer` or `errdefer` of the function around it.
 fn deferred(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.Index) bool {
     var up = parents[@backingInt(node)].unwrap();
     while (up) |parent| : (up = parents[@backingInt(parent)].unwrap()) {
@@ -278,27 +312,11 @@ fn deferred(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.In
     return false;
 }
 
-/// Whether `use`, written after `from`, runs after it: the innermost node
-/// around both is a block, so `use` is in a statement after the one `from`
-/// is in, and not in another branch of an `if` or a `switch` `from` is in
-/// one of.
-fn reachedAfter(tree: *const Ast, parents: []const Node.OptionalIndex, from: Node.Index, use: Node.Index) bool {
-    var up = parents[@backingInt(from)].unwrap();
-    while (up) |around| : (up = parents[@backingInt(around)].unwrap()) {
-        if (tree.lastToken(around) < tree.lastToken(use)) continue;
-        return switch (tree.nodeTag(around)) {
-            .block, .block_semicolon, .block_two, .block_two_semicolon => true,
-            else => false,
-        };
-    }
-    return false;
-}
-
 /// The unwrap `node` makes of `place`, as a message names it, or null for
-/// a store or a taking of its address.
+/// what may have set it.
 fn named(arena: Allocator, tree: *const Ast, node: Node.Index, by: By, place: []const u8) Allocator.Error!?[]const u8 {
     return switch (by) {
-        .store, .address => null,
+        .touch => null,
         .unwrap, .compare => tree.getNodeSource(node),
         .@"orelse" => try arena.print("{s} orelse", .{place}),
         .@"if" => try arena.print("if ({s})", .{place}),
@@ -306,18 +324,51 @@ fn named(arena: Allocator, tree: *const Ast, node: Node.Index, by: By, place: []
     };
 }
 
-/// What a node does with an optional it is given: stores to it whole,
-/// takes its address, or unwraps it in one of five ways.
-const By = enum { store, address, unwrap, @"orelse", compare, @"if", @"while" };
+/// What a node does with an optional it is given: may set it, or unwraps
+/// it in one of five ways.
+const By = enum { touch, unwrap, @"orelse", compare, @"if", @"while" };
 
-/// What `node` does with which of its operands, when that may be an
-/// optional's place: `dst.*` of `dst.* = x`, `&dst.*`, `dst.*.?`,
-/// `dst.* orelse`, `dst.* == null`, `if (dst.*) |p|`, `while (dst.*) |p|`.
-fn useOf(tree: *const Ast, node: Node.Index) ?struct { operand: Node.Index, by: By } {
+const Use = struct { operand: Node.Index, by: By };
+
+/// The part of `node` through which it may set `store`'s place: what it
+/// stores to, the place whole (`dst.* = x`), its address (`&dst.*`), or
+/// what holds it, when a method is called on that or it is handed to a
+/// call (`p.scan()` and `scan(&p)` for `p.peeked`, #486).
+fn touches(tree: *const Ast, node: Node.Index, store: Store) ?Node.Index {
+    var stores = syntax.stores(tree, node);
+    while (stores.next()) |s| if (isPlace(tree, s.place, store)) return s.place;
+    if (tree.nodeTag(node) == .address_of) {
+        const operand = tree.nodeData(node).node;
+        return if (isPlace(tree, operand, store)) operand else null;
+    }
+    var buffer: [1]Node.Index = undefined;
+    const call = tree.fullCall(&buffer, node) orelse return null;
+    if (tree.nodeTag(call.ast.fn_expr) == .field_access) {
+        const on = tree.nodeData(call.ast.fn_expr).node_and_token[0];
+        if (holds(tree, on, store)) return on;
+    }
+    for (call.ast.params) |param| if (holds(tree, syntax.stripped(tree, param), store)) return param;
+    return null;
+}
+
+/// Whether `node` is what `store`'s place is reached through: `p` of
+/// `p.peeked`.
+fn holds(tree: *const Ast, node: Node.Index, store: Store) bool {
+    const first = tree.firstToken(node);
+    const count = tree.lastToken(node) + 1 - first;
+    if (count > store.last - store.first) return false;
+    return switch (tree.tokenTag(store.first + count)) {
+        .period, .period_asterisk, .l_bracket => sameTokens(tree, first, store.first, store.first + count - 1),
+        else => false,
+    };
+}
+
+/// What `node` unwraps, when that may be an optional's place: `dst.*` of
+/// `dst.*.?`, `dst.* orelse`, `dst.* == null`, `if (dst.*) |p|`,
+/// `while (dst.*) |p|`.
+fn useOf(tree: *const Ast, node: Node.Index) ?Use {
     const data = tree.nodeData(node);
     return switch (tree.nodeTag(node)) {
-        .assign => .{ .operand = data.node_and_node[0], .by = .store },
-        .address_of => .{ .operand = data.node, .by = .address },
         .unwrap_optional => .{ .operand = data.node_and_token[0], .by = .unwrap },
         .@"orelse" => .{ .operand = data.node_and_node[0], .by = .@"orelse" },
         .equal_equal, .bang_equal => .{ .operand = comparedWithNull(tree, node) orelse return null, .by = .compare },
@@ -536,4 +587,26 @@ test "the message and the hint" {
         \\store a defined value in it first, as a copy of the source, then write the payload through `.?`; or build the payload in a local and assign the optional once
         \\
     , out.written());
+}
+
+test "not reported: a method of what holds it, or a call handed that, may set it, and a destructuring does (#486, #490)" {
+    try expectHollow(
+        \\fn peek(p: *P) ?u32 { p.peeked = undefined; p.scan(); if (p.peeked) |t| return t; return null; }
+        \\fn handed(p: *P) ?u32 { p.peeked = undefined; scan(p); if (p.peeked) |t| return t; return null; }
+        \\fn byAddress(s: *S) ?u32 { s.p.peeked = undefined; scan(&s.p, 1); if (s.p.peeked) |t| return t; return null; }
+        \\fn pair() u32 { var slot: ?u32 = undefined; slot, const rest = next(); if (slot) |s| return s + rest; return 0; }
+    , "");
+}
+
+test "a call on something else sets nothing, and a destructuring may leave it undefined (#486, #490)" {
+    try expectHollow(
+        \\fn other(p: *P) ?u32 { p.peeked = undefined; p.lexer.scan(); q.scan(p.n); if (p.peeked) |t| return t; return null; }
+        \\fn late(p: *P) ?u32 { p.peeked = undefined; if (p.peeked) |t| { p.scan(); return t; } return null; }
+        \\fn pair(p: *P) ?u32 { p.peeked, p.n = .{ undefined, 1 }; if (p.peeked) |t| return t; return null; }
+    ,
+        \\1:24 p.peeked = undefined, if (p.peeked)
+        \\2:23 p.peeked = undefined, if (p.peeked)
+        \\3:23 p.peeked = undefined, if (p.peeked)
+        \\
+    );
 }

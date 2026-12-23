@@ -59,6 +59,8 @@
 //! `break` or `continue` that leaves first.
 //!
 //! Not reported: the `AssumeCapacity` calls, which cannot move anything; a
+//! pointer into what an element points at (`&workers.items[0].state` of an
+//! `ArrayList(*Worker)`, #488), which stays where it is; a
 //! use in another branch of the `if` or another prong of the `switch` the
 //! call is in, or after a `continue` to a loop the local is declared in,
 //! which takes it again; a call a `return` holds, after which nothing runs,
@@ -204,21 +206,62 @@ fn intoOf(tree: *const Ast, owner: Node.Index, kind: Kind) Into {
 /// `F` of what `value`, returned from a method whose receiver is `self`,
 /// points into: `&self.F.items[i]`, `&self.F.items[i].field`, or
 /// `self.F.items` or a slice of it.
-fn listFieldOf(tree: *const Ast, value: Node.Index, self: []const u8) ?[]const u8 {
+fn listFieldOf(t: types.Types, value: Node.Index, self: []const u8) ?[]const u8 {
+    const tree = t.tree;
     var n = value;
     while (tree.fullSlice(n)) |slice| n = slice.ast.sliced;
-    const items = elementOf(tree, n) orelse n;
+    const items = elementOf(t, n) orelse n;
     return tree.tokenSlice(fieldOf(tree, itemsOf(tree, items) orelse return null, self) orelse return null);
 }
 
 /// `x.items` of `&x.items[i]` or of `&x.items[i].field`, a pointer to an
-/// element or into one.
-fn elementOf(tree: *const Ast, node: Node.Index) ?Node.Index {
+/// element or into one. Not into what an element, or a field of one,
+/// points at, which stays where it is when the list moves
+/// (`&workers.items[0].state` of an `ArrayList(*Worker)`, #488), where the
+/// file shows the type.
+fn elementOf(t: types.Types, node: Node.Index) ?Node.Index {
+    const tree = t.tree;
     if (tree.nodeTag(node) != .address_of) return null;
     var operand = tree.nodeData(node).node;
-    while (tree.nodeTag(operand) == .field_access) operand = tree.nodeData(operand).node_and_token[0];
+    while (tree.nodeTag(operand) == .field_access) {
+        operand = tree.nodeData(operand).node_and_token[0];
+        if (pointsAway(t, partType(t, operand, 0) orelse continue)) return null;
+    }
     if (tree.nodeTag(operand) != .array_access) return null;
     return tree.nodeData(operand).node_and_node[0];
+}
+
+/// Whether a field of a value of type `type_expr` is in what it points
+/// at, not in the value.
+fn pointsAway(t: types.Types, type_expr: Node.Index) bool {
+    const ptr = t.tree.fullPtrType(t.aliased(type_expr)) orelse return false;
+    return ptr.size == .one or ptr.size == .c;
+}
+
+/// The type of `node`, an element of a list, `x.items[i]`, or a field of
+/// one, where the file shows it.
+fn partType(t: types.Types, node: Node.Index, depth: u8) ?Node.Index {
+    const tree = t.tree;
+    if (depth > 8) return null;
+    switch (tree.nodeTag(node)) {
+        .array_access => {
+            const owner = itemsOf(tree, tree.nodeData(node).node_and_node[0]) orelse return null;
+            const declared = t.typeOf(owner, 0) orelse return null;
+            var list = types.pointee(tree, declared) orelse declared;
+            // `const Workers = std.ArrayList(*Worker);`
+            if (tree.nodeTag(list) == .identifier) list = t.declaredValue(list) orelse return null;
+            var buffer: [1]Node.Index = undefined;
+            const made = tree.fullCall(&buffer, list) orelse return null;
+            return if (made.ast.params.len > 0) made.ast.params[0] else null;
+        },
+        .field_access => {
+            const of, const field = tree.nodeData(node).node_and_token;
+            const outer = partType(t, of, depth + 1) orelse return null;
+            const container = t.containerOf(types.pointee(tree, outer) orelse outer, 0) orelse return null;
+            return t.fieldTypeOf(container, tree.tokenSlice(field));
+        },
+        else => return null,
+    }
 }
 
 const Rule = struct {
@@ -252,7 +295,7 @@ const Rule = struct {
         const n = unwrapped(tree, init);
         switch (tree.nodeTag(n)) {
             .address_of => {
-                const owner = itemsOf(tree, elementOf(tree, n) orelse return null) orelse return null;
+                const owner = itemsOf(tree, elementOf(r.t, n) orelse return null) orelse return null;
                 return intoOf(tree, owner, .list);
             },
             .field_access => return intoOf(tree, itemsOf(tree, n) orelse return null, .list),
@@ -282,7 +325,8 @@ const Rule = struct {
             return intoOf(tree, owner, .list);
         }
         if (in(name, &lookups)) {
-            if (!try r.declaredAs(owner, &.{"HashMap"})) return null;
+            // `std.array_hash_map.Auto(K, V)`, as Zig 0.17 names one (#488).
+            if (!try r.declaredAs(owner, &.{ "HashMap", "array_hash_map" })) return null;
             var into = intoOf(tree, owner, .map);
             into.slot_left = std.mem.startsWith(u8, name, "getOrPut") and !std.mem.endsWith(u8, name, "AssumeCapacity");
             return into;
@@ -512,7 +556,7 @@ const Rule = struct {
         try returned(r.arena, r.t, method, &values);
         var field: ?[]const u8 = null;
         for (values.items) |value| {
-            const of = listFieldOf(tree, value, self) orelse return null;
+            const of = listFieldOf(r.t, value, self) orelse return null;
             if (field) |seen| if (!std.mem.eql(u8, seen, of)) return null;
             field = of;
         }
@@ -640,7 +684,7 @@ const Rule = struct {
     fn following(r: *Rule, statements: []const Node.Index, watch: Watch) Allocator.Error!Following {
         const tree = r.tree;
         for (statements) |next| {
-            if (assigns(tree, next, watch.name)) return .{ .decided = false };
+            if (syntax.assigns(tree, next, watch.name)) return .{ .decided = false };
             if (uses(r.t, next, watch.name)) return .{ .decided = true };
             switch (tree.nodeTag(next)) {
                 .@"return" => return .{ .decided = false },
@@ -1057,22 +1101,17 @@ fn uses(t: types.Types, node: Node.Index, name: []const u8) bool {
     return false;
 }
 
-/// Whether `node` stores a new pointer in `name`.
-fn assigns(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    if (name.len == 0 or tree.nodeTag(node) != .assign) return false;
-    const target = tree.nodeData(node).node_and_node[0];
-    return tree.nodeTag(target) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(target)), name);
-}
-
 /// Whether `node` stores a new value in `place`, as written, or in what
 /// holds it: `s.list = saved`, `s.* = .{}` or `s = other` for `s.list`.
 fn replaces(tree: *const Ast, node: Node.Index, place: []const u8) bool {
-    if (tree.nodeTag(node) != .assign) return false;
-    var target = tree.nodeData(node).node_and_node[0];
-    if (tree.nodeTag(target) == .deref) target = tree.nodeData(target).node;
-    const text = tree.getNodeSource(target);
-    if (!std.mem.startsWith(u8, place, text)) return false;
-    return place.len == text.len or place[text.len] == '.';
+    var stores = syntax.stores(tree, node);
+    while (stores.next()) |store| {
+        const target = if (tree.nodeTag(store.place) == .deref) tree.nodeData(store.place).node else store.place;
+        const text = tree.getNodeSource(target);
+        if (!std.mem.startsWith(u8, place, text)) continue;
+        if (place.len == text.len or place[text.len] == '.') return true;
+    }
+    return false;
 }
 
 /// The loop a `break` or `continue` leaves or turns again, or the block a
@@ -1389,6 +1428,39 @@ test "a list field grown by a method of the file's own, one call away, and a poi
         \\19:84 s.items.append `s.items.items` t
         \\20:87 s.addTwice `s.items.items` item
         \\21:90 s.add `s.items.items` (for)
+        \\
+    );
+}
+
+test "not reported: a pointer into what an element points at, a pointer set anew by a destructuring (#488, #490)" {
+    try expectGrow(
+        \\const Worker = struct { state: u8, up: *Worker, inner: struct { n: u8 } };
+        \\const Ref = *Worker;
+        \\const Workers = std.ArrayList(*Worker);
+        \\const S = struct { workers: std.ArrayList(*Worker), held: std.ArrayList(Worker),
+        \\    fn field(s: *S, gpa: Allocator, w: *Worker) !void { const p = &s.workers.items[0].state; try s.workers.append(gpa, w); p.* = 7; }
+        \\    fn through(s: *S, gpa: Allocator, w: Worker) !void { const p = &s.held.items[0].up.state; try s.held.append(gpa, w); p.* = 7; }
+        \\    fn stateOf(s: *S, i: usize) *u8 { return &s.workers.items[i].state; }
+        \\    fn helped(s: *S, gpa: Allocator, w: *Worker) !void { const p = s.stateOf(0); try s.workers.append(gpa, w); p.* = 7; }
+        \\};
+        \\fn param(gpa: Allocator, workers: *std.ArrayList(*Worker), w: *Worker) !void { const p = &workers.items[0].state; try workers.append(gpa, w); p.* = 7; }
+        \\fn alias(gpa: Allocator, workers: *Workers, refs: *std.ArrayList(Ref), w: *Worker) !void { const p = &workers.items[0].state; try workers.append(gpa, w); p.* = 7; const q = &refs.items[0].inner.n; try refs.append(gpa, w); q.* = 7; }
+        \\fn pair(gpa: Allocator, l: *std.ArrayList(u8)) !u8 { var p = &l.items[0]; try l.append(gpa, 1); p, n = both(l); return p.*; }
+    , "");
+}
+
+test "a pointer to an element that is a pointer, into one held by value, and the array hash maps of Zig 0.17 (#488)" {
+    try expectGrow(
+        \\const Worker = struct { state: u8, up: *Worker, inner: struct { n: u8 } };
+        \\fn slot(gpa: Allocator, workers: *std.ArrayList(*Worker), w: *Worker) !void { const p = &workers.items[0]; try workers.append(gpa, w); p.* = w; }
+        \\fn value(gpa: Allocator, held: *std.ArrayList(Worker), w: Worker) !void { const p = &held.items[0].inner.n; try held.append(gpa, w); p.* = 7; }
+        \\fn auto(gpa: Allocator, map: *std.array_hash_map.Auto(u32, u32)) !u32 { const p = map.getPtr(1).?; try map.put(gpa, 2, 2); return p.*; }
+        \\fn string(gpa: Allocator, map: *std.array_hash_map.String(u32)) !u32 { const p = map.getPtr("a").?; try map.put(gpa, "b", 2); return p.*; }
+    ,
+        \\2:112 workers.append `workers.items` p
+        \\3:113 held.append `held.items` p
+        \\4:104 map.put `map`'s entries p
+        \\5:105 map.put `map`'s entries p
         \\
     );
 }

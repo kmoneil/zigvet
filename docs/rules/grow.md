@@ -67,11 +67,13 @@ it is valid until the next `intern`.
 
 ## What grow reports
 
-A pointer local made with `&x.items[...]` or `&x.items[...].field`,
+A pointer local made with `&x.items[...]` or `&x.items[...].field`
+(where the file shows the element, or a field on the way, is no pointer),
 `x.items` or a slice of it,
 `x.addOne(...)` and its kind when the file shows `x` is an `ArrayList`, or
 `x.getPtr(...)`, `x.getOrPut(...)`, `x.getEntry(...)` and their kind when
-it shows `x` is a hash map; a method of the file's own called on `s`
+it shows `x` is a hash map (`std.array_hash_map.Auto(K, V)` and its kind
+too, as Zig 0.17 names them); a method of the file's own called on `s`
 whose every return points into one list field of its receiver, as
 `fn itemAt(s: *Store, at: usize) *Item { return &s.items.items[at]; }`
 makes `s.itemAt(at)` point into `s.items`; what an `if` captures from such
@@ -95,8 +97,11 @@ after it a use of the pointer, or the `for`'s next turn: later in the same
 block, after the loop or block a `break` leaves, or on the next turn of a
 loop around the call that the pointer was declared outside of.
 
-Not reported: the `AssumeCapacity` calls; a use in another branch of the
-`if` or another prong of the `switch` the call is in, or after a
+Not reported: the `AssumeCapacity` calls; a pointer into what an element
+points at, which stays where it is when the list moves
+(`&workers.items[0].state` of an `ArrayList(*Worker)`,
+[#488](https://github.com/kmoneil/zigvet/issues/488)); a use in another
+branch of the `if` or another prong of the `switch` the call is in, or after a
 `continue` to a loop the pointer is declared in, which takes it again; a
 call a `return` holds (`return try list.append(gpa, x);`), after which
 nothing runs; a use in the condition of a loop a `break` after the call

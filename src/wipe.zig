@@ -20,10 +20,12 @@
 //! statements that do not name `x`.
 //!
 //! Not reported: a `memset` followed by a use of `x` (initialization, or
-//! reuse in a loop); one a `defer` declared before it reads after it; what
-//! a pointer or slice points at, which may be the heap; a value other than
-//! zero, as a test writes `'x'` over a buffer to show a callee kept its own
-//! copy; code in a `test` block; and `std.crypto.secureZero`.
+//! reuse in a loop), by its name or that of what points into it
+//! (`const bytes: []u8 = &x;`, #486); one a `defer` or `errdefer` declared
+//! before it reads after it; what a pointer or slice points at, which may
+//! be the heap; a value other than zero, as a test writes `'x'` over a
+//! buffer to show a callee kept its own copy; code in a `test` block; and
+//! `std.crypto.secureZero`.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -31,8 +33,10 @@ const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
 const expect = @import("expect.zig");
+const kept = @import("kept.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 
 /// Appends a finding for every `@memset` of a local held by value that
@@ -49,12 +53,7 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
             const name = wiped(tree, wiping) orelse continue;
             if (!heldByValue(t, statements[0..at], name)) continue;
             if (t.inTest(block)) continue;
-            if (deferred) {
-                // A defer declared before it runs after it, and may read it.
-                if (names(tree, statements[0..at], name, true)) continue;
-            } else {
-                if (names(tree, statements[at + 1 ..], name, false)) continue;
-            }
+            if (try readAfter(arena, t, statements, at, name)) continue;
             try findings.append(arena, .{
                 .offset = tree.tokenStart(tree.firstToken(wiping)),
                 .hint = hint,
@@ -65,6 +64,75 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
 }
 
 const hint = "wipe it with `std.crypto.secureZero`, which writes through a volatile pointer that release builds keep";
+
+/// Whether the statement at `at`, which wipes `name`, or the `defer` it
+/// is, runs before something that may read it: a `defer` or `errdefer`
+/// declared before it, which runs after both, or, when it is no `defer`,
+/// a later statement. By its name, or by that of what was made to point
+/// into it before (`const bytes: []u8 = &buf;`, #486).
+fn readAfter(arena: Allocator, t: types.Types, statements: []const Node.Index, at: usize, name: []const u8) Allocator.Error!bool {
+    const tree = t.tree;
+    const later = if (tree.nodeTag(statements[at]) == .@"defer") &.{} else statements[at + 1 ..];
+    var called: std.ArrayList([]const u8) = .empty;
+    try called.append(arena, name);
+    var next: usize = 0;
+    while (next < called.items.len) : (next += 1) {
+        const word = called.items[next];
+        if (t.mentioning(later, word).last() != null) return true;
+        var before = t.mentioning(statements[0..at], word);
+        while (before.next()) |i| {
+            switch (tree.nodeTag(statements[i])) {
+                .@"defer", .@"errdefer" => return true,
+                else => try pointedFrom(arena, tree, statements[i], word, &called),
+            }
+        }
+    }
+    return false;
+}
+
+/// Adds to `called` the names of what `statement` makes point into the
+/// local `name`: a local it declares, or the first name of a place it
+/// stores to, each once.
+fn pointedFrom(arena: Allocator, tree: *const Ast, statement: Node.Index, name: []const u8, called: *std.ArrayList([]const u8)) Allocator.Error!void {
+    if (tree.fullVarDecl(statement)) |decl| {
+        const init = decl.ast.init_node.unwrap() orelse return;
+        if (pointsInto(tree, init, name)) try addOnce(arena, called, tree.tokenSlice(decl.ast.mut_token + 1));
+    }
+    var stores = syntax.stores(tree, statement);
+    while (stores.next()) |store| {
+        if (!pointsInto(tree, store.value orelse continue, name)) continue;
+        const root = kept.rootOf(tree, store.place) orelse continue;
+        try addOnce(arena, called, tree.tokenSlice(tree.nodeMainToken(root)));
+    }
+}
+
+fn addOnce(arena: Allocator, called: *std.ArrayList([]const u8), name: []const u8) Allocator.Error!void {
+    for (called.items) |known| if (std.mem.eql(u8, known, name)) return;
+    try called.append(arena, name);
+}
+
+/// Whether `node` is a pointer or a slice into the local `name`,
+/// or a literal that holds one: `&x`, `x[a..b]`, `.{ .buf = &x }`.
+fn pointsInto(tree: *const Ast, node: Node.Index, name: []const u8) bool {
+    var struct_buffer: [2]Node.Index = undefined;
+    if (tree.fullStructInit(&struct_buffer, node)) |init| {
+        for (init.ast.fields) |field| if (pointsInto(tree, field, name)) return true;
+        return false;
+    }
+    var array_buffer: [2]Node.Index = undefined;
+    if (tree.fullArrayInit(&array_buffer, node)) |init| {
+        for (init.ast.elements) |element| if (pointsInto(tree, element, name)) return true;
+        return false;
+    }
+    const of = switch (tree.nodeTag(node)) {
+        .grouped_expression => return pointsInto(tree, tree.nodeData(node).node_and_token[0], name),
+        .address_of => tree.nodeData(node).node,
+        .slice_open, .slice, .slice_sentinel => tree.fullSlice(node).?.ast.sliced,
+        else => return false,
+    };
+    const root = kept.rootOf(tree, of) orelse return false;
+    return syntax.isName(tree, root, name);
+}
 
 /// The local `node` wipes, `x` of `@memset(&x, v)`, `@memset(&x.f, v)` or
 /// `@memset(x[a..b], v)`.
@@ -107,8 +175,9 @@ fn isZero(tree: *const Ast, node: Node.Index) bool {
 /// declares.
 fn heldByValue(t: types.Types, statements: []const Node.Index, name: []const u8) bool {
     const tree = t.tree;
-    for (statements) |statement| {
-        const decl = tree.fullVarDecl(statement) orelse continue;
+    var mentions = t.mentioning(statements, name);
+    while (mentions.next()) |i| {
+        const decl = tree.fullVarDecl(statements[i]) orelse continue;
         if (!std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token + 1), name)) continue;
         if (tree.tokenTag(decl.ast.mut_token) != .keyword_var) return false;
         if (decl.ast.type_node.unwrap()) |type_node| {
@@ -122,18 +191,6 @@ fn heldByValue(t: types.Types, statements: []const Node.Index, name: []const u8)
         const init = decl.ast.init_node.unwrap() orelse return false;
         var buffer: [2]Node.Index = undefined;
         return tree.fullStructInit(&buffer, init) != null or tree.fullArrayInit(&buffer, init) != null;
-    }
-    return false;
-}
-
-/// Whether one of `statements` names `name`: as a token anywhere in it,
-/// or, with `defers_only`, in a `defer` among them.
-fn names(tree: *const Ast, statements: []const Node.Index, name: []const u8, defers_only: bool) bool {
-    for (statements) |statement| {
-        if (defers_only and tree.nodeTag(statement) != .@"defer") continue;
-        for (tree.firstToken(statement)..tree.lastToken(statement) + 1) |token| {
-            if (tree.tokenTag(@intCast(token)) == .identifier and std.mem.eql(u8, tree.tokenSlice(@intCast(token)), name)) return true;
-        }
     }
     return false;
 }
@@ -189,4 +246,35 @@ test "not reported: initialization, reuse, a pointer or slice, read by an earlie
         \\fn probe(c: *Client) !void { var first = [_]u8{ 'a', 'b' }; try c.keep(&first); @memset(&first, 'x'); try c.check(); }
         \\test "wiped" { var key: [4]u8 = undefined; fill(&key); @memset(&key, 0); }
     , "");
+}
+
+test "not reported: read after by an earlier defer, or through what points into it (#486)" {
+    try expectWipe(
+        \\fn earlier() void { var counts: [4]u8 = undefined; defer show(&counts); @memset(&counts, 0); }
+        \\fn failed() !void { var counts: [4]u8 = undefined; errdefer show(&counts); @memset(&counts, 0); try work(); }
+        \\fn slice() void { var buf: [16]u8 = undefined; const bytes: []u8 = &buf; @memset(&buf, 0); fill(bytes); show(bytes); }
+        \\fn part() void { var buf: [16]u8 = undefined; const head = buf[0..4]; const first = head[0..1]; @memset(&buf, 0); show(first); }
+        \\fn literal() void { var buf: [16]u8 = undefined; var log = Log{ .buf = &buf }; @memset(&buf, 0); log.run(); }
+        \\fn stored(log: *Log) void { var buf: [16]u8 = undefined; log.buf = &buf; @memset(&buf, 0); log.run(); }
+    , "");
+}
+
+test "what was read out of it, or points somewhere else, does not read it after (#486)" {
+    try expectWipe(
+        \\fn hashed(p: []const u8) u32 { var key: [32]u8 = undefined; @memcpy(&key, p[0..32]); const h = hash(&key); const n = key[0]; const other = p[0..4]; @memset(&key, 0); return h + n + other[0]; }
+        \\fn done() void { var key: [32]u8 = undefined; const k: []u8 = &key; fill(k); defer log("done"); @memset(k[0..], 0); @memset(&key, 0); }
+    ,
+        \\1:149 key
+        \\2:117 key
+        \\
+    );
+}
+
+test "a place that points into itself is followed once (#486)" {
+    try expectWipe(
+        \\fn own() void { var list: List = .{}; list.head = &list.head; list.next = .{ .a = &list, .b = &list }; @memset(&list.bytes, 0); }
+    ,
+        \\1:104 list
+        \\
+    );
 }

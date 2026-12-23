@@ -1,0 +1,32 @@
+# wipe's guards: each what keeps a report out, and the edit that takes it
+# away. Run with scripts/guardcheck.sh; with any one of them gone, a test
+# must fail.
+file src/wipe.zig
+
+== a local held by value, not what a pointer points at
+-            if (!heldByValue(t, statements[0..at], name)) continue;
++            if (false and !heldByValue(t, statements[0..at], name)) continue;
+
+== a test's own buffers
+-            if (t.inTest(block)) continue;
++            if (false and t.inTest(block)) continue;
+
+== a value other than zero is a probe, not a wipe
+-    if (!isZero(tree, params[1])) return null;
++    if (false and !isZero(tree, params[1])) return null;
+
+== a local read after the wipe, by a statement or an earlier defer
+-            if (try readAfter(arena, t, statements, at, name)) continue;
++            if (false and try readAfter(arena, t, statements, at, name)) continue;
+
+== a local declared to point into it reads it after (#486)
+-        if (pointsInto(tree, init, name)) try addOnce(arena, called, tree.tokenSlice(decl.ast.mut_token + 1));
++        if (false and pointsInto(tree, init, name)) try addOnce(arena, called, tree.tokenSlice(decl.ast.mut_token + 1));
+
+== a place stored a pointer into it reads it after (#486)
+-        if (!pointsInto(tree, store.value orelse continue, name)) continue;
++        if (true or !pointsInto(tree, store.value orelse continue, name)) continue;
+
+== a defer or errdefer declared before it runs after it (#486)
+-                .@"defer", .@"errdefer" => return true,
++                .@"defer" => return true,

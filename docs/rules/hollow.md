@@ -129,8 +129,8 @@ the payload's type.
 It is reported when the same place, as written, is then unwrapped later
 in the function, in a statement after the store's: `dst.*.?`,
 `if (dst.*) |p|` or `while (dst.*) |p|`, `dst.* orelse`, or a comparison
-with `null`, before anything stores to the whole place or takes its
-address. The report is on the place, and names the unwrap.
+with `null`, before anything stores to the whole place, takes its address
+or may set it. The report is on the place, and names the unwrap.
 
 Not reported:
 
@@ -140,7 +140,10 @@ Not reported:
   file (`@as(Session, undefined)`), which keeps a flag unless it is a
   pointer;
 - a place assigned whole, or whose address is taken (`fill(&dst.*)`),
-  before the unwrap, either of which may store a defined value;
+  before the unwrap, or a method called on what holds it, or a call handed
+  that (`p.scan()` or `scan(p)` for `p.peeked`,
+  [#486](https://github.com/kmoneil/zigvet/issues/486)), any of which may
+  store a defined value;
 - an unwrap in another branch of an `if` or a `switch` than the store;
 - a store or an unwrap in a `defer` or `errdefer`, which runs when the
   block is left, not where it is written;
