@@ -145,6 +145,51 @@ pub fn covers(tree: *const Ast, target: Node.Index, place: Node.Index) bool {
     return len == place_len or tree.tokenTag(@intCast(place_first + len)) == .period;
 }
 
+/// A comparison's operator, with what it is asked about on its left.
+pub const Rel = enum {
+    eq,
+    ne,
+    lt,
+    le,
+    gt,
+    ge,
+
+    pub fn of(tag: Node.Tag) ?Rel {
+        return switch (tag) {
+            .equal_equal => .eq,
+            .bang_equal => .ne,
+            .less_than => .lt,
+            .less_or_equal => .le,
+            .greater_than => .gt,
+            .greater_or_equal => .ge,
+            else => null,
+        };
+    }
+
+    /// What holds when the comparison does not.
+    pub fn negate(r: Rel) Rel {
+        return switch (r) {
+            .eq => .ne,
+            .ne => .eq,
+            .lt => .ge,
+            .ge => .lt,
+            .le => .gt,
+            .gt => .le,
+        };
+    }
+
+    /// The same comparison with its sides swapped.
+    pub fn flip(r: Rel) Rel {
+        return switch (r) {
+            .eq, .ne => r,
+            .lt => .gt,
+            .gt => .lt,
+            .le => .ge,
+            .ge => .le,
+        };
+    }
+};
+
 /// The value of `node` when it is an integer literal.
 pub fn number(tree: *const Ast, node: Node.Index) ?u64 {
     if (tree.nodeTag(node) != .number_literal) return null;

@@ -14,7 +14,9 @@
 //! expression, where the loop's condition, or one it joins with `and`, is
 //! `x < e`, `x <= e`, `e > x` or `e >= x`, with `e` a `.len` or arithmetic
 //! on one (`line.len - 1`), and `x` a name declared an unsigned integer
-//! narrower than 32 bits (`u8`, `u16`; `ints.declaredType`). Only when the
+//! narrower than 32 bits (`u8`, `u16`; `ints.declaredType`), or set to
+//! `@min(x, N)` with no type written, which makes it the narrowest that
+//! holds N (`capped`, #516). Only when the
 //! loop walks that slice with `x`, indexing or slicing it with `x` or
 //! arithmetic on it (`line[level]`): a counter that only counts the items
 //! (a replica's number, passed on as a `u8`) has a range of its own. Not
@@ -33,6 +35,7 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
+const capped = @import("capped.zig");
 const expect = @import("expect.zig");
 const ints = @import("ints.zig");
 const narrow = @import("narrow.zig");
@@ -67,23 +70,25 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
 fn counterIn(arena: Allocator, t: Types, loop: Node.Index, comparison: Node.Index) Allocator.Error!?Finding {
     const tree = t.tree;
     const x, const len = againstLen(tree, comparison) orelse return null;
-    const declared = ints.declaredType(t, x, 0) orelse return null;
-    const bits = ints.unsignedBits(tree, declared) orelse return null;
-    if (bits >= 32) return null;
-    const max = (@as(u64, 1) << @intCast(bits)) - 1;
+    const counted = try Counted.of(arena, t, x) orelse return null;
+    if (counted.bits >= 32) return null;
+    const max = (@as(u64, 1) << @intCast(counted.bits)) - 1;
     if (ints.shortLen(t, len, max)) return null;
     if (!walks(tree, loop, x, len)) return null;
     if (boundedIn(t, loop, x, max)) return null;
     const step = stepIn(tree, tree.fullWhile(loop).?, x) orelse return null;
+    if (counted.min) |min| if (min.largest +| (ints.constant(t, tree.nodeData(step).node_and_node[1], 0) orelse 0) > max) return null;
     const name = tree.getNodeSource(x);
     return .{
         .offset = tree.tokenStart(tree.firstToken(step)),
-        .hint = try arena.print("declare `{s}` a `usize`, or bound it by its type's max as well (`{s} < std.math.maxInt({s})`)", .{
-            name, name, tree.getNodeSource(declared),
-        }),
+        .hint = if (counted.min) |min|
+            try arena.print("write its type, which widens the call's result: `var {s}: usize = {s};`", .{ name, tree.getNodeSource(min.call) })
+        else
+            try arena.print("declare `{s}` a `usize`, or bound it by its type's max as well (`{s} < std.math.maxInt({s})`)", .{ name, name, counted.type }),
         .detail = .{ .counter = .{
             .counter = name,
-            .type = tree.getNodeSource(declared),
+            .type = counted.type,
+            .typed_by = if (counted.min) |min| tree.getNodeSource(min.call) else null,
             .check = tree.getNodeSource(comparison),
             .len = tree.getNodeSource(len),
             .step = tree.getNodeSource(step),
@@ -91,6 +96,24 @@ fn counterIn(arena: Allocator, t: Types, loop: Node.Index, comparison: Node.Inde
         } },
     };
 }
+
+/// The type of a counter: the one it is declared with, or with none
+/// written, the narrow one the `@min(x, N)` it is set to gives it (#516).
+const Counted = struct {
+    type: []const u8,
+    bits: u16,
+    /// That call. Its step is `capped`'s to report where it passes the type
+    /// from what the call returns, before any turn of the loop.
+    min: ?capped.Typed = null,
+
+    fn of(arena: Allocator, t: Types, x: Node.Index) Allocator.Error!?Counted {
+        if (ints.declaredType(t, x, 0)) |declared| {
+            return .{ .type = t.tree.getNodeSource(declared), .bits = ints.unsignedBits(t.tree, declared) orelse return null };
+        }
+        const min = try capped.typedByMin(arena, t, x) orelse return null;
+        return .{ .type = try arena.print("u{d}", .{min.bits}), .bits = min.bits, .min = min };
+    }
+};
 
 /// Appends `cond` and, through parentheses and `and`, every condition it
 /// joins: each of which must hold for the loop to go on.
@@ -292,6 +315,25 @@ test "a narrow counter stepped while it is less than a .len (#204)" {
         \\23:43 i += 1 (i u8, i < s.len)
         \\27:85 i += 1 (i u8, i < s.len)
         \\28:98 i += c.width (i u16, i < self.buf.len)
+        \\
+    );
+}
+
+test "a counter set to @min with no type written, which has the narrow type (#516)" {
+    try expectCounters(
+        \\fn rest(s: []const u8) void { var i = @min(s.len, 4); while (i < s.len) : (i += 1) { _ = s[i]; } }
+        \\fn body(s: []const u8) void { var i = (@min(16, s.len)); while (i < s.len and s[i] == ' ') { i += 2; } }
+        \\fn width(s: []const Cell) void { var i = @min(s.len, 4); while (i < s.len) { i += s[i].width; } }
+        \\fn firstTurn(s: []const u8) void { var i = @min(s.len, 4); while (i < s.len) : (i += 4) { _ = s[i]; } }
+        \\fn typed(s: []const u8) void { var i: usize = @min(s.len, 4); while (i < s.len) : (i += 1) { _ = s[i]; } }
+        \\fn wide(s: []const u8) void { var i = @min(s.len, 1 << 40); while (i < s.len) : (i += 1) { _ = s[i]; } }
+        \\fn runtime(s: []const u8, n: usize) void { var i = @min(s.len, n); while (i < s.len) : (i += 1) { _ = s[i]; } }
+        \\fn most(s: []const u8) void { var i = @max(s.len, 4); while (i < s.len) : (i += 1) { _ = s[i]; } }
+        \\fn bounded(s: []const u8) void { var i = @min(s.len, 4); while (i < s.len and i < 6) : (i += 1) { _ = s[i]; } }
+    ,
+        \\1:76 i += 1 (i u3, i < s.len)
+        \\2:94 i += 2 (i u5, i < s.len)
+        \\3:78 i += s[i].width (i u3, i < s.len)
         \\
     );
 }

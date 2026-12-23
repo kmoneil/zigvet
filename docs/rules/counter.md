@@ -38,6 +38,13 @@ on one (`line.len - 1`), and `x` declared an unsigned integer narrower
 than 32 bits (`u8`, `u16`): a local's annotation, or a local made with
 `@as(u16, ...)`.
 
+A `var` set to `@min(x, N)` with no type written is one too
+([#516](https://github.com/kmoneil/zigvet/issues/516)): it takes the
+narrowest type that holds `N`, as [capped](capped.md) says, so the `i` of
+`var i = @min(s.len, 4); while (i < s.len) : (i += 1)` is a `u3`, and
+overflows on a slice of eight. A step that passes the type from what the
+call returns, `i += 4` there, is capped's to report.
+
 Only when the loop walks that slice with `x`: it indexes or slices the
 value whose `.len` it compares with `x` or arithmetic on it
 (`line[level]`, `self.screen.buf[i]`, `s[i + 1 ..]`).
@@ -65,7 +72,14 @@ path:line:col: counter: `<x>` is a <type>, and `<e>` can be more than <max>: `<t
     hint: declare `<x>` a `usize`, or bound it by its type's max as well (`<x> < std.math.maxInt(<type>)`)
 ```
 
-The line and column are the step's, where the overflow panics.
+The line and column are the step's, where the overflow panics. For a
+counter whose type comes from a `@min`, the message says so and the hint
+writes the type:
+
+```
+path:line:col: counter: `<x>` is a <type>, the type it takes from `<call>` with none written, and `<e>` can be more than <max>: `<test>` still holds at <max>, so `<step>` overflows
+    hint: write its type, which widens the call's result: `var <x>: usize = <call>;`
+```
 
 ## Found in real code
 

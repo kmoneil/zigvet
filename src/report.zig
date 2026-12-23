@@ -439,6 +439,9 @@ pub const Finding = struct {
         counter: []const u8,
         /// Its type, as written: `u8`.
         type: []const u8,
+        /// The `@min` call that gives it that type, as written, when none
+        /// is (#516).
+        typed_by: ?[]const u8 = null,
         /// The loop's test of it against a `.len`, as written:
         /// `level < line.len`.
         check: []const u8,
@@ -1211,7 +1214,9 @@ fn writeOpath(w: *Writer, o: Finding.Opath) Writer.Error!void {
 /// counter's message: the value at which the test still holds and the
 /// step overflows.
 fn writeCounter(w: *Writer, c: Finding.Counter) Writer.Error!void {
-    try w.print("`{s}` is a {s}, and `{s}` can be more than {d}: ", .{ c.counter, c.type, c.len, c.max });
+    try w.print("`{s}` is a {s}, ", .{ c.counter, c.type });
+    if (c.typed_by) |call| try w.print("the type it takes from `{s}` with none written, ", .{call});
+    try w.print("and `{s}` can be more than {d}: ", .{ c.len, c.max });
     try w.print("`{s}` still holds at {d}, so `{s}` overflows", .{ c.check, c.max, c.step });
 }
 

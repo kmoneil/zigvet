@@ -417,7 +417,7 @@ pub const Types = struct {
     }
 
     /// The local `name` declared before `use` in a block around it.
-    fn localDecl(t: Types, use: Node.Index, name: []const u8) ?Ast.full.VarDecl {
+    pub fn localDecl(t: Types, use: Node.Index, name: []const u8) ?Ast.full.VarDecl {
         const tree = t.tree;
         var child = use;
         var up = t.parents[@backingInt(use)].unwrap();

@@ -170,7 +170,7 @@ const Lengths = struct {
             // The rest are of other functions.
             if (token < tree.firstToken(function)) break;
             if (token >= tree.firstToken(call) or !syntax.sameTokens(tree, held.text, n)) continue;
-            if (!holdsAt(t, held.comparison, held.when, call)) continue;
+            if (!paths.holdsAt(t, held.comparison, held.when, call)) continue;
             return !wrap.changedBetween(t, function, held.comparison, call, n, null);
         }
         return false;
@@ -208,58 +208,6 @@ const Lengths = struct {
         return if (most < long) .{ .comparison = node, .text = text, .when = when } else null;
     }
 };
-
-/// Whether `node`, further on, runs only where `condition` is `when`: in
-/// the branch of an `if` it picks, after one it does not pick that leaves
-/// (`if (text.len > 10) return error.Long;`), after an assert of it, or on
-/// the right of an `and` or an `or` it is on the left of.
-fn holdsAt(t: Types, condition: Node.Index, when: bool, node: Node.Index) bool {
-    const tree = t.tree;
-    var child = condition;
-    while (t.parents[@backingInt(child)].unwrap()) |parent| : (child = parent) {
-        switch (tree.nodeTag(parent)) {
-            .grouped_expression => {},
-            // All of an `and` is true only where each side is, and all of
-            // an `or` false only where each is.
-            .bool_and, .bool_or => |tag| {
-                if ((tag == .bool_and) != when) return false;
-                if (inside(tree, tree.nodeData(parent).node_and_node[1], node)) return true;
-            },
-            .if_simple, .@"if" => return tree.fullIf(parent).?.ast.cond_expr == child and picksFor(t, parent, when, node),
-            .call_one, .call_one_comma => {
-                var buffer: [1]Node.Index = undefined;
-                return when and syntax.lastNameIs(tree, tree.fullCall(&buffer, parent).?.ast.fn_expr, "assert");
-            },
-            else => return false,
-        }
-    }
-    return false;
-}
-
-/// Whether `node` runs only where the condition of `chosen`, an `if`, is
-/// `when`: it is in the branch that picks, or after an `if` whose other
-/// branch leaves.
-fn picksFor(t: Types, chosen: Node.Index, when: bool, node: Node.Index) bool {
-    const full = t.tree.fullIf(chosen).?;
-    const then: ?Node.Index = full.ast.then_expr;
-    const picked, const other = if (when) .{ then, full.ast.else_expr.unwrap() } else .{ full.ast.else_expr.unwrap(), then };
-    if (picked) |branch| if (inside(t.tree, branch, node)) return true;
-    const passed = other orelse return false;
-    return !inside(t.tree, passed, node) and leaves(t, passed);
-}
-
-fn inside(tree: *const Ast, outer: Node.Index, node: Node.Index) bool {
-    const at = tree.nodeMainToken(node);
-    return at >= tree.firstToken(outer) and at <= tree.lastToken(outer);
-}
-
-/// Whether nothing after `branch` runs once it has: it is a `return` and
-/// the like (`paths.ends`), or a block whose last statement is.
-fn leaves(t: Types, branch: Node.Index) bool {
-    var buffer: [2]Node.Index = undefined;
-    const statements = t.tree.blockStatements(&buffer, branch) orelse return paths.ends(t, branch);
-    return statements.len > 0 and paths.ends(t, statements[statements.len - 1]);
-}
 
 /// The bits of `type_expr` when it names a signed integer no narrower than
 /// a pointer: `i64` and `i128`, and `isize`, taken as 64.

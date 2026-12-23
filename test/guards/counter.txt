@@ -4,8 +4,12 @@
 file src/counter.zig
 
 == narrower than 32 bits
--    if (bits >= 32) return null;
-+    if (bits >= 64) return null;
+-    if (counted.bits >= 32) return null;
++    if (counted.bits >= 64) return null;
+
+== a step capped reports, past the type from what the call returns (#516)
+-    if (counted.min) |min| if (min.largest +| (ints.constant(t, tree.nodeData(step).node_and_node[1], 0) orelse 0) > max) return null;
++    if (counted.min) |min| if (min.largest +| (ints.constant(t, tree.nodeData(step).node_and_node[1], 0) orelse 0) > max + 999) return null;
 
 == an array's length, known where the code is written
 -    if (ints.shortLen(t, len, max)) return null;
@@ -82,3 +86,10 @@ file src/types.zig
 == a var's value may be another by then (#496)
 -        return if (tree.tokenTag(decl.ast.mut_token) == .keyword_const) decl else null;
 +        return decl;
+
+# A counter set to @min with no type written (#516).
+file src/capped.zig
+
+== the call is @min
+-    if (!isMin(tree, call)) return null;
++    if (tree.nodeTag(call) != .builtin_call_two) return null;

@@ -30,11 +30,16 @@
 //! shifted by 1 or more, that is always past it.
 //!
 //! The same arithmetic one step later is reported too (#350): on a use of a
-//! `const` whose whole initializer is such a call, with no type written.
+//! local whose whole initializer is such a call, with no type written.
 //! The local has the call's narrow type, so `const chunks = @min(n / 32,
 //! 173);` is a `u8` and `chunks * 32` overflows from 8. Written with its
 //! type, `const chunks: usize = ...`, the local widens the result and is
-//! the fix.
+//! the fix. A `var` keeps the type for good (#516), so `+=`, `*=` and
+//! `<<=` on one are read as well, a loop's own step among them: after
+//! `var i = @min(4, xs.len);` a `u3`, `i += 4` overflows. What it can hold
+//! there is what the call returned, less any `-= k` before it, and no more
+//! than a comparison around or before it lets through (`Local`); after any
+//! other store it is not known, and nothing is reported.
 //!
 //! Not reported: an argument the file shows signed or a float, which
 //! `@min` keeps (`@min` of an `i32` and 11 is an `i32`), by its type or by
@@ -58,8 +63,10 @@ const Allocator = std.mem.Allocator;
 
 const expect = @import("expect.zig");
 const ints = @import("ints.zig");
+const paths = @import("paths.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const Types = types.Types;
 
@@ -71,14 +78,10 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
     var sizer: Sizer = .{ .arena = arena, .t = t };
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
-        switch (tree.nodeTag(node)) {
-            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {},
-            else => continue,
-        }
-        if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@min")) continue;
+        if (!isMin(tree, node)) continue;
         if (atComptime(t, node)) continue;
         const min = try Min.of(&sizer, node) orelse continue;
-        if (try min.overflow(&sizer, node)) |past| {
+        if (try min.overflow(&sizer, node, .{ .most = min.largest })) |past| {
             try findings.append(arena, try found(arena, tree, min, past, null));
             continue;
         }
@@ -89,33 +92,237 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
 /// Appends a finding for every sum, product or shift of a constant and a
 /// use of the local that `min`'s call is all of with no type written: the
 /// local has the call's narrow type, so the arithmetic on it is computed
-/// there as it is straight on the call (#350).
+/// there as it is straight on the call (#350), a `var`'s as a `const`'s
+/// (#516).
 fn onLocal(z: *Sizer, min: Min, findings: *std.ArrayList(Finding)) Allocator.Error!void {
     const t = z.t;
     const tree = t.tree;
     const decl_node = inferredLocal(t, min.call) orelse return;
-    const local = tree.fullVarDecl(decl_node).?;
-    const name = tree.tokenSlice(local.ast.mut_token + 1);
+    const decl = tree.fullVarDecl(decl_node).?;
+    if (decl.comptime_token != null) return;
     var buffer: [2]Node.Index = undefined;
     const statements = tree.blockStatements(&buffer, t.parents[@backingInt(decl_node)].unwrap() orelse return) orelse return;
-    var mentioning = t.mentioning(statements, name);
-    while (mentioning.next()) |place| {
-        var nodes = t.within(statements[place], .everything);
-        while (nodes.next()) |use| {
-            if (tree.nodeTag(use) != .identifier) continue;
-            if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(use)), name)) continue;
-            const decl = t.constDecl(use) orelse continue;
-            if (decl.ast.mut_token != local.ast.mut_token) continue;
-            if (atComptime(t, use)) continue;
-            const past = try min.overflow(z, use) orelse continue;
-            try findings.append(z.arena, try found(z.arena, tree, min, past, name));
-        }
+    var local: Local = .{ .z = z, .min = min, .decl = decl };
+    try local.read(statements);
+    for (local.uses.items) |use| {
+        // What the call can return at most is the most there can be here:
+        // only arithmetic that passes the type from there is looked into.
+        if (try min.overflow(z, use, .{ .most = min.largest }) == null) continue;
+        if (atComptime(t, use)) continue;
+        const past = try min.overflow(z, use, try local.reach(use) orelse continue) orelse continue;
+        try findings.append(z.arena, try found(z.arena, tree, min, past, decl));
     }
 }
 
+/// How much of what the call returned is left in a value that has its
+/// type: `less` under it, and `most` at most.
+const Reach = struct { less: u64 = 0, most: u64 };
+
+/// A local that has the narrow type of `min`'s call, and what its block
+/// says of its value.
+const Local = struct {
+    z: *Sizer,
+    min: Min,
+    decl: Ast.full.VarDecl,
+    /// Every use of its name, in the order written.
+    uses: std.ArrayList(Node.Index) = .empty,
+    /// What stores to it or takes its address.
+    changes: std.ArrayList(Node.Index) = .empty,
+    /// The comparisons it, or the call's operand, is a side of.
+    comparisons: std.ArrayList(Comparison) = .empty,
+
+    /// A comparison `place + plus <rel> bound`, with the local or the
+    /// call's operand for the place. `plus` is null for other arithmetic
+    /// on it, which the file is not read to solve.
+    const Comparison = struct { node: Node.Index, rel: syntax.Rel, plus: ?u64, bound: Node.Index };
+
+    /// Gathers these from `statements`, the block the local is in.
+    fn read(l: *Local, statements: []const Node.Index) Allocator.Error!void {
+        const t = l.z.t;
+        const tree = t.tree;
+        const name = tree.tokenSlice(l.decl.ast.mut_token + 1);
+        var nodes = t.naming(statements, name, .everything);
+        while (nodes.next()) |node| {
+            if (syntax.Rel.of(tree.nodeTag(node))) |rel| {
+                const lhs, const rhs = tree.nodeData(node).node_and_node;
+                try l.compared(node, rel, lhs, rhs);
+                try l.compared(node, rel.flip(), rhs, lhs);
+            }
+            if (!l.isUse(node)) continue;
+            try l.uses.append(l.z.arena, node);
+            const parent = t.parents[@backingInt(node)].unwrap().?;
+            if (changes(tree, parent, node)) try l.changes.append(l.z.arena, parent);
+        }
+    }
+
+    /// Whether `node` is the local's name, and not another's of that name.
+    fn isUse(l: *const Local, node: Node.Index) bool {
+        const t = l.z.t;
+        const name = t.tree.tokenSlice(l.decl.ast.mut_token + 1);
+        if (!syntax.isName(t.tree, node, name)) return false;
+        const decl = t.localDecl(node, name) orelse return false;
+        return decl.ast.mut_token == l.decl.ast.mut_token;
+    }
+
+    /// Adds `side <rel> bound` when `side` is the local, the call's operand
+    /// or arithmetic on the local.
+    fn compared(l: *Local, node: Node.Index, rel: syntax.Rel, side: Node.Index, bound: Node.Index) Allocator.Error!void {
+        const tree = l.z.t.tree;
+        const n = ints.unparen(tree, side);
+        const plus: ?u64 = if (l.isPlace(n)) 0 else switch (tree.nodeTag(n)) {
+            .add => sum: {
+                const lhs, const rhs = tree.nodeData(n).node_and_node;
+                const operand = if (l.isPlace(lhs)) rhs else if (l.isPlace(rhs)) lhs else return;
+                break :sum switch (try constant(l.z, operand, true, 0)) {
+                    .value => |value| value,
+                    else => null,
+                };
+            },
+            .sub, .mul, .div, .mod, .shl, .shr => other: {
+                const lhs, const rhs = tree.nodeData(n).node_and_node;
+                if (!l.isPlace(lhs) and !l.isPlace(rhs)) return;
+                break :other null;
+            },
+            else => return,
+        };
+        try l.comparisons.append(l.z.arena, .{ .node = node, .rel = rel, .plus = plus, .bound = bound });
+    }
+
+    /// Whether `node` is the local, or written as the call's operand is.
+    fn isPlace(l: *const Local, node: Node.Index) bool {
+        const tree = l.z.t.tree;
+        const n = ints.unparen(tree, node);
+        return l.isUse(n) or syntax.sameTokens(tree, n, l.min.operand);
+    }
+
+    /// How much of what the call returned the local can hold at `use`, by
+    /// what is stored to it and compared with it before. Null when that
+    /// may be any other value, or the file does not show what it is
+    /// compared with.
+    fn reach(l: *Local, use: Node.Index) Allocator.Error!?Reach {
+        const tree = l.z.t.tree;
+        const less = try l.lowered(use) orelse return null;
+        var most = l.min.largest -| less;
+        for (l.comparisons.items) |comparison| {
+            if (tree.nodeMainToken(comparison.node) >= tree.nodeMainToken(use)) continue;
+            for ([_]bool{ true, false }) |when| {
+                if (!paths.holdsAt(l.z.t, comparison.node, when, use)) continue;
+                most = try l.limited(comparison, when, most) orelse return null;
+            }
+        }
+        return .{ .less = less, .most = most };
+    }
+
+    /// What is taken from the local before `use`, by a `-=` of a constant.
+    /// A `+=` leaves it no lower. Null after anything else stored to it
+    /// (`i = 0;`), its address taken, or a loop that counts it down.
+    fn lowered(l: *Local, use: Node.Index) Allocator.Error!?u64 {
+        const t = l.z.t;
+        const tree = t.tree;
+        var less: u64 = 0;
+        for (l.changes.items) |change| {
+            if (!runsBefore(t, change, use)) continue;
+            switch (tree.nodeTag(change)) {
+                .assign_add => {},
+                .assign_sub => {
+                    if (loopsWithout(t, change, use)) return null;
+                    less +|= switch (try constant(l.z, tree.nodeData(change).node_and_node[1], true, 0)) {
+                        .value => |value| value,
+                        else => return null,
+                    };
+                },
+                else => return null,
+            }
+        }
+        return less;
+    }
+
+    /// The most the local can be, of `most`, where `comparison` is `when`.
+    /// Null when what it is compared with is not shown to be a constant or
+    /// to have room for more than the local's type does.
+    fn limited(l: *Local, comparison: Comparison, when: bool, most: u64) Allocator.Error!?u64 {
+        const rel = if (when) comparison.rel else comparison.rel.negate();
+        if (rel == .gt or rel == .ge) return most;
+        const plus = comparison.plus orelse return null;
+        const bound = switch (try constant(l.z, comparison.bound, true, 0)) {
+            .value => |value| value -| plus,
+            .none => return if (l.hasRoom(comparison.bound, 0)) most else null,
+            else => return null,
+        };
+        return switch (rel) {
+            .lt => @min(most, bound -| 1),
+            .le, .eq => @min(most, bound),
+            .ne => if (bound == most) most -| 1 else most,
+            .gt, .ge => unreachable,
+        };
+    }
+
+    /// Whether `bound`, no constant, is shown to be able to pass what the
+    /// local's type holds: a slice's `.len`, a name or a field declared a
+    /// wider unsigned type, or a local set to one of these. Not another
+    /// `@min`, nor a call's result.
+    fn hasRoom(l: *const Local, bound: Node.Index, depth: u8) bool {
+        const t = l.z.t;
+        const tree = t.tree;
+        if (depth > 4) return false;
+        const n = ints.unparen(tree, bound);
+        if (ints.lenOf(tree, n)) |len| return !ints.shortLen(t, len, std.math.maxInt(u64));
+        if (tree.nodeTag(n) == .identifier) if (t.localInit(n)) |init| return l.hasRoom(init, depth + 1);
+        const declared = ints.declaredType(t, n, 0) orelse return false;
+        if (ints.signOfType(tree, declared) != .unsigned) return false;
+        return ints.unsignedBits(tree, declared) orelse 64 > l.min.bits();
+    }
+};
+
+/// Whether `parent`, the node around `use`, stores to it or takes its
+/// address.
+fn changes(tree: *const Ast, parent: Node.Index, use: Node.Index) bool {
+    return switch (tree.nodeTag(parent)) {
+        .address_of, .assign_destructure => true,
+        .assign, .assign_add, .assign_sub, .assign_mul, .assign_div, .assign_mod, .assign_shl, .assign_shl_sat, .assign_shr, .assign_bit_and, .assign_bit_or, .assign_bit_xor, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .assign_add_sat, .assign_sub_sat, .assign_mul_sat => tree.nodeData(parent).node_and_node[0] == use,
+        else => false,
+    };
+}
+
+/// Whether `change` can have run when `use` first does: it is written
+/// before it and does not hold it (`i = i + 4`), but a loop's continue
+/// expression, written before the body, runs after it.
+fn runsBefore(t: Types, change: Node.Index, use: Node.Index) bool {
+    const tree = t.tree;
+    if (paths.inside(tree, change, use)) return false;
+    if (continues(t, change, use)) return false;
+    return tree.nodeMainToken(change) < tree.nodeMainToken(use) or continues(t, use, change);
+}
+
+/// Whether `node` is in the continue expression of a loop whose body
+/// `other` is in.
+fn continues(t: Types, node: Node.Index, other: Node.Index) bool {
+    const tree = t.tree;
+    var child = node;
+    while (t.parents[@backingInt(child)].unwrap()) |parent| : (child = parent) {
+        if (tree.nodeTag(parent) == .fn_decl) return false;
+        const loop = tree.fullWhile(parent) orelse continue;
+        if (loop.ast.cont_expr == child.toOptional()) return paths.inside(tree, loop.ast.then_expr, other);
+    }
+    return false;
+}
+
+/// Whether `change` is in a loop that `use` is not in, which may have run
+/// it any number of times by then.
+fn loopsWithout(t: Types, change: Node.Index, use: Node.Index) bool {
+    const tree = t.tree;
+    var child = change;
+    while (t.parents[@backingInt(child)].unwrap()) |parent| : (child = parent) {
+        if (tree.nodeTag(parent) == .fn_decl) return false;
+        if (tree.fullWhile(parent) == null and tree.fullFor(parent) == null) continue;
+        if (!paths.inside(tree, parent, use)) return true;
+    }
+    return false;
+}
+
 /// The finding for the arithmetic `past` on `min`'s call, or on `local`,
-/// the name of the local that takes the call's type.
-fn found(arena: Allocator, tree: *const Ast, min: Min, past: Past, local: ?[]const u8) Allocator.Error!Finding {
+/// the one that takes the call's type.
+fn found(arena: Allocator, tree: *const Ast, min: Min, past: Past, local: ?Ast.full.VarDecl) Allocator.Error!Finding {
     return .{
         .offset = tree.tokenStart(tree.firstToken(past.node)),
         .hint = try hint(arena, tree, min, past.most, local),
@@ -123,7 +330,7 @@ fn found(arena: Allocator, tree: *const Ast, min: Min, past: Past, local: ?[]con
             .expression = tree.getNodeSource(past.node),
             .call = tree.getNodeSource(min.call),
             .operand = tree.getNodeSource(min.operand),
-            .local = local,
+            .local = if (local) |decl| tree.tokenSlice(decl.ast.mut_token + 1) else null,
             .bits = min.bits(),
             .largest = min.largest,
             .from = past.from,
@@ -137,14 +344,16 @@ fn found(arena: Allocator, tree: *const Ast, min: Min, past: Past, local: ?[]con
 /// the arithmetic, which comes to `most`: the operand's when the file shows
 /// it and it does, and `usize` for a `.len`; for a `local` that takes the
 /// call's type, its declaration with that type written.
-fn hint(arena: Allocator, tree: *const Ast, min: Min, most: u128, local: ?[]const u8) Allocator.Error![]const u8 {
+fn hint(arena: Allocator, tree: *const Ast, min: Min, most: u128, local: ?Ast.full.VarDecl) Allocator.Error![]const u8 {
     const call = tree.getNodeSource(min.call);
     const wide: ?[]const u8 = if (min.declared) |declared| holding(tree, declared, most) else if (isLen(tree, min.operand)) "usize" else null;
-    if (local) |name| {
+    if (local) |decl| {
+        const keyword = tree.tokenSlice(decl.ast.mut_token);
+        const name = tree.tokenSlice(decl.ast.mut_token + 1);
         if (wide) |type_name| {
-            return arena.print("write the local's type, which widens the call's result before the arithmetic: `const {s}: {s} = {s};`", .{ name, type_name, call });
+            return arena.print("write the local's type, which widens the call's result before the arithmetic: `{s} {s}: {s} = {s};`", .{ keyword, name, type_name, call });
         }
-        return arena.print("write the local's type, which widens the call's result before the arithmetic: `const {s}: T = {s};` with `T` the type of `{s}`", .{ name, call, tree.getNodeSource(min.operand) });
+        return arena.print("write the local's type, which widens the call's result before the arithmetic: `{s} {s}: T = {s};` with `T` the type of `{s}`", .{ keyword, name, call, tree.getNodeSource(min.operand) });
     }
     if (wide) |name| {
         return arena.print("widen it before the arithmetic, `@as({s}, {s})`, or give it a local declared `{s}`", .{ name, call, name });
@@ -163,8 +372,7 @@ fn holding(tree: *const Ast, declared: Node.Index, most: u128) []const u8 {
 
 /// The declaration `call` is the whole initializer of, through
 /// parentheses, when it writes no type: the local then has the call's
-/// narrow type. A typed one widens. Its uses are found by `constDecl`,
-/// which leaves a `var` out.
+/// narrow type, a `var` for good. A typed one widens.
 fn inferredLocal(t: Types, call: Node.Index) ?Node.Index {
     const tree = t.tree;
     var child = call;
@@ -180,6 +388,31 @@ fn inferredLocal(t: Types, call: Node.Index) ?Node.Index {
         return parent;
     }
     return null;
+}
+
+/// The `@min` call that gives a local its type, with none written: its
+/// bits, and the most the call can return.
+pub const Typed = struct { call: Node.Index, bits: u16, largest: u64 };
+
+/// What types the local that `use` names, one with no type written: the
+/// `@min` call that is all of its initializer, which `counter` asks of a
+/// loop's counter (#516). Null when it is set to anything else.
+pub fn typedByMin(arena: Allocator, t: Types, use: Node.Index) Allocator.Error!?Typed {
+    const tree = t.tree;
+    const decl = t.localDecl(use, tree.tokenSlice(tree.nodeMainToken(use))) orelse return null;
+    const call = ints.unparen(tree, decl.ast.init_node.unwrap() orelse return null);
+    if (!isMin(tree, call)) return null;
+    var sizer: Sizer = .{ .arena = arena, .t = t };
+    const min = try Min.of(&sizer, call) orelse return null;
+    return .{ .call = call, .bits = min.bits(), .largest = min.largest };
+}
+
+/// Whether `node` is a call of `@min`.
+fn isMin(tree: *const Ast, node: Node.Index) bool {
+    return switch (tree.nodeTag(node)) {
+        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@min"),
+        else => false,
+    };
 }
 
 /// A `@min` call with a constant bound, and what it can return.
@@ -253,8 +486,8 @@ const Min = struct {
     /// Where the arithmetic around `start`, the call or a use of a local
     /// that has its type, first passes that type, through parentheses and
     /// `+`, `*` or `<<` by a constant, and the least value of the call
-    /// from which it does.
-    fn overflow(m: Min, z: *Sizer, start: Node.Index) Allocator.Error!?Past {
+    /// from which it does. `from` is what `start` can hold of that value.
+    fn overflow(m: Min, z: *Sizer, start: Node.Index, from: Reach) Allocator.Error!?Past {
         const t = z.t;
         const most = m.top();
         var steps: [8]Step = undefined;
@@ -269,9 +502,9 @@ const Min = struct {
             if (count == steps.len) return null;
             steps[count] = try m.step(z, parent, child) orelse return null;
             count += 1;
-            const reached = apply(steps[0..count], m.largest);
+            const reached = apply(steps[0..count], from.most);
             if (reached > most) {
-                return .{ .node = parent, .most = reached, .from = first(steps[0..count], m.largest, most), .shifted = steps[count - 1].tag == .shl, .least = leastStep(steps[0..count]) };
+                return .{ .node = parent, .most = reached, .from = first(steps[0..count], from.most, most) + from.less, .shifted = steps[count - 1].tag == .shl, .least = leastStep(steps[0..count]) };
             }
         }
         return null;
@@ -279,11 +512,16 @@ const Min = struct {
 
     /// `parent`, around `child`, as a step of the arithmetic on the call:
     /// `+`, `*` or `<<` by a constant the call's type can hold, the call's
-    /// side shifted. Null for anything else.
+    /// side shifted, or `+=`, `*=` or `<<=` on a local. Null for anything
+    /// else.
     fn step(m: Min, z: *Sizer, parent: Node.Index, child: Node.Index) Allocator.Error!?Step {
         const tree = z.t.tree;
-        const tag = tree.nodeTag(parent);
-        if (tag != .add and tag != .mul and tag != .shl) return null;
+        const tag: Node.Tag = switch (tree.nodeTag(parent)) {
+            .add, .assign_add => .add,
+            .mul, .assign_mul => .mul,
+            .shl, .assign_shl => .shl,
+            else => return null,
+        };
         const lhs, const rhs = tree.nodeData(parent).node_and_node;
         // `k << @min(...)` shifts the constant, a comptime_int.
         if (tag == .shl and lhs != child) return null;
@@ -961,10 +1199,9 @@ test "not past it: a slice's length, a length as the operand, room left" {
     , "");
 }
 
-test "not past it on a local: typed, a var, room left, widened, another of the name, comptime, a float" {
+test "not past it on a local: typed, room left, widened, another of the name, comptime, a float" {
     try expectCapped(
         \\fn typed(n: u32) u32 { const c: u32 = @min(n, 11); return c * 2; }
-        \\fn variable(n: u32) u32 { var c = @min(n, 11); c -= 1; return c * 2; }
         \\fn room(n: u32) u32 { const c = @min(n, 11); return c + 4; }
         \\fn widened(n: u32) u32 { const c = @min(n, 11); return @as(u32, c) * 2; }
         \\fn runtime(n: u32, k: u32) u32 { const c = @min(n, 11); return c * k; }
@@ -976,6 +1213,118 @@ test "not past it on a local: typed, a var, room left, widened, another of the n
         \\fn aligned(n: u32) u32 { const c align(@min(n, 4)) = n; return c * 2; }
         \\fn float(x: f64) f64 { const r = @round(x); const c = @min(r, 11); return c * 2; }
         \\fn signed(d: i32) i32 { const c = @min(d, 100); return c * 2; }
+    , "");
+}
+
+test "arithmetic on a var set to @min with no type written, whatever is stored in it later (#516)" {
+    try expectCapped(
+        \\fn step(xs: []const u32) void { var i = @min(4, xs.len); while (i + 4 <= xs.len) : (i += 4) f(i); }
+        \\fn body(xs: []const u32) void { var i = @min(xs.len, 4); while (i < xs.len) { i += 4; } }
+        \\fn raised(xs: []const u32) u32 { var i = @min(xs.len, 4); i += 1; return xs[i + 4]; }
+        \\fn timed(n: u32) u32 { var i = @min(n, 3); i *= 2; return i; }
+        \\fn shifted(n: u32) u32 { var i = @min(n, 3); i <<= 1; return i; }
+        \\fn own(n: u32) u32 { var i = @min(n, 3); i = i + 1; return i; }
+        \\fn lower(n: u32) u32 { var c = @min(n, 11); c -= 1; return c * 2; }
+        \\fn down(n: u32) void { var i = @min(n, 4); while (i > 0) { i -= 1; f(i * 4); } }
+        \\fn after(n: u32) void { var i = @min(n, 4); while (i > 0) : (i -= 1) f(i * 2); }
+        \\fn later(n: u32) void { var i = @min(n, 4); while (true) { f(i * 2); i = 0; } }
+        \\fn inner(n: u32) void { var i = @min(n, 3); if (n > 9) i += 1; }
+    ,
+        \\1:65 i + 4 (u3 of 4, past from 4)
+        \\1:85 i += 4 (u3 of 4, past from 4)
+        \\2:79 i += 4 (u3 of 4, past from 4)
+        \\3:77 i + 4 (u3 of 4, past from 4)
+        \\4:44 i *= 2 (u2 of 3, past from 2)
+        \\5:46 i <<= 1 (u2 of 3, past from 2, shifted)
+        \\6:46 i + 1 (u2 of 3, past from 3)
+        \\7:60 c * 2 (u4 of 11, past from 9)
+        \\8:70 i * 4 (u3 of 4, past from 3)
+        \\9:72 i * 2 (u3 of 4, past from 4)
+        \\10:62 i * 2 (u3 of 4, past from 4)
+        \\11:56 i += 1 (u2 of 3, past from 3)
+        \\
+    );
+}
+
+test "a comparison that leaves the local room to pass its type (#516)" {
+    try expectCapped(
+        \\fn shown(xs: []const u32) void { var i = @min(xs.len, 3); if (xs.len > 3) i += 1; }
+        \\fn param(n: u32, m: usize) void { var i = @min(n, 3); while (i < m) : (i += 1) f(i); }
+        \\const S = struct { count: u8 };
+        \\fn field(n: u32, s: *S) void { var i = @min(n, 3); if (i != s.count) i += 1; }
+        \\fn local(n: u32, xs: []const u32) void { var i = @min(n, 3); const m = xs.len - 1; if (i <= m) i += 1; }
+        \\fn high(n: u32) void { var i = @min(n, 3); if (i < 9) i += 1; }
+        \\fn low(n: u32) void { var i = @min(n, 3); if (i < 3) f(i) else i += 1; }
+        \\fn not(n: u32) void { var i = @min(n, 3); if (i != 2) i += 1; }
+        \\fn goesOn(n: u32) void { var i = @min(n, 3); if (i == 3) f(i); i += 1; }
+        \\fn plus(n: u32) void { var i = @min(n, 3); while (i + 1 <= 3) : (i += 1) f(i); }
+        \\fn partly(n: u32) void { const c = @min(n, 11); if (c < 9) f(c * 2); }
+        \\fn over(n: u32, xs: []const u32) void { var i = @min(n, 3); if (xs[i] < 2) i += 1; }
+    ,
+        \\1:75 i += 1 (u2 of 3, past from 3)
+        \\2:72 i += 1 (u2 of 3, past from 3)
+        \\4:70 i += 1 (u2 of 3, past from 3)
+        \\5:96 i += 1 (u2 of 3, past from 3)
+        \\6:55 i += 1 (u2 of 3, past from 3)
+        \\7:64 i += 1 (u2 of 3, past from 3)
+        \\8:55 i += 1 (u2 of 3, past from 3)
+        \\9:64 i += 1 (u2 of 3, past from 3)
+        \\10:51 i + 1 (u2 of 3, past from 3)
+        \\11:62 c * 2 (u4 of 11, past from 8)
+        \\12:76 i += 1 (u2 of 3, past from 3)
+        \\
+    );
+}
+
+test "not past it: a comparison holds the local, or what the call was given, under it (#516)" {
+    try expectCapped(
+        \\fn less(n: u32) void { var i = @min(n, 3); while (i < 3) : (i += 1) f(i); }
+        \\fn body(n: u32) void { var i = @min(n, 3); while (i < 3) { i += 1; } }
+        \\fn atMost(n: u32) void { var i = @min(n, 3); if (i <= 2) i += 1; }
+        \\fn swapped(n: u32) void { var i = @min(n, 3); if (3 > i) i += 1; }
+        \\fn not(n: u32) void { var i = @min(n, 3); while (i != 3) : (i += 1) f(i); }
+        \\fn equal(n: u32) void { var i = @min(n, 3); if (i == 2) i += 1; }
+        \\fn left(n: u32) void { var i = @min(n, 3); if (i == 3) return; i += 1; }
+        \\fn asserted(n: u32) void { var i = @min(n, 3); std.debug.assert(i < 3); i += 1; }
+        \\fn other(n: u32) void { var i = @min(n, 3); if (i >= 3) f(i) else i += 1; }
+        \\fn also(n: u32, ok: bool) void { var i = @min(n, 3); if (ok and (i < 3)) i += 1; }
+        \\fn right(n: u32) bool { const c = @min(n, 3); return c < 3 and f(c + 1); }
+        \\fn plus(n: u32) void { var i = @min(n, 4); if (2 + i < 6) i += 4; }
+        \\fn fixed(n: u32) void { const c = @min(n, 3); if (c < 3) f(c + 1); }
+        \\fn array(n: u32, buf: *[3]u8) void { var i = @min(n, 3); while (i < buf.len) : (i += 1) f(i); }
+        \\fn given(xs: []const u32) void { var i = @min(xs.len, 3); if (xs.len < 3) i += 1; }
+    , "");
+}
+
+test "not past it: a comparison with what the file does not show to have room (#516)" {
+    try expectCapped(
+        \\fn capped(n: u32, m: u32) void { var i = @min(n, 3); const most = @min(m, 3); while (i < most) : (i += 1) f(i); }
+        \\fn called(n: u32) void { var i = @min(n, 3); while (i < count()) : (i += 1) f(i); }
+        \\fn narrow(n: u32, m: u2) void { var i = @min(n, 3); while (i < m) : (i += 1) f(i); }
+        \\fn signed(n: u32, m: i32) void { var i = @min(n, 3); if (i < m) i += 1; }
+        \\fn string(n: u32) void { var i = @min(n, 3); const hex = "abc"; while (i < hex.len) : (i += 1) f(i); }
+        \\fn times(n: u32) void { var i = @min(n, 3); if (i * 1 < 3) i += 1; }
+        \\fn runtime(n: u32, k: u32) void { var i = @min(n, 3); if (i + k < 3) i += 1; }
+    , "");
+}
+
+test "not past it: another value stored to the var, or taken from it (#516)" {
+    try expectCapped(
+        \\fn set(n: u32) u32 { var i = @min(n, 3); i = 0; return i + 1; }
+        \\fn pointer(n: u32) u32 { var i = @min(n, 3); f(&i); return i + 1; }
+        \\fn pair(n: u32) u32 { var i = @min(n, 3); i, const j = .{ 0, n }; return i + 1 + j; }
+        \\fn halved(n: u32) u32 { var i = @min(n, 3); i /= 2; return i + 1; }
+        \\fn wrapped(n: u32) u32 { var i = @min(n, 3); i +%= 1; return i + 1; }
+        \\fn lower(n: u32) u32 { var i = @min(n, 3); i -= 1; return i + 1; }
+        \\fn lowerBy(n: u32, k: u2) u32 { var i = @min(n, 3); i -= k; return i + 1; }
+        \\fn down(n: u32) void { var i = @min(n, 3); while (i > 0) { i -= 1; f(i + 1); } }
+        \\fn gone(n: u32) u32 { var i = @min(n, 3); while (i > 0) i -= 1; return i + 3; }
+        \\fn each(n: u32, xs: []const u32) u32 { var i = @min(n, 3); for (xs) |x| i -= @intFromBool(x > 0) * 1; return i + 3; }
+        \\fn eachOne(n: u32, xs: []const u32) u32 { var i = @min(n, 3); for (xs) |_| i -= 1; return i + 3; }
+        \\fn restarted(n: u32) void { var i = @min(n, 3); while (true) : (i += 1) { i = 0; f(i); } }
+        \\fn typed(n: u32) u32 { var c: u32 = @min(n, 11); c += 1; return c * 2; }
+        \\fn atComptime() void { comptime var i = @min(names.len, 3); inline while (i < 9) : (i += 1) f(i); }
+        \\fn added(n: u32) u32 { var total: u32 = 0; var i = @min(n, 3); i += 0; total += i; return total; }
     , "");
 }
 
