@@ -174,7 +174,7 @@ pub const Wrapped = struct {
     /// The file `node`, written in this file, names: a constant set to an
     /// `@import`, and the declarations after it (`lib.fuzzing`).
     fn fileOf(w: Wrapped, arena: Allocator, tree: *const Ast, node: Node.Index) Allocator.Error!?usize {
-        return w.resolver.fileOf(w.file, try unrun.Chain.of(arena, tree, node) orelse return null);
+        return try w.resolver.fileOf(w.file, try unrun.Chain.of(arena, tree, node) orelse return null);
     }
 };
 

@@ -67,6 +67,13 @@ a module that names
 itself, `@import("mylib")` inside mylib, which only the build maps to a
 file; an allow comment above the reported `test` covers one of those.
 
+A file that cannot be parsed may import anything its text names, so with
+a syntax error in the test root, every file whose path the root writes in
+quotes is taken as reached, with what that file lets others name. A
+`build.zig` that does not parse hides every file below its directory, and
+a file that cannot be read at all, any file: no test is reported unrun
+that either might run ([#467](https://github.com/kmoneil/zigvet/issues/467)).
+
 A directory given is read as all there is, so its test root is taken to
 be in it. A file named by itself is not read that way: `zigvet $(git diff
 --name-only)` gives the files a change touched, and not the root that runs

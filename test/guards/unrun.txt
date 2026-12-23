@@ -79,14 +79,30 @@ file src/unrun.zig
 -            if (std.mem.eql(u8, b, text)) return true;
 +            if (std.mem.eql(u8, b, text) or true) return true;
 
-== a local is found by its name
--            if (local.token >= at or !std.mem.eql(u8, local.name, text)) continue;
-+            if (local.token >= at or (false and !std.mem.eql(u8, local.name, text))) continue;
+# A file that could not be parsed (#467).
 
-== a local declared after the use is not it
--            if (local.token >= at or !std.mem.eql(u8, local.name, text)) continue;
-+            if (!std.mem.eql(u8, local.name, text)) continue;
+== every file its text names may be reached through it
+-            for (file.imports) |import| if (r.by_path.get(import.path)) |t| {
++            for (file.imports) |import| if (if (true) null else r.by_path.get(import.path)) |t| {
 
-== a local of another function is not it
--        if (next < locals.fns.len and locals.fns[next] < at) return null;
-+        if (false and next < locals.fns.len and locals.fns[next] < at) return null;
+== and what those files let it name
+-                try r.work.append(r.arena, .{ .whole = .{ .file = t, .whole = .deep } });
++                try r.analyse(t);
+
+== a build script may open a directory
+-            .below => if (within(path, std.Io.Dir.path.dirname(file.path) orelse ".")) return true,
++            .below => {},
+
+== but only one below it
+-            .below => if (within(path, std.Io.Dir.path.dirname(file.path) orelse ".")) return true,
++            .below => return true,
+
+== a file that cannot be read may name any
+-            .anything => return true,
++            .anything => {},
+
+# Aliases (#463).
+
+== one set to itself stands for nothing
+-                .asking => .{ .ended = null },
++                .asking => .{ .at = .{ .file = at.file, .rest = at.rest[1..] } },

@@ -82,6 +82,7 @@ const children = @import("children.zig");
 const expect = @import("expect.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const Types = @import("types.zig").Types;
 
 /// What one file holds that the rule asks about. It outlives the file's
 /// tree: every string is copied.
@@ -108,12 +109,20 @@ pub const Summary = struct {
     /// As a build script: the `.zig` paths it names, and the directories
     /// it opens, as written. Null when it is not one.
     build: ?Build = null,
-    /// Its tree had parse errors: nothing more is known of it.
+    /// It could not be parsed: all that is known of it is what it may
+    /// import (`imports`), and whose reach it `hides`.
     unparsed: bool = false,
+    hides: Hides = .nothing,
     /// Named on the command line by itself, not found under a directory
     /// given: files that were not given may refer to it.
     named: bool = false,
 };
+
+/// The files whose tests may run by way of one that could not be parsed,
+/// and that it does not show: none, when it writes each path it imports;
+/// those in its directory and below, for a build script, which may open a
+/// directory as well; or any, for a file that could not be read at all.
+pub const Hides = enum { nothing, below, anything };
 
 pub const Import = struct {
     /// Resolved against the importing file's directory, as walk cleans a
@@ -199,11 +208,41 @@ pub const Chain = struct {
     }
 };
 
+/// What is known of the file at `path`, which cannot be parsed: each path
+/// of a `.zig` file `source`, its text, writes in quotes, which it may
+/// import. A null `source` is one that could not be read. Allocated with
+/// `arena`.
+pub fn unparsed(arena: Allocator, path: []const u8, source: ?[]const u8) Allocator.Error!Summary {
+    const text = source orelse return .{ .path = path, .unparsed = true, .hides = .anything };
+    const dir = std.Io.Dir.path.dirname(path) orelse ".";
+    var imports: std.ArrayList(Import) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    // One path at most for each quote or line, so what is kept is no
+    // longer than the text, whatever it holds. A string that never ends
+    // stops at its line's end.
+    var pieces = std.mem.splitAny(u8, text, "\"\n");
+    _ = pieces.next();
+    while (pieces.next()) |piece| {
+        const before = @intFromPtr(piece.ptr) - @intFromPtr(text.ptr) - 1;
+        if (text[before] != '"') continue;
+        const dot = std.mem.findLast(u8, piece, ".zig") orelse continue;
+        const written = piece[0 .. dot + ".zig".len];
+        if ((try seen.getOrPut(arena, written)).found_existing) continue;
+        try imports.append(arena, .{ .path = try std.Io.Dir.path.resolveAlloc(arena, &.{ dir, written }), .written = try arena.dupe(u8, written) });
+    }
+    return .{
+        .path = try arena.dupe(u8, path),
+        .unparsed = true,
+        .imports = imports.items,
+        .hides = if (std.mem.eql(u8, std.Io.Dir.path.basename(path), "build.zig")) .below else .nothing,
+    };
+}
+
 /// Reads what `tree`, the file at `path`, declares, tests and refers to.
 /// The summary is allocated with `arena`, and the scan's working memory
 /// with `gpa`, freed before it returns.
 pub fn summarize(gpa: Allocator, arena: Allocator, path: []const u8, tree: *const Ast) Allocator.Error!Summary {
-    if (tree.errors.len > 0) return .{ .path = try arena.dupe(u8, path), .unparsed = true };
+    if (tree.errors.len > 0) return unparsed(arena, path, tree.source);
     var scratch_state: std.heap.ArenaAllocator = .init(gpa);
     defer scratch_state.deinit();
     var scan: Scan = .{
@@ -292,40 +331,21 @@ pub fn summarize(gpa: Allocator, arena: Allocator, path: []const u8, tree: *cons
 /// no script anybody wrote writes out more than this.
 const test_roots = 64;
 
-/// The locals of a build script that have a value, and what says whose
-/// they are.
+/// What says which local a name in a build script is, and whose path one is.
 const Locals = struct {
-    list: []const Local,
-    /// The token of each `fn`, in order.
-    fns: []const Ast.TokenIndex,
+    types: Types,
     /// The name of each function's `*std.Build` parameter: `b`.
     builders: []const []const u8,
 
-    const Local = struct {
-        name: []const u8,
-        token: Ast.TokenIndex,
-        init: Node.Index,
-    };
-
     fn init(scratch: Allocator, tree: *const Ast) Allocator.Error!Locals {
-        var list: std.ArrayList(Local) = .empty;
         var builders: std.ArrayList([]const u8) = .empty;
         for (0..tree.nodes.len) |i| {
             const node: Node.Index = @fromBackingInt(@intCast(i));
             var buffer: [1]Node.Index = undefined;
-            if (tree.fullFnProto(&buffer, node)) |proto| {
-                if (cached.buildParam(tree, proto)) |b| try builders.append(scratch, b);
-                continue;
-            }
-            const decl = tree.fullVarDecl(node) orelse continue;
-            const value = decl.ast.init_node.unwrap() orelse continue;
-            try list.append(scratch, .{ .name = tree.tokenSlice(decl.ast.mut_token + 1), .token = decl.ast.mut_token + 1, .init = value });
+            const proto = tree.fullFnProto(&buffer, node) orelse continue;
+            if (cached.buildParam(tree, proto)) |b| try builders.append(scratch, b);
         }
-        var fns: std.ArrayList(Ast.TokenIndex) = .empty;
-        for (tree.tokens.items(.tag), 0..) |tag, token| {
-            if (tag == .keyword_fn) try fns.append(scratch, @intCast(token));
-        }
-        return .{ .list = list.items, .fns = fns.items, .builders = builders.items };
+        return .{ .types = try .init(scratch, tree), .builders = builders.items };
     }
 
     /// Whether `callee` is `b.path`, `b` a `*std.Build` parameter of the
@@ -342,28 +362,12 @@ const Locals = struct {
         return false;
     }
 
-    /// The value of the local `name` names, an identifier: the nearest
-    /// one of that name declared before it, in the same function. A
-    /// parameter of the name has no value here, and a local of another
-    /// function above is not it.
+    /// The value of the local `name` names, an identifier. None for a
+    /// parameter or a capture, and a local of another function or of a
+    /// block that has ended is not it (#495).
     fn of(locals: Locals, tree: *const Ast, name: Node.Index) ?Node.Index {
         if (tree.nodeTag(name) != .identifier) return null;
-        const at = tree.nodeMainToken(name);
-        const text = tree.tokenSlice(at);
-        var nearest: ?Local = null;
-        for (locals.list) |local| {
-            if (local.token >= at or !std.mem.eql(u8, local.name, text)) continue;
-            if (nearest == null or local.token > nearest.?.token) nearest = local;
-        }
-        const local = nearest orelse return null;
-        // A `fn` between the two: the local is another function's.
-        const next = std.sort.upperBound(Ast.TokenIndex, locals.fns, local.token, struct {
-            fn order(token: Ast.TokenIndex, each: Ast.TokenIndex) std.math.Order {
-                return std.math.order(token, each);
-            }
-        }.order);
-        if (next < locals.fns.len and locals.fns[next] < at) return null;
-        return local.init;
+        return locals.types.localInit(name);
     }
 };
 
@@ -707,7 +711,7 @@ fn unreached(r: *Reach) Allocator.Error![]?Finding {
     const findings = try arena.alloc(?Finding, files.len);
     @memset(findings, null);
     for (files, 0..) |file, f| {
-        if (file.tests == 0 or r.analysed[f] or r.root[f]) continue;
+        if (file.tests == 0 or r.analysed[f] or r.root[f] or r.hidden(file.path)) continue;
         // The importer named in the hint: one whose tests run, if any does.
         var importer: ?usize = null;
         for (r.importers[f].items) |i| {
@@ -730,7 +734,7 @@ fn hint(arena: Allocator, importer: Summary, path: []const u8, runs: bool) Alloc
         for (importer.decls) |decl| {
             const init = decl.init orelse continue;
             if (init.fields.len == 0 and init.root == .file and std.mem.eql(u8, init.root.file, path))
-                break :reference try arena.print("_ = {s};", .{decl.name});
+                break :reference try arena.print("_ = {f};", .{std.zig.fmtId(decl.name)});
         }
         for (importer.imports) |import| {
             if (std.mem.eql(u8, import.path, path))
@@ -764,8 +768,8 @@ pub const Resolver = struct {
     }
 
     /// The file `c`, written in file `f`, ends on, if it ends on one.
-    pub fn fileOf(r: *Resolver, f: usize, c: Chain) ?usize {
-        return r.reach.chainTarget(f, c, 0);
+    pub fn fileOf(r: *Resolver, f: usize, c: Chain) Allocator.Error!?usize {
+        return r.reach.chainTarget(f, c);
     }
 
     /// Where `node`, a name and the fields after it written in file `f`
@@ -776,7 +780,7 @@ pub const Resolver = struct {
     /// another file declares.
     pub fn leadElsewhere(r: *Resolver, arena: Allocator, f: usize, tree: *const Ast, node: Node.Index) Allocator.Error!?Lead {
         const c = try Chain.of(arena, tree, node) orelse return null;
-        const lead = try r.reach.lead(f, c, 0) orelse return null;
+        const lead = try r.reach.lead(f, c) orelse return null;
         return if (lead == .place and lead.place.file == f) null else lead;
     }
 };
@@ -815,12 +819,21 @@ const Reach = struct {
     reached: [][]bool,
     /// What `whole` has been asked of each file already.
     wholes: []std.EnumSet(Whole),
+    /// What each declaration set to a chain stands for, worked out once.
+    stands: [][]Answer,
     work: std.ArrayList(Item) = .empty,
 
     const Item = union(enum) {
         chains: struct { file: usize, list: []const Chain },
         whole: struct { file: usize, whole: Whole },
     };
+
+    /// What a declaration set to a chain stands for. One that is `asking`
+    /// is set to itself, through others or not, and stands for nothing.
+    const Answer = union(enum) { unasked, asking, known: ?Lead };
+
+    /// Declaration `index` of file `file`.
+    const Declared = struct { file: usize, index: usize };
 
     /// Which declarations of a file `whole` reaches.
     const Whole = enum {
@@ -843,6 +856,7 @@ const Reach = struct {
             .analysed = try arena.alloc(bool, files.len),
             .reached = try arena.alloc([]bool, files.len),
             .wholes = try arena.alloc(std.EnumSet(Whole), files.len),
+            .stands = try arena.alloc([]Answer, files.len),
         };
         @memset(r.root, false);
         @memset(r.analysed, false);
@@ -855,6 +869,8 @@ const Reach = struct {
             r.importers[f] = .empty;
             r.reached[f] = try arena.alloc(bool, file.decls.len);
             @memset(r.reached[f], false);
+            r.stands[f] = try arena.alloc(Answer, file.decls.len);
+            @memset(r.stands[f], .unasked);
         }
         // `@import("std")` is no edge: a program beside the standard library,
         // a benchmark, imports it as a module of its own.
@@ -925,10 +941,7 @@ const Reach = struct {
 
     fn markRoots(r: *Reach) Allocator.Error!void {
         const files = r.files;
-        // A file that does not parse may import anything.
-        for (files, 0..) |file, f| if (file.unparsed) {
-            r.root[f] = true;
-        };
+        try r.markUnparsed();
         for (files) |file| {
             const build = file.build orelse continue;
             for (try r.basesOf(file)) |base| {
@@ -946,6 +959,30 @@ const Reach = struct {
         }
         try r.cycleRoots();
         for (r.root, 0..) |is_root, f| if (is_root) try r.analyse(f);
+    }
+
+    /// Makes a root of each file that could not be parsed, and takes what
+    /// it may import, and what those files let others name, as reached
+    /// (#467).
+    fn markUnparsed(r: *Reach) Allocator.Error!void {
+        for (r.files, 0..) |file, f| {
+            if (!file.unparsed) continue;
+            r.root[f] = true;
+            for (file.imports) |import| if (r.by_path.get(import.path)) |t| {
+                try r.work.append(r.arena, .{ .whole = .{ .file = t, .whole = .deep } });
+            };
+        }
+    }
+
+    /// Whether the tests of the file at `path` may run by way of a file
+    /// that could not be parsed and does not show it.
+    fn hidden(r: *const Reach, path: []const u8) bool {
+        for (r.files) |file| switch (file.hides) {
+            .nothing => {},
+            .below => if (within(path, std.Io.Dir.path.dirname(file.path) orelse ".")) return true,
+            .anything => return true,
+        };
+        return false;
     }
 
     /// Takes every declaration of each file named by itself as reached:
@@ -976,7 +1013,7 @@ const Reach = struct {
             for (r.importers[t].items) |f| if (component[f] != component[t]) {
                 imported[component[t]] = true;
             };
-            gatherer[t] = r.gathers(t);
+            gatherer[t] = try r.gathers(t);
             if (gatherer[t]) gathering[component[t]] = true;
         }
         for (0..n) |f| {
@@ -988,10 +1025,10 @@ const Reach = struct {
     /// Whether a test of file `f` names another file, or the file's own
     /// declarations as a whole: a test root's `_ = forum;` or
     /// `refAllDecls(@This())`.
-    fn gathers(r: *Reach, f: usize) bool {
+    fn gathers(r: *Reach, f: usize) Allocator.Error!bool {
         for (r.files[f].tested) |c| {
             if (c.root == .self and c.fields.len == 0 and c.use != .plain) return true;
-            const t = r.chainTarget(f, c, 0) orelse continue;
+            const t = try r.chainTarget(f, c) orelse continue;
             if (t != f) return true;
         }
         return false;
@@ -1017,7 +1054,7 @@ const Reach = struct {
         for (r.files[f].decls, 0..) |decl, d| {
             if (which != .all and !decl.public) continue;
             try r.reach(f, d);
-            if (which == .deep) if (r.aliasOf(f, d, 0)) |t| try r.work.append(r.arena, .{ .whole = .{ .file = t, .whole = .deep } });
+            if (which == .deep) if (try r.aliasOf(f, d)) |t| try r.work.append(r.arena, .{ .whole = .{ .file = t, .whole = .deep } });
         }
     }
 
@@ -1027,7 +1064,7 @@ const Reach = struct {
             .name => |name| target: {
                 const d = r.by_name[f].get(name) orelse return;
                 try r.reach(f, d);
-                break :target r.aliasOf(f, d, 0);
+                break :target try r.aliasOf(f, d);
             },
             .file => |path| target: {
                 const t = r.by_path.get(path) orelse return;
@@ -1045,7 +1082,7 @@ const Reach = struct {
             const t = target orelse return;
             const d = r.by_name[t].get(field) orelse return;
             try r.reach(t, d);
-            target = r.aliasOf(t, d, 0);
+            target = try r.aliasOf(t, d);
         }
         const t = target orelse return;
         const which: Whole = switch (c.use) {
@@ -1060,57 +1097,125 @@ const Reach = struct {
 
     /// The file declaration `d` of file `f` stands for, if it stands for
     /// one: `const s3 = @import("s3.zig");`, or `const T = other.s3;`.
-    fn aliasOf(r: *Reach, f: usize, d: usize, depth: u8) ?usize {
-        return r.chainTarget(f, r.files[f].decls[d].init orelse return null, depth);
+    fn aliasOf(r: *Reach, f: usize, d: usize) Allocator.Error!?usize {
+        if (r.files[f].decls[d].init == null) return null;
+        return fileOf(try r.standsFor(.{ .file = f, .index = d }));
+    }
+
+    /// The file chain `c`, in file `f`, ends on, if it ends on one.
+    fn chainTarget(r: *Reach, f: usize, c: Chain) Allocator.Error!?usize {
+        return fileOf(try r.lead(f, c));
+    }
+
+    /// The file `to` is, when it is a file and nothing in one.
+    fn fileOf(to: ?Lead) ?usize {
+        return switch (to orelse return null) {
+            .unchecked => null,
+            .place => |place| if (place.names.len == 0) place.file else null,
+        };
     }
 
     /// Where chain `c`, in file `f`, leads: through each constant set to a
     /// chain, an `@import` or another file's declaration, to the file that
     /// declares what it names.
-    fn lead(r: *Reach, f: usize, c: Chain, depth: u8) Allocator.Error!?Lead {
-        if (depth > 16) return null;
-        var names: std.ArrayList([]const u8) = .empty;
-        var file = switch (c.root) {
-            .name => |name| file: {
-                try names.append(r.arena, name);
-                break :file f;
-            },
-            .file => |path| r.by_path.get(path) orelse return .unchecked,
-            .self => f,
-            .std => r.std_of[f] orelse return null,
-        };
-        try names.appendSlice(r.arena, c.fields);
-        var rest = names.items;
-        while (rest.len > 0) : (rest = rest[1..]) {
-            const d = r.by_name[file].get(rest[0]) orelse break;
-            // A declaration of its own, such as a type: what is left are
-            // its names in `file`.
-            const alias = r.files[file].decls[d].init orelse break;
-            const stands_for = switch (try r.lead(file, alias, depth + 1) orelse return null) {
-                .unchecked => return .unchecked,
-                .place => |place| place,
-            };
-            file = stands_for.file;
-            if (stands_for.names.len == 0) continue;
-            return .{ .place = .{ .file = file, .names = try std.mem.concat(r.arena, []const u8, &.{ stands_for.names, rest[1..] }) } };
-        }
-        return .{ .place = .{ .file = file, .names = rest } };
+    fn lead(r: *Reach, f: usize, c: Chain) Allocator.Error!?Lead {
+        var steps = try r.begin(f, c);
+        while (try r.advance(&steps)) |needed| _ = try r.standsFor(needed);
+        return steps.ended;
     }
 
-    /// The file chain `c`, in file `f`, ends on, if it ends on one.
-    fn chainTarget(r: *Reach, f: usize, c: Chain, depth: u8) ?usize {
-        if (depth > 16) return null;
-        var target: ?usize = switch (c.root) {
-            .name => |name| r.aliasOf(f, r.by_name[f].get(name) orelse return null, depth + 1),
-            .file => |path| r.by_path.get(path),
-            .self => f,
-            .std => r.std_of[f],
-        };
-        for (c.fields) |field| {
-            const t = target orelse return null;
-            target = r.aliasOf(t, r.by_name[t].get(field) orelse return null, depth + 1);
+    /// What `declared`, set to a chain, stands for. Each declaration on the
+    /// way is worked out once and kept, so an alias of an alias costs its
+    /// own length however often it is named (#463), and those that wait on
+    /// another are held in a list, so no chain of them is too long.
+    fn standsFor(r: *Reach, declared: Declared) Allocator.Error!?Lead {
+        const Waiting = struct { declared: Declared, steps: Steps };
+        var waiting: std.ArrayList(Waiting) = .empty;
+        var next: ?Declared = if (r.answer(declared).* == .unasked) declared else null;
+        while (true) {
+            if (next) |each| {
+                r.answer(each).* = .asking;
+                try waiting.append(r.arena, .{ .declared = each, .steps = try r.begin(each.file, r.files[each.file].decls[each.index].init.?) });
+            }
+            if (waiting.items.len == 0) break;
+            const last = &waiting.items[waiting.items.len - 1];
+            next = try r.advance(&last.steps);
+            if (next != null) continue;
+            r.answer(last.declared).* = .{ .known = last.steps.ended };
+            _ = waiting.pop();
         }
-        return target;
+        return switch (r.answer(declared).*) {
+            .unasked, .asking => null,
+            .known => |known| known,
+        };
+    }
+
+    fn answer(r: *Reach, declared: Declared) *Answer {
+        return &r.stands[declared.file][declared.index];
+    }
+
+    /// How far a chain has been followed: to a file, with the names still
+    /// to look up there, or to where it leads.
+    const Steps = union(enum) {
+        at: struct { file: usize, rest: []const []const u8 },
+        ended: ?Lead,
+    };
+
+    /// The most names below a file's top a chain is followed to. Nobody
+    /// nests types so deep, and what is kept for each declaration stays
+    /// short.
+    const most_names = 64;
+
+    /// Chain `c` of file `f`, with none of its names looked up.
+    fn begin(r: *Reach, f: usize, c: Chain) Allocator.Error!Steps {
+        return switch (c.root) {
+            .name => |name| .{ .at = .{ .file = f, .rest = try std.mem.concat(r.arena, []const u8, &.{ &.{name}, c.fields }) } },
+            .file => |path| if (r.by_path.get(path)) |t| .{ .at = .{ .file = t, .rest = c.fields } } else .{ .ended = .unchecked },
+            .self => .{ .at = .{ .file = f, .rest = c.fields } },
+            .std => if (r.std_of[f]) |t| .{ .at = .{ .file = t, .rest = c.fields } } else .{ .ended = null },
+        };
+    }
+
+    /// Follows `steps` until it has ended, and returns null, or until it
+    /// needs what a declaration not asked about yet stands for, and
+    /// returns that one.
+    fn advance(r: *Reach, steps: *Steps) Allocator.Error!?Declared {
+        while (true) {
+            const at = switch (steps.*) {
+                .ended => return null,
+                .at => |at| at,
+            };
+            // A declaration of its own, such as a type: what is left are
+            // its names in the file.
+            const index = r.aliasNamed(at.file, at.rest) orelse {
+                steps.* = .{ .ended = .{ .place = .{ .file = at.file, .names = at.rest } } };
+                return null;
+            };
+            steps.* = switch (r.stands[at.file][index]) {
+                .unasked => return .{ .file = at.file, .index = index },
+                .asking => .{ .ended = null },
+                .known => |known| try r.past(known, at.rest[1..]),
+            };
+        }
+    }
+
+    /// The declaration of file `f` the first of `names` is, when it is set
+    /// to a chain.
+    fn aliasNamed(r: *const Reach, f: usize, names: []const []const u8) ?usize {
+        if (names.len == 0) return null;
+        const d = r.by_name[f].get(names[0]) orelse return null;
+        return if (r.files[f].decls[d].init == null) null else d;
+    }
+
+    /// Where the names `rest` of what `to` is lead on from.
+    fn past(r: *Reach, to: ?Lead, rest: []const []const u8) Allocator.Error!Steps {
+        const place = switch (to orelse return .{ .ended = null }) {
+            .unchecked => return .{ .ended = .unchecked },
+            .place => |place| place,
+        };
+        if (place.names.len == 0) return .{ .at = .{ .file = place.file, .rest = rest } };
+        if (place.names.len + rest.len > most_names) return .{ .ended = null };
+        return .{ .ended = .{ .place = .{ .file = place.file, .names = try std.mem.concat(r.arena, []const u8, &.{ place.names, rest }) } } };
     }
 };
 
@@ -1191,6 +1296,19 @@ fn expectUnrun(sources: []const [2][:0]const u8, expected: []const u8) !void {
 /// `expectUnrun`, with the paths in `named` named on the command line by
 /// themselves, and the others found under a directory given.
 fn expectUnrunNamed(sources: []const [2][:0]const u8, named: []const []const u8, expected: []const u8) !void {
+    return expectUnrunOf(sources, .{ .named = named }, expected);
+}
+
+/// What `expectUnrunOf` is told of the files.
+const Given = struct {
+    named: []const []const u8 = &.{},
+    /// The one file that does not parse.
+    broken: ?[]const u8 = null,
+    /// The one file that cannot be read.
+    unread: ?[]const u8 = null,
+};
+
+fn expectUnrunOf(sources: []const [2][:0]const u8, given: Given, expected: []const u8) !void {
     const gpa = std.testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -1199,9 +1317,12 @@ fn expectUnrunNamed(sources: []const [2][:0]const u8, named: []const []const u8,
     for (sources, summaries) |file, *summary| {
         var tree = try Ast.parse(gpa, file[1], .{});
         defer tree.deinit(gpa);
-        try std.testing.expectEqual(0, tree.errors.len);
-        summary.* = try summarize(gpa, arena, try std.Io.Dir.path.resolveAlloc(arena, &.{file[0]}), &tree);
-        for (named) |path| {
+        const broken = given.broken != null and std.mem.eql(u8, given.broken.?, file[0]);
+        try std.testing.expectEqual(broken, tree.errors.len > 0);
+        const cleaned = try std.Io.Dir.path.resolveAlloc(arena, &.{file[0]});
+        const unread = given.unread != null and std.mem.eql(u8, given.unread.?, file[0]);
+        summary.* = if (unread) try unparsed(arena, cleaned, null) else try summarize(gpa, arena, cleaned, &tree);
+        for (given.named) |path| {
             if (std.mem.eql(u8, path, file[0])) summary.named = true;
         }
     }
@@ -1658,6 +1779,95 @@ test "the hint: an importer with no tests, an import with no constant, an import
     );
 }
 
+test "a file that does not parse may import every file its text names (#467)" {
+    const storage =
+        \\pub const s3 = @import("s3.zig");
+        \\pub fn a() u32 { return s3.g(); }
+        \\test "a" { _ = &a; }
+        \\
+    ;
+    const other = .{ "src/other.zig", "const alone = @import(\"alone.zig\");\ntest \"other\" {}\n" };
+    const files = [_][2][:0]const u8{ .{ "src/storage.zig", "const s3 = @import(\"s3.zig\");\npub fn a() u32 { return s3.g(); }\ntest \"a\" {}\n" }, .{ "src/s3.zig", s3_source }, other, .{ "src/alone.zig", s3_source } };
+    // As it is, the root's tests name both.
+    try expectUnrun(&([_][2][:0]const u8{.{ "src/root.zig", "const storage = @import(\"storage.zig\");\nconst s3 = @import(\"s3.zig\");\ntest { _ = storage; _ = s3; }\n" }} ++ files),
+        \\src/alone.zig:4:1 1 | add `_ = alone;` to a test block in src/other.zig
+        \\
+    );
+    // Broken, it still names them; what it does not name is reported.
+    for ([_][:0]const u8{
+        "const storage = @import(\"storage.zig\");\nconst s3 = @import(\"s3.zig\");\ntest { _ = storage; _ = s3; }\nconst x = ;\n",
+        // A string that never ends is no token the parser can read.
+        "const s3 = @import(\"s3.zig);\nconst storage = @import(\"storage.zig\");\n",
+        "const x = @import(\"s3.zig\"\n",
+    }) |root| {
+        try expectUnrunOf(&([_][2][:0]const u8{.{ "src/root.zig", root }} ++ files), .{ .broken = "src/root.zig" },
+            \\src/alone.zig:4:1 1 | add `_ = alone;` to a test block in src/other.zig
+            \\
+        );
+    }
+    // What the files it names let it name: `storage.s3`.
+    try expectUnrunOf(&.{
+        .{ "src/root.zig", "const storage = @import(\"storage.zig\");\ntest { _ = storage.s3 }\n" },
+        .{ "src/storage.zig", storage },
+        .{ "src/s3.zig", s3_source },
+    }, .{ .broken = "src/root.zig" }, "");
+}
+
+test "a build script that does not parse, or a file that cannot be read, may name any file (#467)" {
+    const lib = .{ "lib/lib.zig", "const s3 = @import(\"s3.zig\");\ntest \"lib\" {}\n" };
+    const files = [_][2][:0]const u8{ lib, .{ "lib/s3.zig", s3_source } };
+    const found = "lib/s3.zig:4:1 1 | add `_ = s3;` to a test block in lib/lib.zig\n";
+    const script = "const std = @import(\"std\");\npub fn build(b: *std.Build) void {\n";
+    try expectUnrun(&([_][2][:0]const u8{.{ "build.zig", script ++ "    _ = b;\n}\n" }} ++ files), found);
+    try expectUnrunOf(&([_][2][:0]const u8{.{ "build.zig", script }} ++ files), .{ .broken = "build.zig" }, "");
+    // A script beside the files, and one above them that is no script.
+    try expectUnrunOf(&([_][2][:0]const u8{.{ "example/build.zig", script }} ++ files), .{ .broken = "example/build.zig" }, found);
+    try expectUnrunOf(&([_][2][:0]const u8{.{ "tool.zig", script }} ++ files), .{ .broken = "tool.zig" }, found);
+    try expectUnrunOf(&([_][2][:0]const u8{.{ "tool.zig", "" }} ++ files), .{ .unread = "tool.zig" }, "");
+}
+
+test "an alias is worked out once, however many name it, and one set to itself stands for nothing (#463)" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Each level names the one below eight times: 8^40 steps, one by one.
+    var source: std.Io.Writer.Allocating = .init(arena);
+    try source.writer.writeAll("const last = @import(\"s3.zig\");\npub const a0 = @This();\n");
+    for (1..41) |i| {
+        try source.writer.print("pub const a{d} = a{d}", .{ i, i - 1 });
+        for (0..7) |_| try source.writer.print(".a{d}", .{i - 1});
+        try source.writer.writeAll(";\n");
+    }
+    const levels = try std.mem.concatWithSentinel(arena, u8, &.{ source.written(), "test { _ = a40.last; }\n" }, 0);
+    try expectUnrun(&.{ .{ "root.zig", levels }, .{ "s3.zig", s3_source } }, "");
+    // Aliases one after another, more than are ever written.
+    source.clearRetainingCapacity();
+    try source.writer.writeAll("const b0 = @import(\"s3.zig\");\n");
+    for (1..5000) |i| try source.writer.print("const b{d} = b{d};\n", .{ i, i - 1 });
+    const chain = try std.mem.concatWithSentinel(arena, u8, &.{ source.written(), "test { _ = b4999; }\n" }, 0);
+    try expectUnrun(&.{ .{ "root.zig", chain }, .{ "s3.zig", s3_source } }, "");
+    try expectUnrun(&.{
+        .{ "root.zig", "const a = b;\nconst b = c.d;\nconst c = a;\nconst e = e;\nconst s3 = @import(\"s3.zig\");\ntest { _ = a; _ = b; _ = c.x; _ = e; }\n" },
+        .{ "s3.zig", s3_source },
+    },
+        \\s3.zig:4:1 1 | add `_ = s3;` to a test block in root.zig
+        \\
+    );
+}
+
+test "the hint names a quoted name as Zig reads it (#495)" {
+    try expectUnrun(&.{
+        .{ "root.zig", "const @\"error\" = @import(\"sub.zig\");\nconst @\"two words\" = @import(\"two.zig\");\ntest \"root\" {}\n" },
+        .{ "sub.zig", s3_source },
+        .{ "two.zig", s3_source },
+    },
+        \\sub.zig:4:1 1 | add `_ = @"error";` to a test block in root.zig
+        \\two.zig:4:1 1 | add `_ = @"two words";` to a test block in root.zig
+        \\
+    );
+}
+
 test "files named by themselves, their test root not among them, are taken as reached (#215)" {
     // root.zig, whose `refAllDecls(@This())` runs the test of units.zig,
     // is not given: `zigvet server.zig units.zig`.
@@ -1846,6 +2056,14 @@ test "not reported: a test step whose root has a test, is analysed anyway, or is
             \\fn later(b: *std.Build) *std.Build.Module {
             \\    const mod = b.createModule(.{ .root_source_file = b.path("tool.zig") });
             \\    return mod;
+            \\}
+            \\// `mod` is a capture: the local above it is another block's (#495).
+            \\fn each(b: *std.Build, lib: *std.Build.Module) void {
+            \\    {
+            \\        const mod = b.createModule(.{ .root_source_file = b.path("tool.zig") });
+            \\        b.installArtifact(b.addExecutable(.{ .name = "tool", .root_module = mod }));
+            \\    }
+            \\    for ([_]*std.Build.Module{lib}) |mod| _ = b.addTest(.{ .root_module = mod });
             \\}
             \\// `given` is not the local declared before it.
             \\fn beside(b: *std.Build, given: *std.Build.Module) *std.Build.Step.Compile {

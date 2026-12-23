@@ -57,8 +57,8 @@ const max_source_bytes = std.math.maxInt(u32);
 /// What the rules that read across files learn of every file checked,
 /// read before any file is reported: unrun asks which files the tests
 /// reach, and hoard which wrappers around the fuzz call the files declare.
-/// A file it cannot read or parse here may import anything, and is taken
-/// to be reached.
+/// A file it cannot parse here is taken to be reached, with every file its
+/// text names, and one it cannot read may import anything.
 const Survey = struct {
     summaries: []unrun.Summary,
     fuzz_wrappers: [][]const hoard.Wrapper,
@@ -97,7 +97,7 @@ const Survey = struct {
         @memset(fillers, &.{});
         var any = false;
         for (paths, summaries, fuzz_wrappers, functions, takers, parameters, fields, fillers) |path, *summary, *wrappers, *declared, *taking, *params, *held, *filling| {
-            summary.* = .{ .path = path, .unparsed = true };
+            summary.* = try unrun.unparsed(arena, path, null);
             defer summary.named = !walked.contains(path);
             wrappers.* = &.{};
             declared.* = &.{};
@@ -112,7 +112,10 @@ const Survey = struct {
             var tree = switch (try depth.parse(gpa, source)) {
                 .tree => |tree| tree,
                 // The run says so when it comes to the file.
-                .too_deep => continue,
+                .too_deep => {
+                    summary.* = try unrun.unparsed(arena, path, source);
+                    continue;
+                },
             };
             defer tree.deinit(gpa);
             summary.* = try unrun.summarize(gpa, arena, path, &tree);
