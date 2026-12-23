@@ -8,8 +8,60 @@ file src/escape.zig
 +        return true or p.storage == storage;
 
 == a field read out of a local is not what a store into a field of it wrote
--        for (r.stores.items) |store| if (store.binding == index and !store.part) try made.append(r.arena, store.value);
-+        for (r.stores.items) |store| if (store.binding == index) try made.append(r.arena, store.value);
+-        if (given.part) return null;
++        if (false and given.part) return null;
+
+== what a store of the whole local replaced (#477)
+-            if (given[from].replaces_to >= at) break;
++            if (false and given[from].replaces_to >= at) break;
+
+== a store written after the use, in no loop with it (#477)
+-        var to = givenBefore(given, at);
++        var to = given.len;
+
+== the same, in a loop with it that the last store is in too (#477)
+-            if (tree.nodeMainToken(node) < given[from].at) break;
++            if (false and tree.nodeMainToken(node) < given[from].at) break;
+
+== what an `if` captures from something comptime-known (#478)
+-        if (full.payload_token) |t| try r.declareCaptures(t, .all(known), &.{full.ast.cond_expr}, .@"if");
++        if (full.payload_token) |t| try r.declareCaptures(t, .all(false), &.{full.ast.cond_expr}, .@"if");
+
+== what a prong captures from something comptime-known (#478)
+-        if (r.isComptime(on)) return .all(true);
++        if (false and r.isComptime(on)) return .all(true);
+
+file src/types.zig
+
+== a type's other name, for a pointer (#478)
+-            .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range, .array_type, .array_type_sentinel, .optional_type => return at,
++            .array_type, .array_type_sentinel, .optional_type => return at,
+
+file src/escape.zig
+
+== an `inline` prong's payload of what is no union the file shows (#479)
+-        return .{ .first = tree.tokenTag(tree.nodeMainToken(container)) != .keyword_union, .rest = true };
++        return .{ .first = false and tree.tokenTag(tree.nodeMainToken(container)) != .keyword_union, .rest = true };
+
+== its tag (#479)
+-        return .{ .first = tree.tokenTag(tree.nodeMainToken(container)) != .keyword_union, .rest = true };
++        return .all(tree.tokenTag(tree.nodeMainToken(container)) != .keyword_union);
+
+== the address of a container-level var, which is static (#479)
+-            .address_of => r.isComptimePlace(data.node),
++            .address_of => r.isComptime(data.node),
+
+== a slice of one (#479)
+-                if (!r.isComptimePlace(slice.ast.sliced) or !r.isComptime(slice.ast.start)) return false;
++                if (!r.isComptime(slice.ast.sliced) or !r.isComptime(slice.ast.start)) return false;
+
+== the length of one (#479)
+-        if (len or std.mem.eql(u8, name, "ptr")) return r.isComptimePlace(holder);
++        if (std.mem.eql(u8, name, "ptr")) return r.isComptimePlace(holder);
+
+== the length of a local array
+-        if (len) if (r.place(holder, 0)) |p| if (p.storage == .array) return true;
++        if (len) if (r.place(holder, 0)) |p| if (false and p.storage == .array) return true;
 
 == the file's own reader or writer method, not std's
 -                if (r.types.callee(callee) != null) return null;
@@ -40,8 +92,8 @@ file src/escape.zig
 +            .one, .c => index,
 
 == a field of the result stored to after the value it held (#257)
--            if (store.binding != index or store.at <= tree.lastToken(value)) continue;
-+            if (store.binding != index) continue;
+-            if (store.at <= tree.lastToken(value)) continue;
++            if (false and store.at <= tree.lastToken(value)) continue;
 
 == the field stored to is the one that held the pointer (#257)
 -            if (std.mem.eql(u8, store.field, field)) return true;
