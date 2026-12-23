@@ -18,6 +18,9 @@ const Allocator = std.mem.Allocator;
 ///
 /// Nothing that is one of `excludes`, or inside one, is listed or walked
 /// into. They must be cleaned the same way.
+///
+/// A directory under `arg` that cannot be read is appended to `unread`,
+/// and the walk goes on with the rest. Only `arg` itself is an error.
 pub fn collect(
     arena: Allocator,
     io: Io,
@@ -25,6 +28,7 @@ pub fn collect(
     arg: []const u8,
     excludes: []const []const u8,
     files: *std.ArrayList([]const u8),
+    unread: *std.ArrayList(Unread),
 ) !void {
     const stat = try base.statFile(io, arg, .{});
     const root = try std.Io.Dir.path.resolveAlloc(arena, &.{arg});
@@ -37,18 +41,37 @@ pub fn collect(
     defer dir.close(io);
     var walker = try dir.walkSelectively(arena);
     defer walker.deinit();
-    while (try walker.next(io)) |entry| switch (entry.kind) {
-        .directory => if (!skipDir(entry.basename)) {
-            const path = try std.Io.Dir.path.resolveAlloc(arena, &.{ arg, entry.path });
-            if (!excluded(path, excludes)) try walker.enter(io, entry);
-        },
-        .file => if (entry.basename[0] != '.' and std.mem.endsWith(u8, entry.basename, ".zig")) {
-            const path = try std.Io.Dir.path.resolveAlloc(arena, &.{ arg, entry.path });
-            if (!excluded(path, excludes)) try files.append(arena, path);
-        },
-        else => {},
-    };
+    // The directories the walker is in, `arg` first. One that fails while
+    // it is read is left by the walker, which does not say which it was.
+    var within: std.ArrayList([]const u8) = .empty;
+    try within.append(arena, root);
+    while (true) {
+        const entry = walker.next(io) catch |err| {
+            try unread.append(arena, try .of(within.items[walker.stack.items.len], err));
+            continue;
+        } orelse return;
+        within.shrinkRetainingCapacity(walker.stack.items.len);
+        if (!wanted(entry)) continue;
+        const path = try std.Io.Dir.path.resolveAlloc(arena, &.{ arg, entry.path });
+        if (excluded(path, excludes)) continue;
+        if (entry.kind == .file) {
+            try files.append(arena, path);
+        } else if (walker.enter(io, entry)) {
+            try within.append(arena, path);
+        } else |err| try unread.append(arena, try .of(path, err));
+    }
 }
+
+/// A directory that could not be read, and why.
+pub const Unread = struct {
+    path: []const u8,
+    err: anyerror,
+
+    /// Fails when `err` is that memory ran out, which ends the run.
+    fn of(path: []const u8, err: anyerror) Allocator.Error!Unread {
+        return if (err == error.OutOfMemory) error.OutOfMemory else .{ .path = path, .err = err };
+    }
+};
 
 /// Whether `path` is one of `excludes`, or inside one.
 fn excluded(path: []const u8, excludes: []const []const u8) bool {
@@ -70,6 +93,15 @@ pub fn sortUnique(files: *std.ArrayList([]const u8)) void {
         kept += 1;
     }
     files.shrinkRetainingCapacity(kept);
+}
+
+/// Whether `entry` is a file to check or a directory to walk into.
+fn wanted(entry: Io.Dir.Walker.Entry) bool {
+    return switch (entry.kind) {
+        .directory => !skipDir(entry.basename),
+        .file => entry.basename[0] != '.' and std.mem.endsWith(u8, entry.basename, ".zig"),
+        else => false,
+    };
 }
 
 fn skipDir(name: []const u8) bool {
@@ -108,10 +140,12 @@ test "collect: .zig files under a directory, skipping build output and hidden fi
     }
 
     var files: std.ArrayList([]const u8) = .empty;
-    try collect(arena, io, tmp.dir, "proj", &.{}, &files);
-    try collect(arena, io, tmp.dir, "proj/notes.txt", &.{}, &files);
+    var unread: std.ArrayList(Unread) = .empty;
+    try collect(arena, io, tmp.dir, "proj", &.{}, &files, &unread);
+    try collect(arena, io, tmp.dir, "proj/notes.txt", &.{}, &files, &unread);
     // Named outright, a hidden file is still listed.
-    try collect(arena, io, tmp.dir, "proj/sub/.#b.zig", &.{}, &files);
+    try collect(arena, io, tmp.dir, "proj/sub/.#b.zig", &.{}, &files, &unread);
+    try std.testing.expectEqual(0, unread.items.len);
     sortUnique(&files);
 
     try expectPaths(arena, &.{ "proj/a.zig", "proj/notes.txt", "proj/sub/.#b.zig", "proj/sub/b.zig" }, files.items);
@@ -132,9 +166,10 @@ test "collect: one file reached several ways is listed once" {
     var files: std.ArrayList([]const u8) = .empty;
     // A leading `./`, a trailing separator, `/` where Windows uses `\`, and
     // a file both walked to and named.
-    try collect(arena, io, tmp.dir, "./proj/", &.{}, &files);
-    try collect(arena, io, tmp.dir, "proj/a.zig", &.{}, &files);
-    try collect(arena, io, tmp.dir, "proj", &.{}, &files);
+    var unread: std.ArrayList(Unread) = .empty;
+    try collect(arena, io, tmp.dir, "./proj/", &.{}, &files, &unread);
+    try collect(arena, io, tmp.dir, "proj/a.zig", &.{}, &files, &unread);
+    try collect(arena, io, tmp.dir, "proj", &.{}, &files, &unread);
     sortUnique(&files);
 
     try expectPaths(arena, &.{ "proj/a.zig", "proj/sub/b.zig" }, files.items);
@@ -152,10 +187,54 @@ test "collect: a missing path is an error" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var files: std.ArrayList([]const u8) = .empty;
+    var unread: std.ArrayList(Unread) = .empty;
     try std.testing.expectError(
         error.FileNotFound,
-        collect(std.testing.allocator, std.testing.io, tmp.dir, "nope", &.{}, &files),
+        collect(std.testing.allocator, std.testing.io, tmp.dir, "nope", &.{}, &files, &unread),
     );
+}
+
+test "collect: a directory that cannot be read is named, and the rest walked (#466)" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const u8{ "t/a", "t/b", "t/c", "t/d/locked", "t/d/open" }) |dir| {
+        try tmp.dir.createDirPath(io, dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = try arena.print("{s}/x.zig", .{dir}), .data = "" });
+    }
+    const locked = [_][]const u8{ "t/b", "t/d/locked" };
+    // An access list a macOS checkout hands down lets its user in whatever
+    // the mode.
+    if (@import("builtin").target.os.tag == .macos) {
+        const result = try std.process.run(arena, io, .{ .argv = &.{ "chmod", "-N", locked[0], locked[1] }, .cwd = .{ .dir = tmp.dir } });
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+    }
+    for (locked) |dir| try tmp.dir.setFilePermissions(io, dir, .fromMode(0), .{});
+    defer for (locked) |dir| tmp.dir.setFilePermissions(io, dir, .fromMode(0o755), .{}) catch {};
+    // Whoever runs the tests may read any directory, as root can.
+    if (tmp.dir.openDir(io, "t/b", .{ .iterate = true })) |dir| {
+        dir.close(io);
+        return error.SkipZigTest;
+    } else |_| {}
+
+    var files: std.ArrayList([]const u8) = .empty;
+    var unread: std.ArrayList(Unread) = .empty;
+    try collect(arena, io, tmp.dir, "t", &.{}, &files, &unread);
+    sortUnique(&files);
+    try expectPaths(arena, &.{ "t/a/x.zig", "t/c/x.zig", "t/d/open/x.zig" }, files.items);
+
+    var paths: std.ArrayList([]const u8) = .empty;
+    for (unread.items) |u| {
+        try std.testing.expectEqual(error.AccessDenied, u.err);
+        try paths.append(arena, u.path);
+    }
+    sortUnique(&paths);
+    try expectPaths(arena, &locked, paths.items);
 }
 
 test "collect: an excluded directory is not walked into, an excluded file not listed" {
@@ -182,9 +261,10 @@ test "collect: an excluded directory is not walked into, an excluded file not li
         try std.Io.Dir.path.resolveAlloc(arena, &.{"proj/gen/c.zig"}),
     };
     var files: std.ArrayList([]const u8) = .empty;
-    try collect(arena, io, tmp.dir, "proj", &excludes, &files);
+    var unread: std.ArrayList(Unread) = .empty;
+    try collect(arena, io, tmp.dir, "proj", &excludes, &files, &unread);
     // Named outright, an excluded file is still skipped.
-    try collect(arena, io, tmp.dir, "proj/_tmp/wt/a.zig", &excludes, &files);
+    try collect(arena, io, tmp.dir, "proj/_tmp/wt/a.zig", &excludes, &files, &unread);
     sortUnique(&files);
 
     // `_tmpfile.zig` shares `_tmp`'s first letters but is not inside it.

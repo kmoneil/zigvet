@@ -84,9 +84,9 @@ const Survey = struct {
     /// Which file a name leads to.
     resolver: unrun.Resolver,
 
-    /// `walked` holds the paths found under a directory given; the others
-    /// were named by themselves.
-    fn read(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, cwd: Io.Dir, paths: []const []const u8, walked: *const Walked) !Survey {
+    /// `sources` holds the text of each of `paths`, and `walked` the paths
+    /// found under a directory given; the others were named by themselves.
+    fn read(gpa: std.mem.Allocator, arena: std.mem.Allocator, paths: []const []const u8, sources: []const Source, walked: *const Walked) !Survey {
         const summaries = try arena.alloc(unrun.Summary, paths.len);
         const fuzz_wrappers = try arena.alloc([]const hoard.Wrapper, paths.len);
         const functions = try arena.alloc([]const twice_rule.Fn, paths.len);
@@ -96,7 +96,7 @@ const Survey = struct {
         const fillers = try arena.alloc([]const unset.Filler, paths.len);
         @memset(fillers, &.{});
         var any = false;
-        for (paths, summaries, fuzz_wrappers, functions, takers, parameters, fields, fillers) |path, *summary, *wrappers, *declared, *taking, *params, *held, *filling| {
+        for (paths, sources, summaries, fuzz_wrappers, functions, takers, parameters, fields, fillers) |path, source, *summary, *wrappers, *declared, *taking, *params, *held, *filling| {
             summary.* = try unrun.unparsed(arena, path, null);
             defer summary.named = !walked.contains(path);
             wrappers.* = &.{};
@@ -104,16 +104,15 @@ const Survey = struct {
             taking.* = &.{};
             params.* = &.{};
             held.* = &.{};
-            const source = cwd.readFileAllocOptions(io, path, gpa, .limited(max_source_bytes), .of(u8), 0) catch |err| switch (err) {
-                error.OutOfMemory => |e| return e,
-                else => continue,
+            const text = switch (source) {
+                .text => |text| text,
+                .failed => continue,
             };
-            defer gpa.free(source);
-            var tree = switch (try depth.parse(gpa, source)) {
+            var tree = switch (try depth.parse(gpa, text)) {
                 .tree => |tree| tree,
                 // The run says so when it comes to the file.
                 .too_deep => {
-                    summary.* = try unrun.unparsed(arena, path, source);
+                    summary.* = try unrun.unparsed(arena, path, text);
                     continue;
                 },
             };
@@ -153,6 +152,39 @@ const Survey = struct {
     }
 };
 
+/// What reading a file gave. Each is read once, before any is checked: a
+/// pipe has nothing left to give a second time (#456), and a file saved
+/// while zigvet runs would be another text than the one surveyed.
+const Source = union(enum) {
+    text: [:0]const u8,
+    /// Why it could not be read. The run says so when it comes to the file.
+    failed: anyerror,
+
+    /// Reads `paths`, relative to `cwd`. The texts are owned by `gpa`.
+    fn readAll(gpa: std.mem.Allocator, io: Io, cwd: Io.Dir, paths: []const []const u8) std.mem.Allocator.Error![]Source {
+        const sources = try gpa.alloc(Source, paths.len);
+        var read: usize = 0;
+        errdefer freeAll(gpa, sources, read);
+        for (paths, sources) |path, *source| {
+            source.* = if (cwd.readFileAllocOptions(io, path, gpa, .limited(max_source_bytes), .of(u8), 0)) |text| .{ .text = text } else |err| switch (err) {
+                error.OutOfMemory => |e| return e,
+                else => .{ .failed = err },
+            };
+            read += 1;
+        }
+        return sources;
+    }
+
+    /// Frees the first `read` of `sources`, and the list.
+    fn freeAll(gpa: std.mem.Allocator, sources: []Source, read: usize) void {
+        for (sources[0..read]) |source| switch (source) {
+            .text => |text| gpa.free(text),
+            .failed => {},
+        };
+        gpa.free(sources);
+    }
+};
+
 /// The files found under a directory given on the command line.
 const Walked = std.StringHashMapUnmanaged(void);
 
@@ -187,7 +219,8 @@ pub fn main(init: std.process.Init) !u8 {
     var walked: Walked = .empty;
     for (run.paths) |arg| {
         const before = files.items.len;
-        walk.collect(arena, io, cwd, arg, run.excludes, &files) catch |err| switch (err) {
+        var unread: std.ArrayList(walk.Unread) = .empty;
+        walk.collect(arena, io, cwd, arg, run.excludes, &files, &unread) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             else => {
                 std.debug.print("zigvet: {s}: {t}\n", .{ arg, err });
@@ -195,8 +228,11 @@ pub fn main(init: std.process.Init) !u8 {
                 continue;
             },
         };
+        for (unread.items) |dir| std.debug.print("zigvet: {s}: {t}\n", .{ dir.path, dir.err });
         // Checking nothing would read exactly like a clean run (#13).
-        if (files.items.len == before) {
+        if (unread.items.len > 0) {
+            unreadable = true;
+        } else if (files.items.len == before) {
             std.debug.print("zigvet: {s}: no .zig file to check (hidden files and directories, zig-out, zig-pkg and excluded paths are skipped)\n", .{arg});
             unreadable = true;
         }
@@ -204,7 +240,9 @@ pub fn main(init: std.process.Init) !u8 {
     }
     walk.sortUnique(&files);
 
-    var survey: Survey = try .read(gpa, arena, io, cwd, files.items, &walked);
+    const sources = try Source.readAll(gpa, io, cwd, files.items);
+    defer Source.freeAll(gpa, sources, sources.len);
+    var survey: Survey = try .read(gpa, arena, files.items, sources, &walked);
     const unrun_found = try survey.resolver.check();
 
     var reports: report.Out = .init(gpa, out, run.format);
@@ -212,17 +250,16 @@ pub fn main(init: std.process.Init) !u8 {
     try reports.begin();
     var reported: usize = 0;
     var checked: usize = 0;
-    for (files.items, unrun_found, 0..) |path, found, f| {
-        const source = cwd.readFileAllocOptions(io, path, gpa, .limited(max_source_bytes), .of(u8), 0) catch |err| switch (err) {
-            error.OutOfMemory => |e| return e,
-            else => {
+    for (files.items, sources, unrun_found, 0..) |path, source, found, f| {
+        const text = switch (source) {
+            .text => |text| text,
+            .failed => |err| {
                 std.debug.print("zigvet: {s}: {t}\n", .{ path, err });
                 unreadable = true;
                 continue;
             },
         };
-        defer gpa.free(source);
-        if (try vetFile(gpa, path, source, survey.across(f, found), &reports)) |count| {
+        if (try vetFile(gpa, path, text, survey.across(f, found), &reports)) |count| {
             reported += count;
             checked += 1;
         } else unreadable = true;
@@ -414,6 +451,29 @@ test "a named path that yields no file to check is an error, not a clean run" {
         \\zigvet: gen: no .zig file to check (hidden files and directories, zig-out, zig-pkg and excluded paths are skipped)
         \\
     , result.stderr);
+}
+
+test "a pipe is read once and checked, not found empty the second time (#456)" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "fn f(n: u8) []const u8 { return &.{n}; }\n" });
+    const exe = try Io.Dir.cwd().realPathFileAlloc(io, test_options.zigvet_exe, gpa);
+    defer gpa.free(exe);
+    // A named pipe hung: opened again, it waits for a writer that has gone.
+    const result = try std.process.run(gpa, io, .{
+        .argv = &.{ "/bin/sh", "-c", "cat a.zig | \"$0\" --summary /dev/stdin; echo $?; mkfifo p.zig && { cat a.zig > p.zig & } && \"$0\" --summary p.zig; echo $?", exe },
+        .cwd = .{ .dir = tmp.dir },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } },
+    });
+    defer gpa.free(result.stdout);
+    defer gpa.free(result.stderr);
+    const summary = "zigvet: checked 1 file, 1 finding (escape 1)\n";
+    try std.testing.expectEqualStrings(summary ++ summary, result.stderr);
+    try std.testing.expectEqual(2, std.mem.count(u8, result.stdout, ":1:33: escape: "));
+    try std.testing.expectEqual(2, std.mem.count(u8, result.stdout, "\n1\n"));
 }
 
 test "--summary says on stderr what was checked and reported, in every format" {

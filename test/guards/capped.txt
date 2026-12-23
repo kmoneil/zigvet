@@ -130,7 +130,3 @@ file src/capped.zig
 == below zero, not wrapped round
 -        .sub => std.math.sub(u64, x, y) catch null,
 +        .sub => x -% y,
-
-== a struct sized again at another depth, where it may be too deep to size (#465)
--        if (z.structs.get(.{ n, depth })) |size| return size;
-+        if (z.structs.get(.{ n, 1 })) |size| return size;
