@@ -59,6 +59,25 @@ overflows from 8 chunks: a panic in Debug, and in ReleaseFast a slice
 start of `chunks * 32` modulo 256, which for 8 chunks is 0, and the loop
 never ends. `const chunks: usize = @min(rest.len / 32, 173);` is the fix.
 
+A `var` keeps the type it was declared with, whatever is stored in it
+later, and a loop's counter is declared so:
+
+```zig
+/// Adds up `items` past the first four, four at a time.
+pub fn sum(items: []const u32) u32 {
+    var total: u32 = 0;
+    var i = @min(4, items.len);
+    while (i + 4 <= items.len) : (i += 4) {
+        for (items[i..][0..4]) |item| total += item;
+    }
+    return total;
+}
+```
+
+`i` is a `u3`, so `i + 4` overflows as soon as `i` is 4, and in
+ReleaseFast the loop never ends. `var i: usize = @min(4, items.len);` is
+the fix.
+
 ## What capped reports
 
 A `@min` call with one argument a bound, a number literal, a `const` the
@@ -102,7 +121,15 @@ The same arithmetic on a use of a `const` whose whole initializer is such
 a call, with no type written
 ([#350](https://github.com/kmoneil/zigvet/issues/350)): the local has the
 call's type. Each use is judged alone. Only the local set straight to the
-call is followed, not a second local set to the first, nor a `var`.
+call is followed, not a second local set to the first.
+
+And on a use of a `var` set so
+([#516](https://github.com/kmoneil/zigvet/issues/516)), `+=`, `*=` and
+`<<=` on it among them. What the call returned is what it can hold there:
+as much after a `+=`, less by `k` after a `-= k` (`i -= 1; f(i * 4)` in a
+loop that counts down from `@min(n, 4)` reaches 12 in a `u3`). A counter
+that passes its type only after some turns, `while (i < s.len) : (i += 1)`
+from `@min(s.len, 4)`, is [counter](counter.md)'s to report.
 
 `<<` does not panic: the bits shifted out are dropped in every build mode,
 so `@min(n, 100) << 2` is 400 truncated to 7 bits, 16, for `n` of 100.
@@ -125,6 +152,17 @@ Not reported:
 - a local set to the call with its type written
   (`const capped: u32 = @min(h, 11);`), which widens the result, and a use
   of an untyped one that is widened first (`@as(u32, capped) * 2`);
+- a use of a local where a comparison holds it low enough: in the branch
+  or the loop it picks (`while (i < 3) : (i += 1)` of an `i` set to
+  `@min(n, 3)`), after one that leaves (`if (i == 3) return;`), after an
+  assert, or on the right of an `and`. A comparison of what the call was
+  given counts too (`if (xs.len < 3) i += 1`). One with a slice's `.len`,
+  or with a name or a field declared a wider unsigned type, holds nothing
+  low; one with anything else the file does not show to have room, a
+  call's result or another `@min`, is taken to;
+- a use of a `var` after another value is stored to it (`i = 0;`,
+  `i /= 2`, `i -= n`), its address is taken, or a loop has counted it
+  down;
 - an operand that is not a constant, or a constant with a type written
   (`const scale: u32 = 2;`), or arithmetic on one (`scale + 1`), whose
   type the arithmetic takes when it is wider. An array's `.len` is one:
@@ -170,7 +208,7 @@ wait for, and the report adds "(from less, where padding or the target
 makes `@sizeOf(Info)` more than 6)".
 
 For arithmetic on a local, the report names it and the hint is its
-declaration with the type written:
+declaration with the type written, `var` for a `var`:
 
 ```
 path:line:col: capped: `<expression>` is computed in u<bits>, the type `<local>` takes from `<call>` with none written, the narrowest that holds the <largest> the call can return, and overflows when the call returns <from> or more: a panic in Debug and ReleaseSafe, a wrong value in ReleaseFast
@@ -201,5 +239,10 @@ into a stack buffer of 256 entries as
 `@min(list.len, buf.len)` and passed a C call `n * @sizeOf(Info)` bytes:
 every call asked for a whole buffer, and every call panicked. Over the
 corpus above they add no report.
+
+The `var` came from a loop that summed four lanes at a time
+([#516](https://github.com/kmoneil/zigvet/issues/516)), found when its
+ReleaseFast build never ended. It adds no report over the corpus either:
+most of the `var`s there set to a `@min` count down.
 
 [All rules](index.md)

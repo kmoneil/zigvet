@@ -56,8 +56,8 @@ file src/parsed.zig
 +        return if (most > 0) .{ .comparison = node, .text = text, .when = when } else null;
 
 == a length held where the parse is (#501)
--            if (!holdsAt(t, held.comparison, held.when, call)) continue;
-+            if (false and !holdsAt(t, held.comparison, held.when, call)) continue;
+-            if (!paths.holdsAt(t, held.comparison, held.when, call)) continue;
++            if (false and !paths.holdsAt(t, held.comparison, held.when, call)) continue;
 
 == the text is the one whose length was held (#501)
 -            return !wrap.changedBetween(t, function, held.comparison, call, n, null);
@@ -71,6 +71,7 @@ file src/parsed.zig
 -            if (token >= tree.firstToken(call) or !syntax.sameTokens(tree, held.text, n)) continue;
 +            if (!syntax.sameTokens(tree, held.text, n)) continue;
 
+file src/paths.zig
 
 == one side of an `and` that is false says nothing (#501)
 -                if ((tag == .bool_and) != when) return false;

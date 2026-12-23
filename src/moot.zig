@@ -45,6 +45,7 @@ const ints = @import("ints.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const syntax = @import("syntax.zig");
+const Rel = syntax.Rel;
 const types = @import("types.zig");
 const Types = types.Types;
 const wrap = @import("wrap.zig");
@@ -210,51 +211,6 @@ fn holding(tree: *const Ast, condition: Node.Index, join: Node.Tag, negated: boo
     if (syntax.sameTokens(tree, b, sat.operand) and bounds(tree, rel.flip(), a, sat)) return n;
     return null;
 }
-
-/// A comparison, with the operand on its left.
-const Rel = enum {
-    eq,
-    ne,
-    lt,
-    le,
-    gt,
-    ge,
-
-    fn of(tag: Node.Tag) ?Rel {
-        return switch (tag) {
-            .equal_equal => .eq,
-            .bang_equal => .ne,
-            .less_than => .lt,
-            .less_or_equal => .le,
-            .greater_than => .gt,
-            .greater_or_equal => .ge,
-            else => null,
-        };
-    }
-
-    /// What holds when the comparison does not.
-    fn negate(r: Rel) Rel {
-        return switch (r) {
-            .eq => .ne,
-            .ne => .eq,
-            .lt => .ge,
-            .ge => .lt,
-            .le => .gt,
-            .gt => .le,
-        };
-    }
-
-    /// The same comparison with its sides swapped.
-    fn flip(r: Rel) Rel {
-        return switch (r) {
-            .eq, .ne => r,
-            .lt => .gt,
-            .gt => .lt,
-            .le => .ge,
-            .ge => .le,
-        };
-    }
-};
 
 /// Whether the operand `rel` `bound` rules out `sat`'s saturating case:
 /// for `-| k`, that it is at least `k`; for `+| k`, that it is at most

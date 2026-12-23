@@ -1267,7 +1267,8 @@ A counter declared `u8` or `u16`, stepped in a `while` loop that walks a
 slice and stops at its `.len`. The comparison widens the counter, so on a
 slice longer than the type counts it holds at 255 (or 65535), and the
 step overflows: a panic in Debug and ReleaseSafe, and in ReleaseFast a
-counter that wraps to 0 and a loop that may never end.
+counter that wraps to 0 and a loop that may never end. A counter set to
+`@min(s.len, 4)` with no type written is a `u3`: write `usize`.
 
 ```zig
 pub fn headingLevel(line: []const u8) ?u8 {
@@ -1354,6 +1355,8 @@ result or an `anytype` may be one. An array's `.len` is a bound too:
 `@sizeOf(T)` is a constant as a literal is: `n * @sizeOf(u64)` on that
 `u9` overflows from 64. So is arithmetic on constants:
 `@min(t, max_threads - 1)` with `max_threads = 16` is a `u4`.
+A local set to the call with no type written has that type too, a `var`
+for good: `var i = @min(4, xs.len);` is a `u3`, and `i += 4` overflows.
 
 ```zig
 pub fn weigh(histogram: *[256]u32) void {

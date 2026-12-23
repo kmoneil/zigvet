@@ -1,4 +1,4 @@
-# capped's guards (#314, #350, #359, #364, #365): each what keeps a report out, and the edit that
+# capped's guards (#314, #350, #359, #364, #365, #516): each what keeps a report out, and the edit that
 # takes it away. Run with scripts/guardcheck.sh; with any one of them
 # gone, a test must fail.
 file src/capped.zig
@@ -60,12 +60,104 @@ file src/capped.zig
 +        if (false and decl.ast.init_node.unwrap() != child) return null;
 
 == a use of that local, not of another of its name
--            if (decl.ast.mut_token != local.ast.mut_token) continue;
-+            if (false and decl.ast.mut_token != local.ast.mut_token) continue;
+-        return decl.ast.mut_token == l.decl.ast.mut_token;
++        return decl.ast.mut_token == l.decl.ast.mut_token or true;
 
 == a use not at comptime, nor in @TypeOf
--            if (atComptime(t, use)) continue;
-+            if (false and atComptime(t, use)) continue;
+-        if (atComptime(t, use)) continue;
++        if (false and atComptime(t, use)) continue;
+
+# A var set to the call, and what is compared or stored before a use (#516).
+
+== a comptime var
+-    if (decl.comptime_token != null) return;
++    if (false and decl.comptime_token != null) return;
+
+== where a comparison holds
+-                if (!paths.holdsAt(l.z.t, comparison.node, when, use)) continue;
++                if (true or !paths.holdsAt(l.z.t, comparison.node, when, use)) continue;
+
+== a comparison written before the use
+-            if (tree.nodeMainToken(comparison.node) >= tree.nodeMainToken(use)) continue;
++            if (true or tree.nodeMainToken(comparison.node) >= tree.nodeMainToken(use)) continue;
+
+== less than a constant
+-            .lt => @min(most, bound -| 1),
++            .lt => @min(most, bound),
+
+== at most a constant, or equal to one
+-            .le, .eq => @min(most, bound),
++            .le, .eq => most,
+
+== not the most it can be
+-            .ne => if (bound == most) most -| 1 else most,
++            .ne => most,
+
+== a constant added to it on its side
+-            .value => |value| value -| plus,
++            .value => |value| value -| plus * 0,
+
+== other arithmetic on it, which is not solved
+-        const plus = comparison.plus orelse return null;
++        const plus = comparison.plus orelse return most;
+
+== compared with what is not shown to have room
+-            .none => return if (l.hasRoom(comparison.bound, 0)) most else null,
++            .none => return most,
+
+== a length known where the code is written
+-        if (ints.lenOf(tree, n)) |len| return !ints.shortLen(t, len, std.math.maxInt(u64));
++        if (ints.lenOf(tree, n)) |_| return true;
+
+== a type that is not unsigned
+-        if (ints.signOfType(tree, declared) != .unsigned) return false;
++        if (false and ints.signOfType(tree, declared) != .unsigned) return false;
+
+== a type no wider than the local's
+-        return ints.unsignedBits(tree, declared) orelse 64 > l.min.bits();
++        return ints.unsignedBits(tree, declared) orelse 64 > 0;
+
+== what the call was given, compared
+-        return l.isUse(n) or syntax.sameTokens(tree, n, l.min.operand);
++        return l.isUse(n);
+
+== another value stored to it, or its address taken
+-                else => return null,
+-            }
+-        }
+-        return less;
++                else => {},
++            }
++        }
++        return less;
+
+== a constant taken from it
+-                        .value => |value| value,
+-                        else => return null,
+-                    };
+-                },
++                        .value => 0,
++                        else => return null,
++                    };
++                },
+
+== what is taken is no constant
+-                        .value => |value| value,
+-                        else => return null,
+-                    };
+-                },
++                        .value => |value| value,
++                        else => 0,
++                    };
++                },
+
+== a loop that counted it down
+-                    if (loopsWithout(t, change, use)) return null;
++                    if (false and loopsWithout(t, change, use)) return null;
+
+== a loop's body runs before its continue expression
+-    return tree.nodeMainToken(change) < tree.nodeMainToken(use) or continues(t, use, change);
++    return tree.nodeMainToken(change) < tree.nodeMainToken(use);
 
 # A local whose float type is inferred from a float builtin (#345).
 == the hint names the operand's type only when it holds the arithmetic (#507)
