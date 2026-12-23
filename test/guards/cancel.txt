@@ -208,3 +208,11 @@ file src/cancel.zig
 == a helper only one whose body calls recancel (#313)
 -                if (callsRecancel(tree, tree.nodeData(fn_decl).node_and_node[1])) return true;
 +                if (true or callsRecancel(tree, tree.nodeData(fn_decl).node_and_node[1])) return true;
+
+== a task is looked up by its path (#482)
+-        if (r.types.callee(node)) |found| return found[0];
++        if (r.types.callee(node)) |found| if (false) return found[0];
+
+== with two functions of a name, neither is called a task (#482)
+-            named.value_ptr.* = if (named.found_existing) null else node;
++            named.value_ptr.* = node;

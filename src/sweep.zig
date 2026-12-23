@@ -41,6 +41,7 @@ const refill = @import("refill.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const torn = @import("torn.zig");
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 
 /// Appends a finding for every loop that frees what a list holds, can
@@ -196,9 +197,9 @@ fn emptiedAfter(tree: *const Ast, parents: []const Node.OptionalIndex, loop: Nod
                 if (empties and std.mem.eql(u8, tree.getNodeSource(receiver), list)) return statement;
             }
         }
-        if (tree.nodeTag(statement) == .assign) {
-            const lhs = tree.nodeData(statement).node_and_node[0];
-            const text = tree.getNodeSource(lhs);
+        var stores = syntax.stores(tree, statement);
+        while (stores.next()) |store| {
+            const text = tree.getNodeSource(store.place);
             if (std.mem.startsWith(u8, text, list) and std.mem.eql(u8, text[list.len..], ".items.len")) return statement;
         }
         switch (tree.nodeTag(statement)) {

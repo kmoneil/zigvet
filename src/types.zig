@@ -11,6 +11,7 @@ const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
 const children = @import("children.zig");
+const syntax = @import("syntax.zig");
 
 pub const Types = struct {
     tree: *const Ast,
@@ -67,6 +68,44 @@ pub const Types = struct {
         within_all.at = t.written.spans[@backingInt(statements[0])].from;
         within_all.end = t.written.spans[@backingInt(statements[statements.len - 1])].end;
         return within_all;
+    }
+
+    /// The nodes, as `withinEach` gives them, of those of `statements` that
+    /// write the name `name`: all that can do anything with what it names,
+    /// without a walk over the rest.
+    pub fn naming(t: Types, statements: []const Node.Index, name: []const u8, reach: Within.Reach) Naming {
+        return .{ .t = t, .statements = statements, .mentioning = t.mentioning(statements, name), .reach = reach };
+    }
+
+    /// Whether `node` is a place the statement it is in stores to.
+    pub fn isStoredTo(t: Types, node: Node.Index) bool {
+        var stores = syntax.stores(t.tree, t.parents[@backingInt(node)].unwrap() orelse return false);
+        while (stores.next()) |store| if (store.place == node) return true;
+        return false;
+    }
+
+    /// Whether a value of type `type_expr` can hold no pointer, as the
+    /// file shows it: a number, a bool, `void`, an enum, or an array, an
+    /// optional or a struct of these.
+    pub fn holdsNoPointer(t: Types, type_expr: Node.Index, depth: u8) bool {
+        const tree = t.tree;
+        if (depth > 4) return false;
+        const of = t.aliased(type_expr);
+        switch (tree.nodeTag(of)) {
+            .optional_type => return t.holdsNoPointer(tree.nodeData(of).node, depth + 1),
+            .array_type, .array_type_sentinel => return t.holdsNoPointer(tree.fullArrayType(of).?.ast.elem_type, depth + 1),
+            .identifier => if (std.zig.primitives.isPrimitive(tree.tokenSlice(tree.nodeMainToken(of)))) return true,
+            else => {},
+        }
+        const container = t.containerOf(of, 0) orelse return false;
+        var buffer: [2]Node.Index = undefined;
+        const full = tree.fullContainerDecl(&buffer, container).?;
+        if (tree.tokenTag(full.ast.main_token) == .keyword_enum) return true;
+        for (full.ast.members) |declared| {
+            const field = tree.fullContainerField(declared) orelse continue;
+            if (!t.holdsNoPointer(field.ast.type_expr.unwrap() orelse return false, depth + 1)) return false;
+        }
+        return true;
     }
 
     /// The body of the function or the test `node` is in. Null for one at
@@ -741,6 +780,23 @@ const Names = struct {
     }
 };
 
+/// The nodes of the statements that write a name: `Types.naming`.
+pub const Naming = struct {
+    t: Types,
+    statements: []const Node.Index,
+    mentioning: Mentioning,
+    reach: Within.Reach,
+    within: ?Within = null,
+
+    pub fn next(n: *Naming) ?Node.Index {
+        while (true) {
+            if (n.within) |*within| if (within.next()) |node| return node;
+            const at = n.mentioning.next() orelse return null;
+            n.within = n.t.withinEach(n.statements[at..][0..1], n.reach);
+        }
+    }
+};
+
 /// The statements that mention a name: `Types.mentioning`.
 pub const Mentioning = struct {
     tree: *const Ast,
@@ -863,6 +919,16 @@ pub fn canFail(tree: *const Ast, fn_decl: Node.Index) bool {
     const return_type = proto.ast.return_type.unwrap() orelse return false;
     if (tree.nodeTag(return_type) == .error_union) return true;
     return tree.tokenTag(tree.firstToken(return_type) - 1) == .bang;
+}
+
+/// Whether a container whose type is written `written` copies what it is
+/// given, keeping nothing of the caller's: a `std.BufMap` or `BufSet`, or
+/// a `std.process.Environ.Map`.
+pub fn copies(written: []const u8) bool {
+    for ([_][]const u8{ "BufMap", "BufSet", "Environ.Map", "EnvMap" }) |name| {
+        if (std.mem.find(u8, written, name) != null) return true;
+    }
+    return false;
 }
 
 /// What a pointer to one value, `*T` or `*const T`, points at.

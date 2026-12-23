@@ -77,6 +77,7 @@ const paths = @import("paths.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const twice = @import("twice.zig");
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const Types = types.Types;
 
@@ -550,11 +551,12 @@ const Rule = struct {
             if (tree.firstToken(statements[place]) >= to) break;
             var nodes = r.types.within(statements[place], .everything);
             while (nodes.next()) |assign| {
-                if (tree.nodeTag(assign) != .assign) continue;
                 const at = tree.nodeMainToken(assign);
                 if (at <= from or at >= to) continue;
-                const root = kept.rootOf(tree, tree.nodeData(assign).node_and_node[0]) orelse continue;
-                if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(root)), name)) return true;
+                var stores = syntax.stores(tree, assign);
+                while (stores.next()) |store| {
+                    if (syntax.isName(tree, kept.rootOf(tree, store.place) orelse continue, name)) return true;
+                }
             }
         }
         return false;

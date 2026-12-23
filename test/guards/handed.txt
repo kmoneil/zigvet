@@ -20,5 +20,5 @@ file src/handed.zig
 +            for (fields) |stored| if (stored.len > 0 or field == 0) return true;
 
 == the name assigned anew before the failure
--            if (assigns(tree, statement, name)) return null;
-+            if (false and assigns(tree, statement, name)) return null;
+-            if (syntax.assigns(tree, statement, name)) return null;
++            if (false and syntax.assigns(tree, statement, name)) return null;

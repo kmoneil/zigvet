@@ -16,12 +16,12 @@ file src/freed.zig
 +        if (releasesField(tree, deinit, field) or true) return field;
 
 == a store into a field of the local returned, not of another
--        if (!syntax.isName(tree, tree.nodeData(target).node_and_token[0], local)) continue;
-+        if (false and !syntax.isName(tree, tree.nodeData(target).node_and_token[0], local)) continue;
+-            if (!syntax.isName(tree, tree.nodeData(store.place).node_and_token[0], local)) continue;
++            if (false and !syntax.isName(tree, tree.nodeData(store.place).node_and_token[0], local)) continue;
 
 == a store before the return
--        if (tree.nodeTag(node) != .assign or tree.nodeMainToken(node) > scope.at) continue;
-+        if (tree.nodeTag(node) != .assign) continue;
+-        if (tree.nodeMainToken(node) > scope.at) continue;
++        if (false and tree.nodeMainToken(node) > scope.at) continue;
 
 # The guards of a reset in a loop (#356).
 
@@ -56,3 +56,7 @@ file src/freed.zig
 == a local built with the arena's allocator, not any local
 -                return r.fromArena(init, depth + 1) or r.builtWith(node, init);
 +                return r.fromArena(init, depth + 1) or true;
+
+== a result that can hold no pointer (#489)
+-    if (types.returned(tree, fn_decl)) |of| if (t.holdsNoPointer(of, 0)) return null;
++    if (types.returned(tree, fn_decl)) |of| if (false and t.holdsNoPointer(of, 0)) return null;

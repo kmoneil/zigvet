@@ -54,6 +54,7 @@ const kept = @import("kept.zig");
 const report = @import("report.zig");
 const Types = @import("types.zig").Types;
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const Use = Finding.Opath.Use;
 
 /// Appends a finding for every directory a block opens without
@@ -261,10 +262,10 @@ const Search = struct {
     /// again.
     fn in(s: *Search, node: Node.Index) Allocator.Error!?Need {
         const tree = s.tree;
-        if (tree.nodeTag(node) == .assign) {
-            if (kept.rootOf(tree, tree.nodeData(node).node_and_node[0])) |root| {
-                s.reassigned = std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(root)), s.dir.name);
-            }
+        var stores = syntax.stores(tree, node);
+        while (stores.next()) |store| {
+            const root = kept.rootOf(tree, store.place) orelse continue;
+            s.reassigned = s.reassigned or syntax.isName(tree, root, s.dir.name);
         }
         if (tree.fullVarDecl(node)) |decl| if (decl.ast.init_node.unwrap()) |init| {
             if (s.holdsHandle(init)) try s.files.append(s.arena, tree.tokenSlice(decl.ast.mut_token + 1));
@@ -519,4 +520,10 @@ test "the message and the hint name the use, and the function it is handed to" {
         \\open it with `.iterate = true` in its options, which Linux opens without O_PATH
         \\
     , out.written());
+}
+
+test "not reported: a directory opened anew by a destructuring (#490)" {
+    try expectOpath(
+        \\fn anew(io: Io, dir: Io.Dir) !void { var d = try dir.openDir(io, "a", .{}); d, const n = try other(io); try posix.fsync(d.handle); use(n); }
+    , "");
 }

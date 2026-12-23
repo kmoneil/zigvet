@@ -24,11 +24,11 @@ file src/gone.zig
 +            return same(tree, lhs, place) and name.len > 0;
 
 == a store to all of the place, or to what holds it
--            while (stores.next()) |store| if (covers(tree, store.place, place)) return true;
-+            while (stores.next()) |store| if (false and covers(tree, store.place, place)) return true;
+-            while (stores.next()) |store| if (syntax.covers(tree, store.place, place)) return true;
++            while (stores.next()) |store| if (false and syntax.covers(tree, store.place, place)) return true;
 
 == the taking of its address
--        .address_of => covers(tree, tree.nodeData(node).node, place),
+-        .address_of => syntax.covers(tree, tree.nodeData(node).node, place),
 +        .address_of => false,
 
 == a release again is the double free other rules report
@@ -48,5 +48,5 @@ file src/gone.zig
 +            return if (false and mayReturn(t, statements[0..i])) null else index;
 
 == a store to all of it reads nothing (#490)
--    if (readsThrough(tree, node, place) and !(covers(tree, node, place) and isStoredTo(t, node))) return .{ .at = tree.firstToken(node), .node = node, .read = true };
+-    if (readsThrough(tree, node, place) and !(syntax.covers(tree, node, place) and t.isStoredTo(node))) return .{ .at = tree.firstToken(node), .node = node, .read = true };
 +    if (readsThrough(tree, node, place)) return .{ .at = tree.firstToken(node), .node = node, .read = true };

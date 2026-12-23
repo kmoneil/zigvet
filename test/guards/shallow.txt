@@ -16,10 +16,8 @@ file src/shallow.zig
 +        if (tree.nodeTag(value) != .@"try") continue;
 
 == a release that names the box, after the fill and before the failure
--        if (releases(tree, statement, box.name)) return null;
--        if (kept.failure(t, statement, tree.firstToken(statement) - 1)) |point| return .{ point, at };
-+        if (false and releases(tree, statement, box.name)) return null;
-+        if (kept.failure(t, statement, tree.firstToken(statement) - 1)) |point| return .{ point, at };
+-        if (releases(tree, statement, box.name) or empties(tree, statement, box.name)) return null;
++        if (empties(tree, statement, box.name)) return null;
 
 == a failure in a test ends the test
 -            if (t.inTest(statement)) continue;
@@ -28,3 +26,11 @@ file src/shallow.zig
 == the hint moves up only a release that names the box
 -        if (!releases(tree, statement, box.name)) continue;
 +        if (false and !releases(tree, statement, box.name)) continue;
+
+== what it holds released on the way to the failure (#491)
+-            if (kept.fails(t, node) and !emptiedBefore(t, node, statement, box.name)) first = node;
++            if (kept.fails(t, node)) first = node;
+
+== what it holds released in a statement of its own (#491)
+-        if (releases(tree, statement, box.name) or empties(tree, statement, box.name)) return null;
++        if (releases(tree, statement, box.name)) return null;

@@ -32,10 +32,11 @@
 //!
 //! Not reported: a `defer` or `errdefer` between the box's and the failure
 //! that names `p` (`errdefer t.deinit();`, `errdefer gpa.free(p.name)`),
-//! which releases what it holds; a fill not given the allocator, or not
-//! under `try`; an allocator with `arena` in its name, which frees all it
-//! made at once; and code in a `test` block, where a failure ends the
-//! test.
+//! which releases what it holds, or a release of that on the way to the
+//! failure (`if (bad) { t.deinit(); return error.Bad; }`, #491); a fill
+//! not given the allocator, or not under `try`; an allocator with `arena`
+//! in its name, which frees all it made at once; and code in a `test`
+//! block, where a failure ends the test.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -44,6 +45,8 @@ const Allocator = std.mem.Allocator;
 
 const expect = @import("expect.zig");
 const kept = @import("kept.zig");
+const paths = @import("paths.zig");
+const refill = @import("refill.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const syntax = @import("syntax.zig");
@@ -139,15 +142,38 @@ fn givenAllocator(tree: *const Ast, call: Ast.full.Call, allocator: Node.Index) 
 }
 
 /// The first point in `statements` that makes the function fail, before
-/// any `defer` or `errdefer` that names the box, and the place of the
-/// statement it is in.
+/// any release of what the box holds, and the place of the statement it
+/// is in.
 fn failsAfter(t: types.Types, statements: []const Node.Index, box: Box) ?struct { Node.Index, usize } {
     const tree = t.tree;
     for (statements, 0..) |statement, at| {
-        if (releases(tree, statement, box.name)) return null;
-        if (kept.failure(t, statement, tree.firstToken(statement) - 1)) |point| return .{ point, at };
+        if (releases(tree, statement, box.name) or empties(tree, statement, box.name)) return null;
+        var first: ?Node.Index = null;
+        var nodes = t.within(statement, .no_defers);
+        while (nodes.next()) |node| {
+            if (first) |f| if (tree.nodeMainToken(f) <= tree.nodeMainToken(node)) continue;
+            if (kept.fails(t, node) and !emptiedBefore(t, node, statement, box.name)) first = node;
+        }
+        if (first) |point| return .{ point, at };
     }
     return null;
+}
+
+/// Whether, on the way from `statement` down to `node`, what the box
+/// `name` holds is released, or a `defer` or `errdefer` armed that does:
+/// `if (bad) { t.deinit(); return error.Bad; }` (#491).
+fn emptiedBefore(t: types.Types, node: Node.Index, statement: Node.Index, name: []const u8) bool {
+    var earlier = paths.before(t, node, statement);
+    while (earlier.next()) |s| if (releases(t.tree, s, name) or empties(t.tree, s, name)) return true;
+    return false;
+}
+
+/// Whether `statement` releases what the box `name` holds: `t.deinit()`,
+/// `gpa.free(t.name)`. Not the box itself, `gpa.destroy(t)`.
+fn empties(tree: *const Ast, statement: Node.Index, name: []const u8) bool {
+    const call, const operand = refill.releaseCall(tree, statement) orelse return false;
+    const root = kept.rootOf(tree, operand) orelse return false;
+    return syntax.isName(tree, root, name) and (root != operand or refill.deinits(tree, call, operand));
 }
 
 /// What to do about `box`, with `later` the statements after the one that
@@ -317,4 +343,26 @@ test "not reported: released after the fill, nothing fails after it, another all
         \\    try check(gpa);
         \\}
     , "");
+}
+
+test "not reported: what the box holds released on the way to the failure (#491)" {
+    try expectShallow(
+        \\fn way(gpa: Allocator, bad: bool) !*T { const t = try gpa.create(T); errdefer gpa.destroy(t); t.* = try fill(gpa); if (bad) { t.deinit(); return error.Bad; } return t; }
+        \\fn field(gpa: Allocator, bad: bool) !*T { const t = try gpa.create(T); errdefer gpa.destroy(t); t.name = try dupe(gpa); if (bad) { gpa.free(t.name); return error.Bad; } return t; }
+        \\fn block(gpa: Allocator) !*T { const t = try gpa.create(T); errdefer gpa.destroy(t); t.* = try fill(gpa); { errdefer t.deinit(); try check(t); } return t; }
+        \\fn first(gpa: Allocator) !void { const t = try gpa.create(T); errdefer gpa.destroy(t); t.* = try fill(gpa); t.deinit(); try check(t); }
+    , "");
+}
+
+test "a release of the box alone, or after the failure, or a second failure with none (#491)" {
+    try expectShallow(
+        \\fn alone(gpa: Allocator, bad: bool) !*T { const t = try gpa.create(T); errdefer gpa.destroy(t); t.* = try fill(gpa); if (bad) { other.deinit(); return error.Bad; } return t; }
+        \\fn after(gpa: Allocator, bad: bool) !*T { const t = try gpa.create(T); errdefer gpa.destroy(t); t.* = try fill(gpa); if (bad) { try check(t); t.deinit(); } return t; }
+        \\fn second(gpa: Allocator, bad: bool) !*T { const t = try gpa.create(T); errdefer gpa.destroy(t); t.* = try fill(gpa); if (bad) { t.deinit(); return error.Bad; } else try check(t); return t; }
+    ,
+        \\1:145 t <- fill into t.*, it returns error.Bad
+        \\2:129 t <- fill into t.*, check fails
+        \\3:167 t <- fill into t.*, check fails
+        \\
+    );
 }

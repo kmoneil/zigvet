@@ -56,6 +56,9 @@ Not reported:
 - a `defer` or `errdefer` between the box's and the failure that names
   `p` (`errdefer t.deinit();`, `errdefer gpa.free(t.name)`), which
   releases what it holds;
+- a release of what it holds on the way to the failure
+  (`if (bad) { t.deinit(); return error.Bad; }`,
+  [#491](https://github.com/kmoneil/zigvet/issues/491));
 - a fill not given the allocator, or not under `try`;
 - an allocator with `arena` in its name, which frees all it made at once;
 - code in a `test` block, where a failure ends the test.

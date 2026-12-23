@@ -729,11 +729,10 @@ const Rule = struct {
                 }
             },
 
-            .assign => {
+            .assign, .assign_destructure => {
                 const from: u32 = @intCast(r.bindings.items.len);
                 try r.walkChildren(node);
-                if (r.comptime_depth > 0) return;
-                try r.assignment(node, from);
+                if (r.comptime_depth == 0) try r.assignments(node, from);
             },
 
             .call_one, .call_one_comma, .call, .call_comma => {
@@ -881,10 +880,8 @@ const Rule = struct {
     /// `defer x = prev;` or a `defer { ... }` block.
     fn deferredResets(r: *Rule, node: Node.Index) Allocator.Error!void {
         const tree = r.tree;
-        if (tree.nodeTag(node) == .assign) {
-            const target = tree.nodeData(node).node_and_node[0];
-            try r.deferred_resets.put(r.arena, tree.getNodeSource(target), {});
-        }
+        var stores = syntax.stores(tree, node);
+        while (stores.next()) |store| try r.deferred_resets.put(r.arena, tree.getNodeSource(store.place), {});
         var nodes: std.ArrayList(Node.Index) = .empty;
         try children.append(r.arena, tree, node, &nodes);
         for (nodes.items) |child| try r.deferredResets(child);
@@ -986,13 +983,22 @@ const Rule = struct {
         return r.types.aliased(type_expr orelse return null);
     }
 
+    /// `assignment`, of each store `node` makes: `s, n = pair();` makes
+    /// two. Where a destructuring does not show the value of each, that is
+    /// what it takes apart.
+    fn assignments(r: *Rule, node: Node.Index, from: u32) Allocator.Error!void {
+        var stores = syntax.stores(r.tree, node);
+        while (stores.next()) |store| {
+            try r.assignment(node, store.place, store.value orelse r.tree.assignDestructure(node).ast.value_expr, from);
+        }
+    }
+
     /// Records `lhs = rhs` as a sink when `lhs` is memory outside the
     /// function or a local that outlives a capture in scope or made in
     /// `rhs`, and as a store to a local for following aliases. `from` is
     /// the first binding the assignment declares.
-    fn assignment(r: *Rule, node: Node.Index, from: u32) Allocator.Error!void {
+    fn assignment(r: *Rule, node: Node.Index, lhs: Node.Index, rhs: Node.Index, from: u32) Allocator.Error!void {
         const tree = r.tree;
-        const lhs, const rhs = tree.nodeData(node).node_and_node;
         var root, const through_field = rootOf(tree, lhs);
         if (tree.nodeTag(root) != .identifier) return;
         const whole = root == lhs;
@@ -1158,11 +1164,11 @@ const Rule = struct {
         }
     }
 
-    /// Whether `receiver` is a `std.BufMap` or `std.BufSet`, as its type,
-    /// or the initializer of the local it names, writes it.
+    /// Whether `receiver` is a std container that copies what it is given
+    /// (`types.copies`), as its type, or the initializer of the local it
+    /// names, writes it.
     fn keepsCopies(r: *Rule, receiver: Node.Index) bool {
-        const written = r.writtenType(receiver) orelse return false;
-        return std.mem.find(u8, written, "BufMap") != null or std.mem.find(u8, written, "BufSet") != null;
+        return types.copies(r.writtenType(receiver) orelse return false);
     }
 
     /// The type of `receiver` as the file writes it: its own
@@ -4495,6 +4501,27 @@ test "comptime contexts and nested declarations" {
     ,
         \\3:45 anonymous array -> inner through return
         \\9:12 anonymous array -> f through return
+        \\
+    );
+}
+
+test "not reported: a local given another value by a destructuring, a field reset by one in a defer (#490)" {
+    try expectEscapes(
+        \\fn pair() []u8 { var buf: [4]u8 = undefined; var s: []u8 = &buf; var n: usize = 0; s, n = both(); use(n); return s; }
+        \\fn reset(self: *S) void { var buf: [4]u8 = undefined; self.buf = &buf; defer self.buf, self.n = .{ &.{}, 0 }; work(self); }
+        \\const S = struct { buf: []u8, n: usize };
+    , "");
+}
+
+test "a local handed out through one of the places a destructuring stores to (#490)" {
+    try expectEscapes(
+        \\fn into() []u8 { var buf: [4]u8 = undefined; var s: []u8 = undefined; var n: usize = 0; s, n = .{ &buf, 1 }; use(n); return s; }
+        \\fn global(a: u8) void { saved, count = .{ &.{ a, 1 }, 2 }; }
+        \\var saved: []u8 = &.{};
+        \\var count: usize = 0;
+    ,
+        \\1:99 address of local 'buf' -> into through return
+        \\2:43 anonymous array -> global through global
         \\
     );
 }

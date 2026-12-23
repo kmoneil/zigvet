@@ -19,11 +19,11 @@
 //! caught, on a path that does not unlock first.
 //!
 //! Not reported: a lock a `defer` or `errdefer` unlocks before the
-//! failure, however it is written (`defer if (!unlocked) m.unlock();`); a
+//! failure, in the lock's block or in one on the way to the failure
+//! (#491), however it is written (`defer if (!unlocked) m.unlock();`); a
 //! failure on a path that unlocks first; a plain `return` between, since a
-//! function may return holding
-//! the lock on purpose; the lock call's own `catch`; and code in a `test`
-//! block, where a failure ends the test.
+//! function may return holding the lock on purpose; the lock call's own
+//! `catch`; and code in a `test` block, where a failure ends the test.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -125,7 +125,7 @@ fn failure(t: types.Types, statements: []const Node.Index, holder: []const u8, m
                 .@"return" => paths.returnsError(t, node),
                 else => false,
             };
-            if (!fails or unlockedBefore(tree, t.parents, node, statement, holder, method)) continue;
+            if (!fails or unlockedBefore(t, node, statement, holder, method)) continue;
             if (first == null or tree.nodeMainToken(node) < tree.nodeMainToken(first.?)) first = node;
         }
         if (first) |point| return point;
@@ -134,22 +134,12 @@ fn failure(t: types.Types, statements: []const Node.Index, holder: []const u8, m
 }
 
 /// Whether, on the way from `statement` down to `node`, a block unlocks
-/// `holder` before what holds `node`: `if (bad) { m.unlock(); return error.X; }`.
-fn unlockedBefore(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.Index, statement: Node.Index, holder: []const u8, method: []const u8) bool {
-    var child = node;
-    var up = parents[@backingInt(node)].unwrap();
-    while (up) |parent| : ({
-        child = parent;
-        up = parents[@backingInt(parent)].unwrap();
-    }) {
-        var buffer: [2]Node.Index = undefined;
-        if (tree.blockStatements(&buffer, parent)) |inner| {
-            for (inner) |s| {
-                if (s == child) break;
-                if (isCallOn(tree, s, holder, method)) return true;
-            }
-        }
-        if (parent == statement) return false;
+/// `holder` before what holds `node` (`if (bad) { m.unlock(); return
+/// error.X; }`), or arms a `defer` or `errdefer` that does (#491).
+fn unlockedBefore(t: types.Types, node: Node.Index, statement: Node.Index, holder: []const u8, method: []const u8) bool {
+    var earlier = paths.before(t, node, statement);
+    while (earlier.next()) |s| {
+        if (isCallOn(t.tree, s, holder, method) or deferUnlocks(t.tree, &.{s}, holder, method)) return true;
     }
     return false;
 }
@@ -235,6 +225,24 @@ test "a lock left held by an error a switch prong captured (#468)" {
         \\fn prong(self: *S) !void { self.mutex.lock(); self.flush() catch |err| switch (err) { error.Two => {}, else => |e| return e }; self.mutex.unlock(); }
     ,
         \\1:28 self.mutex <- e
+        \\
+    );
+}
+
+test "not reported: an errdefer or a defer in the block that fails unlocks it (#491)" {
+    try expectUnlock(
+        \\fn armed(s: *S, io: Io) !void { try s.m.lock(io); { errdefer s.m.unlock(io); try step(); } s.m.unlock(io); }
+        \\fn deferred(s: *S, io: Io) !void { try s.m.lock(io); if (s.busy) { defer s.m.unlock(io); try step(); return; } s.m.unlock(io); }
+    , "");
+}
+
+test "an errdefer that comes too late, or in another block (#491)" {
+    try expectUnlock(
+        \\fn late(s: *S, io: Io) !void { try s.m.lock(io); { try step(); errdefer s.m.unlock(io); try step(); } s.m.unlock(io); }
+        \\fn other(s: *S, io: Io) !void { try s.m.lock(io); { errdefer s.m.unlock(io); log(); } { try step(); } s.m.unlock(io); }
+    ,
+        \\1:32 s.m <- step
+        \\2:33 s.m <- step
         \\
     );
 }

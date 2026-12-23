@@ -137,8 +137,12 @@ Not reported: a call that takes `x` and returns something else
 (`return parse(x.items)`, `return gpa.dupe(u8, x.items)`) or hands it over
 (`toOwnedSlice`); a length or an element read out of it; an `errdefer`, or
 a `defer` behind an `if`, which may not free on this path; a `return`
-after an assignment to `x`; and a method whose doc comment says nothing of
-where its result lives and that allocates from nothing `deinit` frees.
+after an assignment to `x`, not to an element of it (`x[0] = 'a'`), which
+leaves it the same memory; a method whose doc comment says nothing of
+where its result lives and that allocates from nothing `deinit` frees; and
+one whose result can hold no pointer, as the file shows its type: a
+number, a `bool`, `void`, an enum, or a struct of these
+([#489](https://github.com/kmoneil/zigvet/issues/489)).
 
 A reset is `x.reset(mode)`, with the one argument an arena's takes, in the
 body of a `for` or a `while` (or in a `defer` there), reported when the

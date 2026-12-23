@@ -93,10 +93,10 @@ const Rule = struct {
         const statements = tree.blockStatements(&buffer, block) orelse return;
         const at = std.mem.findScalar(Node.Index, statements, errdefer_node) orelse return;
         for (statements[at + 1 ..], at + 1..) |statement, index| {
-            if (assigns(tree, statement, name)) return;
+            if (syntax.assigns(tree, statement, name)) return;
             const handover = try r.handedOver(statement, name) orelse continue;
             for (statements[index + 1 ..], index + 1..) |later, later_index| {
-                if (assigns(tree, later, name)) return;
+                if (syntax.assigns(tree, later, name)) return;
                 if (tree.nodeTag(later) != .@"errdefer") continue;
                 const release = r.releases(tree.nodeData(later).node, handover) orelse continue;
                 const point = r.failsAfter(statements[later_index + 1 ..], later, name) orelse return;
@@ -157,10 +157,11 @@ const Rule = struct {
                 }
                 continue;
             }
-            if (tree.nodeTag(node) != .assign) continue;
-            const lhs, const rhs = tree.nodeData(node).node_and_node;
-            if (tree.nodeTag(lhs) != .field_access or !syntax.isName(tree, rhs, param)) continue;
-            try fields.append(r.arena, tree.tokenSlice(tree.nodeData(lhs).node_and_token[1]));
+            var stores = syntax.stores(tree, node);
+            while (stores.next()) |store| {
+                if (tree.nodeTag(store.place) != .field_access or !syntax.isName(tree, store.value orelse continue, param)) continue;
+                try fields.append(r.arena, tree.tokenSlice(tree.nodeData(store.place).node_and_token[1]));
+            }
         }
         return fields.items;
     }
@@ -210,18 +211,13 @@ const Rule = struct {
         const tree = r.tree;
         const armed = tree.nodeMainToken(armed_node);
         for (statements) |statement| {
-            if (assigns(tree, statement, name)) return null;
+            if (syntax.assigns(tree, statement, name)) return null;
             if (kept.failure(r.types, statement, armed)) |point| return point;
             if (paths.ends(r.types, statement)) return null;
         }
         return null;
     }
 };
-
-/// Whether `statement` assigns `name` anew.
-fn assigns(tree: *const Ast, statement: Node.Index, name: []const u8) bool {
-    return tree.nodeTag(statement) == .assign and syntax.isName(tree, tree.nodeData(statement).node_and_node[0], name);
-}
 
 /// The name of `fn_decl`'s parameter at `index`.
 fn paramName(tree: *const Ast, fn_decl: Node.Index, index: usize) ?[]const u8 {

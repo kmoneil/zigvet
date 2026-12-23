@@ -25,6 +25,37 @@ pub fn handsOnError(t: Types, node: Node.Index) bool {
     return false;
 }
 
+/// The statements that run before `node` once `statement`, which it is
+/// in, does: those above it in each block on the way down to it, the
+/// innermost block's first.
+pub fn before(t: Types, node: Node.Index, statement: Node.Index) Before {
+    return .{ .t = t, .child = node, .statement = statement };
+}
+
+pub const Before = struct {
+    t: Types,
+    child: Node.Index,
+    statement: Node.Index,
+    /// The next statement to give, by its place in the block around `child`.
+    at: usize = 0,
+
+    pub fn next(b: *Before) ?Node.Index {
+        const tree = b.t.tree;
+        while (b.child != b.statement) {
+            const around = b.t.parents[@backingInt(b.child)].unwrap() orelse return null;
+            var buffer: [2]Node.Index = undefined;
+            const statements = tree.blockStatements(&buffer, around) orelse &.{};
+            if (b.at < statements.len and statements[b.at] != b.child) {
+                defer b.at += 1;
+                return statements[b.at];
+            }
+            b.child = around;
+            b.at = 0;
+        }
+        return null;
+    }
+};
+
 /// Whether `use` is the name of an error that a capture around it caught:
 /// a `catch |err|`'s, the `else |err|` of an `if` or a `while` on an error
 /// union, when `use` is in that `else`, or a prong's of a `switch` on such

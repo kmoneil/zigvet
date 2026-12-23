@@ -108,9 +108,13 @@ file src/orphan.zig
 +        if (false and keptIn(tree, f.proto, statements, name, null)) return r.append(taker);
 
 == in another file, a field kept only in a place reached from another parameter (#371)
--            if (!outlives(tree, f.proto, place, name)) continue;
-+            if (false and !outlives(tree, f.proto, place, name)) continue;
+-                if (!outlives(tree, f.proto, store.place, name)) continue;
++                if (false and !outlives(tree, f.proto, store.place, name)) continue;
 
 == in another file, a field kept only when it is the one what was made is in (#371)
 -            if (field) |wanted| if (std.mem.eql(u8, kept, wanted)) return true;
 +            if (field) |wanted| if (true or std.mem.eql(u8, kept, wanted)) return true;
+
+== a plain defer that releases it (#491)
+-            return if (onlyReleases(tree, runs)) runs else null;
++            return if (false and onlyReleases(tree, runs)) runs else null;

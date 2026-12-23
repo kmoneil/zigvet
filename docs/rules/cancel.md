@@ -84,7 +84,10 @@ in search, cleanup and test loops. What the syntax can see is where a task
 starts, so cancel looks only in a function handed to `async` or
 `concurrent` (`io.concurrent(worker, ...)`, `group.async(io, handle, ...)`),
 or one such a function calls directly, in the same file, and only in its
-loops. Reported there: `catch {}`, `catch |_| {}` or `catch continue` on a
+loops. The function is the one its path leads to (`Server.run`); where two
+have its name and nothing tells which, neither is looked in
+([#482](https://github.com/kmoneil/zigvet/issues/482)).
+Reported there: `catch {}`, `catch |_| {}` or `catch continue` on a
 call passed `io` or a field named `io`, or called on one, or on a method of
 `std.http.Client` that uses the `io` the client holds (below).
 

@@ -97,8 +97,10 @@ Not reported:
 - a call to a function that takes that parameter whatever happens, as a
   function that takes ownership does
   ([#308](https://github.com/kmoneil/zigvet/issues/308)). It frees it when
-  it fails, with an `errdefer` naming it or a `defer` guarded by a flag it
-  sets once it has kept it (`defer if (!kept) gpa.free(url);`). Or it
+  it fails, with an `errdefer` naming it, a `defer` guarded by a flag it
+  sets once it has kept it (`defer if (!kept) gpa.free(url);`), or a plain
+  `defer` that releases it (`defer gpa.free(s);`,
+  [#491](https://github.com/kmoneil/zigvet/issues/491)). Or it
   keeps it, or the field of it the allocation is in, in a place reached
   from another parameter (`img.current = req;`, `self.slots[i] = req.url`)
   before anything in it can fail: a statement of its body with no `try`,

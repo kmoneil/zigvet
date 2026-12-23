@@ -69,7 +69,9 @@
 //! place of the parameter filled, and read in that call's `catch` or
 //! `else |err|`. Not a use there that assigns it, `@memset`s it or takes
 //! its address, which may fill it again; not a read after the handler,
-//! which may have left; and not a function that cannot be read.
+//! which may have left; not a function that `@memset`s the array before
+//! the loop, or the rest of it on each way out (#483); and not a function
+//! that cannot be read.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -79,6 +81,7 @@ const Allocator = std.mem.Allocator;
 const expect = @import("expect.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const unrun = @import("unrun.zig");
 
@@ -141,7 +144,6 @@ pub fn fillers(arena: Allocator, tree: *const Ast) Allocator.Error![]const Fille
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         const loop = tree.fullFor(node) orelse continue;
-        if (!leavesPartWay(tree, loop.ast.then_expr)) continue;
         const function = functionAround(tree, roots, tree.firstToken(node)) orelse continue;
         var buffer: [1]Node.Index = undefined;
         const proto = tree.fullFnProto(&buffer, function).?;
@@ -152,24 +154,58 @@ pub fn fillers(arena: Allocator, tree: *const Ast) Allocator.Error![]const Fille
             if (by_pointer) capture += 1;
             defer capture += 2;
             if (!by_pointer or !assignedThrough(tree, loop.ast.then_expr, tree.tokenSlice(capture))) continue;
-            const param = paramNamed(tree, proto, sliced(tree, input) orelse continue) orelse continue;
+            const filled = sliced(tree, input) orelse continue;
+            const param = paramNamed(tree, proto, filled) orelse continue;
+            if (!leavesPartWay(tree, loop.ast.then_expr, filled)) continue;
+            if (setAbove(tree, tree.firstToken(node), tree.firstToken(function), filled)) continue;
             try found.append(arena, .{ .name = try arena.dupe(u8, tree.tokenSlice(name)), .param = param });
         }
     }
     return found.items;
 }
 
-/// Whether `body`, a loop's, can leave with an error: a `try` in it, or
-/// a `return error.X`.
-fn leavesPartWay(tree: *const Ast, body: Node.Index) bool {
+/// Whether `body`, a loop's, can leave with an error, a `try` in it or a
+/// `return error.X`, that does not set the rest of `name` on the way out.
+fn leavesPartWay(tree: *const Ast, body: Node.Index, name: []const u8) bool {
     var token = tree.firstToken(body);
     const last = tree.lastToken(body);
-    while (token <= last) : (token += 1) switch (tree.tokenTag(token)) {
-        .keyword_try => return true,
-        .keyword_return => if (token + 2 <= last and tree.tokenTag(token + 1) == .keyword_error and tree.tokenTag(token + 2) == .period) return true,
-        else => {},
-    };
+    while (token <= last) : (token += 1) {
+        const leaves = switch (tree.tokenTag(token)) {
+            .keyword_try => true,
+            .keyword_return => token + 2 <= last and tree.tokenTag(token + 1) == .keyword_error and tree.tokenTag(token + 2) == .period,
+            else => false,
+        };
+        if (leaves and !setAbove(tree, token, tree.firstToken(body), name)) return true;
+    }
     return false;
+}
+
+/// Whether, above the token `at` in a block it is in, down from the token
+/// `from`, a `@memset` gives `name`, or a slice of it, a value
+/// (`@memset(errs[i + 1 ..], error.NotTried);`, #483).
+fn setAbove(tree: *const Ast, at: Ast.TokenIndex, from: Ast.TokenIndex, name: []const u8) bool {
+    var token = at;
+    // How many blocks written above `at`, and closed there, this is in.
+    var closed: usize = 0;
+    while (token > from) {
+        token -= 1;
+        switch (tree.tokenTag(token)) {
+            .r_brace => closed += 1,
+            .l_brace => closed -|= 1,
+            .builtin => if (closed == 0 and setsAll(tree, token, name)) return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// Whether the builtin at `token` is a `@memset` of `name`, or of a slice
+/// of it, with anything but `undefined`.
+fn setsAll(tree: *const Ast, token: Ast.TokenIndex, name: []const u8) bool {
+    if (!std.mem.eql(u8, tree.tokenSlice(token), "@memset") or !std.mem.eql(u8, tree.tokenSlice(token + 2), name)) return false;
+    var end = token + 2;
+    while (tree.tokenTag(end) != .semicolon and tree.tokenTag(end) != .eof) end += 1;
+    return !std.mem.eql(u8, tree.tokenSlice(end - 2), "undefined");
 }
 
 /// Whether `body` assigns through the pointer `capture`: `e.* = ...`.
@@ -476,8 +512,10 @@ const Local = struct {
         // `t.*.field` is `t.field`; `t.* = ...` assigns the whole.
         if (tree.nodeTag(parent) == .deref) {
             const above = parents[@backingInt(parent)].unwrap() orelse return .other;
-            if (tree.nodeTag(above) == .assign and tree.nodeData(above).node_and_node[0] == parent) {
-                return if (isUndefined(tree, tree.nodeData(above).node_and_node[1])) .read else .other;
+            var stores = syntax.stores(tree, above);
+            while (stores.next()) |store| {
+                if (store.place != parent) continue;
+                return if (isUndefined(tree, store.value orelse return .other)) .read else .other;
             }
             if (tree.nodeTag(above) != .field_access) return .read;
             base = parent;
@@ -500,7 +538,7 @@ const Local = struct {
                 // follow; `_ = t;` only reads it.
                 return if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "_")) .read else .other;
             },
-            .simple_var_decl, .local_var_decl, .aligned_var_decl, .global_var_decl => return .other,
+            .assign_destructure, .simple_var_decl, .local_var_decl, .aligned_var_decl, .global_var_decl => return .other,
             .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => return .other,
             // Out of a labeled block, to what the block gives a value.
             .@"break" => return .other,
@@ -537,15 +575,12 @@ const Local = struct {
         const is_field = types.fieldType(tree, l.container, field) != null;
         const reached = reachedFrom(l.t, access);
         const user = reached.user orelse return .read;
-        switch (tree.nodeTag(user)) {
-            .assign => if (tree.nodeData(user).node_and_node[0] == reached.top) {
-                if (is_field) try l.shared.set.put(arena, field, {});
-                return .assigned;
-            },
-            // Its address taken, through which it may be set.
-            .address_of => if (is_field) try l.shared.set.put(arena, field, {}),
-            else => {},
+        if (l.t.isStoredTo(reached.top)) {
+            if (is_field) try l.shared.set.put(arena, field, {});
+            return .assigned;
         }
+        // Its address taken, through which it may be set.
+        if (tree.nodeTag(user) == .address_of and is_field) try l.shared.set.put(arena, field, {});
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, user) orelse return .read;
         if (call.ast.fn_expr != reached.top) return .read;
@@ -935,4 +970,37 @@ test "a function another file checked declares is read there, and one a file not
         \\db/postgres.zig:7:49 errs <- sys.connectAny
         \\
     );
+}
+
+test "not reported: the rest set on the way out, or all of it before the loop (#483)" {
+    try expectUnset(
+        \\fn attempt(errs: []E, stop: usize) E!u32 { for (errs, 0..) |*e, i| { if (i == stop) { e.* = error.TimedOut; @memset(errs[i + 1 ..], error.NotTried); return error.TimedOut; } e.* = work(i); } return 1; }
+        \\fn before(errs: []E) E!u32 { @memset(errs, error.NotTried); for (errs) |*e| { try step(); e.* = work(1); } return 1; }
+        \\fn run() void { var errs: [4]E = undefined; const n = attempt(&errs, 2) catch { for (errs) |e| log(e); return; }; use(n); }
+        \\fn ran() void { var errs: [4]E = undefined; const n = before(&errs) catch { for (errs) |e| log(e); return; }; use(n); }
+    , "");
+}
+
+test "set undefined, in a block that is over, or on one way out of two (#483)" {
+    try expectUnset(
+        \\fn empty(errs: []E) E!u32 { @memset(errs, undefined); for (errs) |*e| { try step(); e.* = work(1); } return 1; }
+        \\fn over(errs: []E, some: bool) E!u32 { if (some) { @memset(errs, error.NotTried); } for (errs) |*e| { try step(); e.* = work(1); } return 1; }
+        \\fn one(errs: []E, stop: usize) E!u32 { for (errs, 0..) |*e, i| { if (i == stop) { @memset(errs[i..], error.NotTried); return error.TimedOut; } try step(); e.* = work(i); } return 1; }
+        \\fn a() void { var errs: [4]E = undefined; const n = empty(&errs) catch { for (errs) |e| log(e); return; }; use(n); }
+        \\fn b() void { var errs: [4]E = undefined; const n = over(&errs, true) catch { for (errs) |e| log(e); return; }; use(n); }
+        \\fn c() void { var errs: [4]E = undefined; const n = one(&errs, 2) catch { for (errs) |e| log(e); return; }; use(n); }
+    ,
+        \\4:79 errs <- empty
+        \\5:84 errs <- over
+        \\6:80 errs <- one
+        \\
+    );
+}
+
+test "not reported: fields, or the whole, set by a destructuring (#490)" {
+    try expectUnset(
+        \\const T = struct { a: u32, b: u32 = 0, c: u32 = 1 };
+        \\fn fields(gpa: Allocator) !*T { const t = try gpa.create(T); t.a = 1; t.b, t.c = pair(); return t; }
+        \\fn whole(gpa: Allocator) !*T { const t = try gpa.create(T); t.a = 1; t.*, const n = made(); use(n); return t; }
+    , "");
 }
