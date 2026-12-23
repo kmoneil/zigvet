@@ -159,6 +159,10 @@ path:line:col: capped: `<expression>` is computed in u<bits>, the narrowest type
     hint: widen it before the arithmetic, `@as(<type>, <call>)`, or give it a local declared `<type>`
 ```
 
+`<type>` is the operand's own where the file shows it and it holds the
+result, and otherwise the narrowest of `u8`, `u16`, `u32` and `u64` that
+does: `u16` for `@min(small, 200) * 4` of a `u8`.
+
 For a shift, "drops the bits it shifts out when the call returns <from>
 or more, in every build mode". The line and column are the arithmetic's.
 When a size was taken at its least, `<from>` is the most the overflow can

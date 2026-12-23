@@ -118,7 +118,7 @@ fn onLocal(z: *Sizer, min: Min, findings: *std.ArrayList(Finding)) Allocator.Err
 fn found(arena: Allocator, tree: *const Ast, min: Min, past: Past, local: ?[]const u8) Allocator.Error!Finding {
     return .{
         .offset = tree.tokenStart(tree.firstToken(past.node)),
-        .hint = try hint(arena, tree, min, local),
+        .hint = try hint(arena, tree, min, past.most, local),
         .detail = .{ .capped = .{
             .expression = tree.getNodeSource(past.node),
             .call = tree.getNodeSource(min.call),
@@ -133,12 +133,13 @@ fn found(arena: Allocator, tree: *const Ast, min: Min, past: Past, local: ?[]con
     };
 }
 
-/// The fix, written out: `@as(u32, @min(h.*, 11))`, with the operand's
-/// type when the file shows it, and `usize` for a `.len`; for a `local`
-/// that takes the call's type, its declaration with that type written.
-fn hint(arena: Allocator, tree: *const Ast, min: Min, local: ?[]const u8) Allocator.Error![]const u8 {
+/// The fix, written out: `@as(u32, @min(h.*, 11))`, with a type that holds
+/// the arithmetic, which comes to `most`: the operand's when the file shows
+/// it and it does, and `usize` for a `.len`; for a `local` that takes the
+/// call's type, its declaration with that type written.
+fn hint(arena: Allocator, tree: *const Ast, min: Min, most: u128, local: ?[]const u8) Allocator.Error![]const u8 {
     const call = tree.getNodeSource(min.call);
-    const wide: ?[]const u8 = if (min.declared) |declared| tree.getNodeSource(declared) else if (isLen(tree, min.operand)) "usize" else null;
+    const wide: ?[]const u8 = if (min.declared) |declared| holding(tree, declared, most) else if (isLen(tree, min.operand)) "usize" else null;
     if (local) |name| {
         if (wide) |type_name| {
             return arena.print("write the local's type, which widens the call's result before the arithmetic: `const {s}: {s} = {s};`", .{ name, type_name, call });
@@ -149,6 +150,15 @@ fn hint(arena: Allocator, tree: *const Ast, min: Min, local: ?[]const u8) Alloca
         return arena.print("widen it before the arithmetic, `@as({s}, {s})`, or give it a local declared `{s}`", .{ name, call, name });
     }
     return arena.print("widen it before the arithmetic, `@as(T, {s})` with `T` the type of `{s}`, or give it a local declared so", .{ call, tree.getNodeSource(min.operand) });
+}
+
+/// `declared`, an unsigned type, when it holds `most`, and otherwise the
+/// first of `u8`, `u16`, `u32` and `u64` that does: of a `u8`, the call is
+/// computed in a `u8` already when its bound is 128 or more.
+fn holding(tree: *const Ast, declared: Node.Index, most: u128) []const u8 {
+    const needed = 128 - @clz(most);
+    if (needed <= ints.unsignedBits(tree, declared) orelse 0) return tree.getNodeSource(declared);
+    return if (needed <= 8) "u8" else if (needed <= 16) "u16" else if (needed <= 32) "u32" else "u64";
 }
 
 /// The declaration `call` is the whole initializer of, through
@@ -259,8 +269,9 @@ const Min = struct {
             if (count == steps.len) return null;
             steps[count] = try m.step(z, parent, child) orelse return null;
             count += 1;
-            if (apply(steps[0..count], m.largest) > most) {
-                return .{ .node = parent, .from = first(steps[0..count], m.largest, most), .shifted = steps[count - 1].tag == .shl, .least = leastStep(steps[0..count]) };
+            const reached = apply(steps[0..count], m.largest);
+            if (reached > most) {
+                return .{ .node = parent, .most = reached, .from = first(steps[0..count], m.largest, most), .shifted = steps[count - 1].tag == .shl, .least = leastStep(steps[0..count]) };
             }
         }
         return null;
@@ -295,6 +306,8 @@ const Step = struct { tag: Node.Tag, k: u64, least: ?Node.Index = null };
 /// Where `Min.overflow` found the arithmetic past the type.
 const Past = struct {
     node: Node.Index,
+    /// What the arithmetic comes to at the most the call returns.
+    most: u128,
     /// The least value of the call from which it is past.
     from: u64,
     /// Whether the last step is a shift, which drops bits rather than
@@ -699,6 +712,31 @@ test "a bound of 2^63 or more, whose narrow type is all of 64 bits (#455)" {
         \\3:35 @min(w, 1 << 63) << 1 (u64 of 9223372036854775808, past from 9223372036854775808, shifted)
         \\
     );
+}
+
+test "the hint names a type that holds the arithmetic, the operand's own when it does (#507)" {
+    const code =
+        \\fn a(n: u8) u32 { return @min(n, 100) * 2; }
+        \\fn b(n: u8) u32 { return @min(n, 200) * 4; }
+        \\fn c(n: u4) u32 { return @min(n, 12) * 2; }
+        \\fn d(n: u16) u32 { return @min(n, 60_000) * 2; }
+        \\fn e(n: u32) u64 { return @min(n, 4_000_000_000) * 2; }
+        \\fn f(n: usize) usize { return @min(n, 200) * 4; }
+        \\fn g(n: u8) u32 { const most = @min(n, 200); return most + 100; }
+    ;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tree: Ast = try .parse(arena, code, .{});
+    var findings: std.ArrayList(Finding) = .empty;
+    try check(arena, try .init(arena, &tree), &findings);
+    const written = [_][]const u8{ "`@as(u8, @min(n, 100))`", "`@as(u16, @min(n, 200))`", "`@as(u8, @min(n, 12))`", "`@as(u32, @min(n, 60_000))`", "`@as(u64, @min(n, 4_000_000_000))`", "`@as(T, @min(n, 200))` with `T` the type of `n`", "`const most: u16 = @min(n, 200);`" };
+    try std.testing.expectEqual(written.len, findings.items.len);
+    for (written, findings.items) |hinted, finding| {
+        if (std.mem.find(u8, finding.hint, hinted) != null) continue;
+        std.debug.print("no {s} in: {s}\n", .{ hinted, finding.hint });
+        return error.TestExpectedEqual;
+    }
 }
 
 test "not past it: widened, room left, signed, a float, a typed or runtime operand, wrapping" {

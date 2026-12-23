@@ -159,7 +159,7 @@ const File = struct {
             if (rule) |r| if (isOf(finding, r)) continue;
             const at = report.location(source, finding.offset);
             var message: Io.Writer.Allocating = .init(arena);
-            try report.writeMessage(&message.writer, finding);
+            try report.appendMessage(&message, finding);
             std.debug.print("{s}: {s}:{d}:{d}: {t}: {s}\n", .{ file.name, what, at.line + 1, at.column + 1, finding.detail, message.written() });
             ok = false;
         }

@@ -80,7 +80,7 @@ fn reportsAsExpected(arena: Allocator, path: []const u8, source: [:0]const u8) !
     } else for (try findingsIn(arena, path, source, &tree)) |finding| {
         const loc = report.location(source, finding.offset);
         try out.writer.print(":{d}:{d}: error: ", .{ loc.line + 1, loc.column + 1 });
-        try report.writeMessage(&out.writer, finding);
+        try report.appendMessage(&out, finding);
         try out.writer.writeByte('\n');
     }
     if (std.mem.eql(u8, expected, out.written())) return true;
