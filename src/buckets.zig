@@ -347,6 +347,7 @@ test "not reported: an array hash map, a map of the file's, an assert, a test of
         \\fn other(m: *other_file.AutoHashMap(u8, u8), n: u32) void { if (m.capacity() < n) return; m.putAssumeCapacity(1, 1); }
         \\fn asserted(m: *std.AutoHashMapUnmanaged(u8, u8), gpa: std.mem.Allocator, n: u32) !void { try m.ensureTotalCapacity(gpa, n); std.debug.assert(m.capacity() >= n); m.putAssumeCapacity(1, 1); }
         \\fn empty(m: *std.AutoHashMapUnmanaged(u8, u8), gpa: std.mem.Allocator) !void { if (m.capacity() > 0) return; try m.ensureTotalCapacity(gpa, 4); m.putAssumeCapacity(1, 1); }
+        \\fn first(m: *std.AutoHashMapUnmanaged(u8, u8), gpa: std.mem.Allocator) !void { if (m.capacity() <= 0) try m.ensureTotalCapacity(gpa, 4); m.putAssumeCapacity(1, 1); }
         \\fn grows(m: *std.AutoHashMapUnmanaged(u8, u8), gpa: std.mem.Allocator, n: u32) !void { if (m.capacity() < n) try m.ensureTotalCapacity(gpa, n); try m.put(gpa, 1, 1); }
         \\const Two = struct {
         \\    a: std.AutoHashMapUnmanaged(u8, u8) = .empty,

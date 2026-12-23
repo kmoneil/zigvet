@@ -8,7 +8,8 @@
 //! This is the cheap half of the script: every guard's `-` lines are in
 //! the file it names, exactly once. That the edit still builds, and that
 //! a test fails with the guard gone, stay with the script, which runs the
-//! tests once for each guard.
+//! tests once for each guard. And that every rule has such a file, so a
+//! new one comes with its guards listed (#505).
 //!
 //! Run by `zig build test`, from the repository root. The script leaves
 //! the first test below out of its count by name, since that test fails
@@ -17,6 +18,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+
+const report = @import("report.zig");
 
 const guards_dir = "test/guards";
 
@@ -141,6 +144,25 @@ test "every guard's lines are in the file it names, once (#447)" {
         }
     }
     try std.testing.expectEqual(0, wrong);
+}
+
+test "every rule has a guards file, and a guard in it (#505)" {
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ok = true;
+    for (std.enums.values(report.Rule)) |rule| {
+        const path = try arena.print("{s}/{t}.txt", .{ guards_dir, rule });
+        const text = Io.Dir.cwd().readFileAllocOptions(io, path, arena, .limited(1 << 20), .of(u8), 0) catch |err| switch (err) {
+            error.FileNotFound => "",
+            else => |e| return e,
+        };
+        if ((try parse(arena, text)).len > 0) continue;
+        std.debug.print("{t} has no guards in {s}: list what keeps a report out, each with the edit that takes it away\n", .{ rule, path });
+        ok = false;
+    }
+    try std.testing.expect(ok);
 }
 
 test "a guards file is read as the script reads it" {

@@ -31,7 +31,7 @@ file src/buckets.zig
 
 == a number against a difference is one of items (#501)
 -            .add, .sub, .add_wrap, .sub_wrap => alone.* = false,
-+            .add, .sub, .add_wrap, .sub_wrap => {},
++            .add, .sub, .add_wrap, .sub_wrap => alone.* = true,
 
 == the same map
 -        if (call.map != capacity.map) continue;

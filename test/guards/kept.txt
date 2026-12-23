@@ -1,0 +1,160 @@
+# kept's guards: each what keeps a report out, and the edit that takes it
+# away. Run with scripts/guardcheck.sh; with any one of them gone, a test
+# must fail.
+file src/kept.zig
+
+== stored where the caller keeps it, not in a local
+-            if (!callersKeep(tree, r.types.parents, store.holder)) continue;
++            if (false and !callersKeep(tree, r.types.parents, store.holder)) continue;
+
+== a function that makes what it stores in
+-            if (try r.initializes(errdefer_node, store.holder)) continue;
++            if (false and r.initializes(errdefer_node, store.holder)) continue;
+
+== a store another defer undoes
+-            if (try r.undone(errdefer_node, store.node, name, holder, point)) continue;
++            if (false and try r.undone(errdefer_node, store.node, name, holder, point)) continue;
+
+== a store after the errdefer, not before it
+-        var nodes = r.types.naming(statements[at + 1 ..], name, .no_defers);
++        var nodes = r.types.naming(statements[at * 0 ..], name, .no_defers);
+
+== a field of a local, not of a parameter (#429)
+-            if (r.types.localInit(root) == null) continue;
++            if (false and r.types.localInit(root) == null) continue;
+
+== an optional the caller keeps
+-        if (!callersKeep(tree, r.types.parents, optional) or !try r.deinit_fields.has(r.arena, tree, optional)) return false;
++        if (!try r.deinit_fields.has(r.arena, tree, optional)) return false;
+
+== an optional a deinit names
+-        if (!callersKeep(tree, r.types.parents, optional) or !try r.deinit_fields.has(r.arena, tree, optional)) return false;
++        if (!callersKeep(tree, r.types.parents, optional)) return false;
+
+== an optional the function set
+-        if (!r.assigned(body, holder, armed)) return false;
++        if (false and !r.assigned(body, holder, armed)) return false;
+
+== an optional the errdefer sets back
+-        if (r.assigned(tree.nodeData(errdefer_node).node, holder, null)) return false;
++        if (false and r.assigned(tree.nodeData(errdefer_node).node, holder, null)) return false;
+
+== an optional of what the function makes
+-        if (try r.initializes(errdefer_node, optional)) return false;
++        if (false and r.initializes(errdefer_node, optional)) return false;
+
+== an optional another errdefer sets back
+-        if (try r.undone(errdefer_node, errdefer_node, "", holder, point)) return false;
++        if (false and try r.undone(errdefer_node, errdefer_node, "", holder, point)) return false;
+
+== an optional set before the errdefer, not after it
+-            if (before) |token| if (tree.nodeMainToken(n) >= token) continue;
++            if (before) |token| if (false and tree.nodeMainToken(n) >= token) continue;
+
+== a call that keeps what it is handed
+-            if (!keeping.has(tree.tokenSlice(method)) or r.keepsNothing(call.ast.fn_expr, receiver)) return null;
++            if ((false and !keeping.has(tree.tokenSlice(method))) or r.keepsNothing(call.ast.fn_expr, receiver)) return null;
+
+== a put of the file's own (#469)
+-        if (r.types.callee(method) != null) return true;
++        if (false and r.types.callee(method) != null) return true;
+
+== a map that copies what it is given (#469)
+-        return types.copies(r.tree.getNodeSource(written));
++        return false and types.copies(r.tree.getNodeSource(written));
+
+== an init, whose caller has nothing yet
+-            if (proto.name_token) |token| if (std.mem.startsWith(u8, tree.tokenSlice(token), "init")) return true;
++            if (proto.name_token) |token| if (false and std.mem.startsWith(u8, tree.tokenSlice(token), "init")) return true;
+
+== a function that writes the whole of it
+-        return written.value_ptr.contains(root);
+-    }
++        return root.len == 0;
++    }
+
+== the whole of that one, not of another
+-        return written.value_ptr.contains(root);
+-    }
++        return written.value_ptr.contains(root) or written.value_ptr.count() > 0;
++    }
+
+== what is freed given another value after the store (#86)
+-                if (name) |freed| if (renews(tree, statement, freed)) return null;
++                if (name) |freed| if (false and renews(tree, statement, freed)) return null;
+
+== a way that ends before anything fails
+-                if (paths.ends(r.types, statement)) return null;
++                if (false and paths.ends(r.types, statement)) return null;
+
+== what fails in the errdefer's block, not after it
+-            if (parent == block) return null;
++            if (false and parent == block) return null;
+
+== undone by a defer armed before what fails, not after
+-            if (tree.nodeMainToken(node) > tree.nodeMainToken(point)) break;
++            if (false and tree.nodeMainToken(node) > tree.nodeMainToken(point)) break;
+
+== undone by a defer that names what holds it
+-            if (std.mem.find(u8, tree.getNodeSource(node), holder) != null) return true;
++            if (false and std.mem.find(u8, tree.getNodeSource(node), holder) != null) return true;
+
+== undone by a call a defer after the store makes, not one before it
+-            if (tree.nodeMainToken(node) < tree.nodeMainToken(store)) continue;
++            if (false and tree.nodeMainToken(node) < tree.nodeMainToken(store)) continue;
+
+== undone by a call, not freed by it
+-                if (refill.releaseCall(tree, d) != null) continue;
++                if (false and refill.releaseCall(tree, d) != null) continue;
+
+== undone by a call handed what was stored
+-                for (call.ast.params) |param| if (syntax.isName(tree, param, name)) return true;
++                for (call.ast.params) |param| if (false and syntax.isName(tree, param, name)) return true;
+
+== a return of an error, not a plain one
+-            .@"return" => paths.returnsError(r.types, node) or r.returnedCall(node) != null,
++            .@"return" => true,
+
+== a return of the file's own function that can fail (#223)
+-        if (r.types.callee(call.ast.fn_expr)) |found| return if (types.canFail(tree, found[0])) call else null;
++        if (r.types.callee(call.ast.fn_expr)) |_| return call;
+
+== a return of a call known to allocate, not of any other (#223)
+-        return if (allocating.has(method)) call else null;
++        return if (allocating.has(method) or true) call else null;
+
+== the field that is freed, not another (#429)
+-    return tree.nodeTag(node) == .field_access and std.mem.eql(u8, tree.getNodeSource(node), freed.place);
++    return tree.nodeTag(node) == .field_access and freed.place.len > 0;
+
+== a local pointer to what the caller keeps, not a copy of it
+-        .identifier, .field_access, .unwrap_optional, .deref, .array_access => return if (pointer) n else null,
++        .identifier, .field_access, .unwrap_optional, .deref, .array_access => return if (pointer or true) n else null,
+
+== a parameter or a file's own variable, not another name
+-            .fn_decl => return isParam(tree, parent, name) or containerVar(tree, parents, parent, name),
++            .fn_decl => return isParam(tree, parent, name) or containerVar(tree, parents, parent, name) or true,
+
+== a test, which has no caller
+-            .test_decl => return false,
++            .test_decl => return true,
+
+== the local of that name, not another
+-            if (!std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token + 1), name)) continue;
++            if (false and !std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token + 1), name)) continue;
+
+== an if's own capture, not another name
+-                const full = tree.fullIf(parent).?;
+-                if (child == full.ast.then_expr and captures(tree, full.payload_token, name)) return callersKeep(tree, parents, full.ast.cond_expr);
++                const full = tree.fullIf(parent).?;
++                if (child == full.ast.then_expr and (captures(tree, full.payload_token, name) or true)) return callersKeep(tree, parents, full.ast.cond_expr);
+
+== a while's own capture, not another name
+-                const full = tree.fullWhile(parent).?;
+-                if (child == full.ast.then_expr and captures(tree, full.payload_token, name)) return callersKeep(tree, parents, full.ast.cond_expr);
++                const full = tree.fullWhile(parent).?;
++                if (child == full.ast.then_expr and (captures(tree, full.payload_token, name) or true)) return callersKeep(tree, parents, full.ast.cond_expr);
+
+== a file's own var, not a const
+-        return tree.tokenTag(tree.fullVarDecl(decl).?.ast.mut_token) == .keyword_var;
++        return tree.tokenTag(tree.fullVarDecl(decl).?.ast.mut_token) == .keyword_var or true;

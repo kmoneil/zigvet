@@ -302,6 +302,7 @@ test "not untested: an else, something said of it first, a var, a field, a loop'
         // When there is one, it is this: the turn before, a case's field,
         // a loop's capture, what a call returns.
         \\test "var" { var previous: ?u8 = null; previous = next(); if (previous) |p| try expect(p < 9); }
+        \\test "var, made" { var previous = first(); previous = next(); if (previous) |p| try expect(p < 9); }
         \\test "field" { const case = cases[0]; if (case.token) |want| try testing.expectEqualStrings(want, got); }
         \\test "loop" { for (cases) |case| { const want = case.want; if (want) |w| try expect(w == 1); } }
         \\test "capture" { for (held) |handle| if (handle) |h| try expect(h != 0); }

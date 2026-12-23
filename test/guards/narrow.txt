@@ -187,7 +187,7 @@ file src/narrow.zig
 
 == compared with a short array's length, it is bounded (#497)
 -                    break :compared if (ints.shortLen(t, len, max)) .{ .bounded = true } else .{ .offset = n.by };
-+                    break :compared .{ .offset = if (max == 0) null else n.by };
++                    break :compared .{ .offset = if (t.tree.nodeTag(len) == .root) null else n.by };
 
 == taken from a short array's length, it is no sign of a long slice (#497)
 -            .against_len => |len| if (ints.shortLen(t, len, max)) .{} else .{ .offset = n.by },

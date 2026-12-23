@@ -104,7 +104,7 @@ const Rule = struct {
                 if (syntax.assigns(tree, later, name)) return;
                 if (tree.nodeTag(later) != .@"errdefer") continue;
                 const release = r.releases(tree.nodeData(later).node, handover) orelse continue;
-                const point = r.failsAfter(statements[later_index + 1 ..], later, name) orelse return;
+                const point = r.failsAfter(statements[later_index + 1 ..], name) orelse return;
                 return r.findings.append(r.arena, .{
                     .offset = tree.tokenStart(tree.nodeMainToken(errdefer_node)),
                     .hint = try r.arena.print("scope this errdefer to the call that takes '{s}': `{s} {s} = blk: {{ errdefer ...; break :blk {s}; }};`", .{ name, handover.keyword, handover.made, handover.made_by }),
@@ -217,15 +217,14 @@ const Rule = struct {
         return false;
     }
 
-    /// The first thing in `statements`, which follow the errdefer
-    /// `armed_node` in its block, that makes the function fail. Null when
-    /// a statement leaves the block first, or assigns `name` anew.
-    fn failsAfter(r: *Rule, statements: []const Node.Index, armed_node: Node.Index, name: []const u8) ?Node.Index {
+    /// The first thing in `statements`, which follow the errdefer in
+    /// its block, that makes the function fail. Null when a statement
+    /// leaves the block first, or assigns `name` anew.
+    fn failsAfter(r: *Rule, statements: []const Node.Index, name: []const u8) ?Node.Index {
         const tree = r.tree;
-        const armed = tree.nodeMainToken(armed_node);
         for (statements) |statement| {
             if (syntax.assigns(tree, statement, name)) return null;
-            if (kept.failure(r.types, statement, armed)) |point| return point;
+            if (kept.failure(r.types, statement)) |point| return point;
             if (paths.ends(r.types, statement)) return null;
         }
         return null;
