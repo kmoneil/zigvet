@@ -146,7 +146,8 @@ check() {
 	saved=$file
 	text=${text%%"$old"*}$new$rest
 	printf '%s' "${text#"$nl"}" >"$root/$file"
-	(cd "$root" && zig build test) >"$tmp/out" 2>&1 || status=$?
+	# The fuzzer looks for crashes, not for what a guard holds back.
+	(cd "$root" && zig build test -Dfuzz=false) >"$tmp/out" 2>&1 || status=$?
 	restore
 	if [ "$status" = 0 ]; then
 		echo "$label: no test fails"

@@ -120,6 +120,24 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&trim.step);
     }
 
+    // src/fuzz.zig: runs zigvet's own code over the cases with their tokens
+    // edited, and over long functions made from them (#504). `zig build
+    // test` runs a fixed number, the same each time; `zig build fuzz --
+    // [SECONDS]` runs new ones for that long, with a build as fast as a
+    // release's.
+    const fuzzes = b.option(bool, "fuzz", "Whether `zig build test` runs the fuzzer's fixed inputs (default: true)") orelse true;
+    if (fuzzes) {
+        const fixed = b.addRunArtifact(fuzzer(b, target, optimize, options));
+        fixed.addArg("test");
+        fixed.setCwd(b.path("."));
+        fixed.has_side_effects = true;
+        test_step.dependOn(&fixed.step);
+    }
+    const fuzz = b.addRunArtifact(fuzzer(b, target, .safe, options));
+    fuzz.addPassthruArgs();
+    fuzz.setCwd(b.path("."));
+    b.step("fuzz", "Run zigvet over edited cases for a minute, or for `-- SECONDS`").dependOn(&fuzz.step);
+
     // `zig build release`: every release binary, ReleaseSafe so the checks
     // that make a crash a report rather than a wrong answer stay in, into
     // zig-out/release/. CI builds it on every change, so a release never
@@ -141,6 +159,12 @@ pub fn build(b: *std.Build) void {
         });
         release.dependOn(&install.step);
     }
+}
+
+fn fuzzer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, options: *std.Build.Step.Options) *std.Build.Step.Compile {
+    const module = zigvetModule(b, target, optimize, options);
+    module.root_source_file = b.path("src/fuzz.zig");
+    return b.addExecutable(.{ .name = "fuzz", .root_module = module });
 }
 
 fn zigvetModule(

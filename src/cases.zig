@@ -24,6 +24,7 @@ const Io = std.Io;
 
 const test_options = @import("test_options");
 const report = @import("report.zig");
+const survey = @import("survey.zig");
 const vet = @import("vet.zig");
 
 const cases_dir = "test/cases";
@@ -76,7 +77,7 @@ fn reportsAsExpected(arena: Allocator, path: []const u8, source: [:0]const u8) !
     if (tree.errors.len > 0) {
         // An empty path gives the case form, `:line:col: error: ...`.
         for (tree.errors) |parse_error| try report.writeParseError(&out.writer, "", tree.tokenLocation(0, parse_error.token), tree, parse_error);
-    } else for (try vet.findings(arena, &tree, .{})) |finding| {
+    } else for (try findingsIn(arena, path, source, &tree)) |finding| {
         const loc = report.location(source, finding.offset);
         try out.writer.print(":{d}:{d}: error: ", .{ loc.line + 1, loc.column + 1 });
         try report.writeMessage(&out.writer, finding);
@@ -94,6 +95,14 @@ fn reportsAsExpected(arena: Allocator, path: []const u8, source: [:0]const u8) !
     }
     std.debug.print("{s}: expected\n{s}found\n{s}\n", .{ path, expected, out.written() });
     return false;
+}
+
+/// What a run on the one file reports, with what it learns of the file for
+/// the rules that read across files (#504).
+fn findingsIn(arena: Allocator, path: []const u8, source: [:0]const u8, tree: *const Ast) ![]const report.Finding {
+    var facts: survey.Survey = try .read(std.testing.allocator, arena, &.{path}, &.{.{ .text = source }}, &.empty);
+    const found = try facts.resolver.check();
+    return vet.findings(arena, tree, facts.across(0, found[0]));
 }
 
 /// `source`, a case that ends with `// error` and its findings, ending with

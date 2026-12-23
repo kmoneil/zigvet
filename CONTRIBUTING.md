@@ -87,6 +87,29 @@ takes both ([#471](https://github.com/kmoneil/zigvet/issues/471),
 what the hint says in code of its own is headed `// hint, in other words`.
 A new rule needs a file there, and so does a hint that takes a new form.
 
+### Odd code, and long code
+
+zigvet reads code it did not write, and a crash on one file loses what was
+found in every other. `src/fuzz.zig`, which `zig build test` runs too, takes
+the cases apart: it deletes and repeats tokens, and swaps some for another
+case's, and checks what is left as a run would. Most of it still parses, or
+almost, which random bytes never do. It also writes the longest function of
+each case out over and over, and fails when four times the statements take
+more than twelve times as long: a rule that reads the function again for
+each statement does not end on a long file.
+
+What it runs in the tests is the same each time. `zig build fuzz` runs new
+inputs for a minute, and every function of the cases; after a change to a
+rule, `zig build fuzz -- 600` is ten minutes of it. An input that ends a run
+is named by its number, and `zig build fuzz -- input N` prints it and runs
+it again. Fix what it found with a test of its own in the rule's file: the
+inputs change when a case does. `-Dfuzz=false` leaves it out of `zig build
+test`, as `scripts/guardcheck.sh` does.
+
+To look up a name or what changes a place, ask `Types` in `src/types.zig`
+(`mentioning`, `naming`, `localConst`, `changes`), which reads the file for
+it once, not once for each statement asked about.
+
 ### When findings move
 
 When a change moves where findings point, or rewords them,
