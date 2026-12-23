@@ -84,6 +84,7 @@ const grow = @import("grow.zig");
 const refill = @import("refill.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 
 /// Appends a finding for every `return` of what a `defer` before it in its
@@ -114,7 +115,7 @@ fn checkReturns(arena: Allocator, t: types.Types, findings: *std.ArrayList(Findi
                 deferred = one[0];
             }
             const call, const operand = refill.releaseCall(tree, deferred) orelse continue;
-            if (!isPlace(tree, operand)) continue;
+            if (!syntax.isPlace(tree, operand)) continue;
             const name = tree.getNodeSource(operand);
             const nodes = t.withinEach(statements[at + 1 ..], .no_defers);
             // A `return` after `x` is given something else frees that, not
@@ -170,7 +171,7 @@ fn resetOf(tree: *const Ast, node: Node.Index) ?Node.Index {
     const call = tree.fullCall(&buffer, node) orelse return null;
     if (call.ast.params.len != 1 or tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
     const receiver, const method = tree.nodeData(call.ast.fn_expr).node_and_token;
-    if (!std.mem.eql(u8, tree.tokenSlice(method), "reset") or !isPlace(tree, receiver)) return null;
+    if (!std.mem.eql(u8, tree.tokenSlice(method), "reset") or !syntax.isPlace(tree, receiver)) return null;
     return receiver;
 }
 
@@ -315,7 +316,7 @@ const Resets = struct {
             const call = tree.fullCall(&buffer, @fromBackingInt(@intCast(i))) orelse continue;
             if (tree.nodeTag(call.ast.fn_expr) != .field_access) continue;
             const receiver, const method = tree.nodeData(call.ast.fn_expr).node_and_token;
-            if (method <= from or method >= to or !isPlaceNamed(tree, receiver, name)) continue;
+            if (method <= from or method >= to or !syntax.isName(tree, receiver, name)) continue;
             if (r.takesAllocator(call)) return true;
         }
         return false;
@@ -440,14 +441,9 @@ fn localViews(arena: Allocator, tree: *const Ast, local: []const u8, name: []con
         if (tree.nodeTag(node) != .assign or tree.nodeMainToken(node) > scope.at) continue;
         const target, const stored = tree.nodeData(node).node_and_node;
         if (tree.nodeTag(target) != .field_access) continue;
-        if (!isPlaceNamed(tree, tree.nodeData(target).node_and_token[0], local)) continue;
+        if (!syntax.isName(tree, tree.nodeData(target).node_and_token[0], local)) continue;
         try viewsOf(arena, tree, stored, name, scope, local, out);
     }
-}
-
-/// Whether `node` is the identifier `name`.
-fn isPlaceNamed(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
 }
 
 /// What ties `node`'s value to the memory `name` holds, when `node` is a
@@ -520,7 +516,7 @@ fn allocatedFrom(tree: *const Ast, value: Node.Index, self: []const u8) ?[]const
     const holder, const getter = tree.nodeData(get.ast.fn_expr).node_and_token;
     if (!std.mem.eql(u8, tree.tokenSlice(getter), "allocator") or tree.nodeTag(holder) != .field_access) return null;
     const root, const field = tree.nodeData(holder).node_and_token;
-    if (!isPlaceNamed(tree, root, self)) return null;
+    if (!syntax.isName(tree, root, self)) return null;
     return tree.tokenSlice(field);
 }
 
@@ -681,14 +677,7 @@ fn isView(tree: *const Ast, node: Node.Index, name: []const u8) bool {
 /// Whether `node` is `name` as written, `name` being a name or a field of
 /// one.
 fn isName(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    return isPlace(tree, node) and std.mem.eql(u8, tree.getNodeSource(node), name);
-}
-
-/// Whether `node` is a name or a field of one: `list`, `self.list`.
-fn isPlace(tree: *const Ast, node: Node.Index) bool {
-    var n = node;
-    while (tree.nodeTag(n) == .field_access) n = tree.nodeData(n).node_and_token[0];
-    return tree.nodeTag(n) == .identifier;
+    return syntax.isPlace(tree, node) and std.mem.eql(u8, tree.getNodeSource(node), name);
 }
 
 /// Whether an assignment to `target` changes `place`: the same, or one
@@ -712,11 +701,7 @@ fn expectFreed(source: [:0]const u8, expected: []const u8) !void {
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

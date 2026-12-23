@@ -56,7 +56,7 @@ file src/unrun.zig
 +        // A field, a `comptime` block, an extern function.
 
 == only `addTest` makes a test step
--        if (call.ast.params.len != 1 or !std.mem.eql(u8, lastName(tree, call.ast.fn_expr), "addTest")) continue;
+-        if (call.ast.params.len != 1 or !syntax.lastNameIs(tree, call.ast.fn_expr, "addTest")) continue;
 +        if (call.ast.params.len != 1) continue;
 
 == a script's test steps are read up to a number of them

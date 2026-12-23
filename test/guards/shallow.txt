@@ -22,8 +22,8 @@ file src/shallow.zig
 +        if (kept.failure(t, statement, tree.firstToken(statement) - 1)) |point| return .{ point, at };
 
 == a failure in a test ends the test
--            if (unlock.inTest(tree, t.parents, statement)) continue;
-+            if (false and unlock.inTest(tree, t.parents, statement)) continue;
+-            if (t.inTest(statement)) continue;
++            if (false and t.inTest(statement)) continue;
 
 == the hint moves up only a release that names the box
 -        if (!releases(tree, statement, box.name)) continue;

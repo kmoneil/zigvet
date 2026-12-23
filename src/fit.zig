@@ -560,12 +560,11 @@ const Bounds = struct {
     fn init(arena: Allocator, t: Types, scope: Node.Index) Allocator.Error!Bounds {
         const tree = t.tree;
         var bounds: Bounds = .{};
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try descendants(arena, tree, scope, &nodes);
-        for (nodes.items) |node| {
+        var nodes = t.within(scope, .everything);
+        while (nodes.next()) |node| {
             if (tree.fullVarDecl(node)) |decl| {
                 const value = decl.ast.init_node.unwrap() orelse continue;
-                if (isLiteral(tree, value) or cutDown(tree, value) or try holdsCall(arena, tree, value, &.{ "@floatFromInt", "@min", "@max", "clamp", "@mod", "@rem", "%" }))
+                if (isLiteral(tree, value) or cutDown(tree, value) or holdsCall(t, value, &.{ "@floatFromInt", "@min", "@max", "clamp", "@mod", "@rem", "%" }))
                     try least(arena, &bounds.short, tree.tokenSlice(decl.ast.mut_token + 1), tree.firstToken(node));
                 continue;
             }
@@ -867,14 +866,6 @@ pub const Placeholders = struct {
     }
 };
 
-/// Appends every node under `node`, not counting `node` itself.
-fn descendants(arena: Allocator, tree: *const Ast, node: Node.Index, out: *std.ArrayList(Node.Index)) Allocator.Error!void {
-    const start = out.items.len;
-    try children.append(arena, tree, node, out);
-    const end = out.items.len;
-    for (start..end) |i| try descendants(arena, tree, out.items[i], out);
-}
-
 /// Whether `node` is a number literal, negated or not.
 fn isLiteral(tree: *const Ast, node: Node.Index) bool {
     return switch (tree.nodeTag(node)) {
@@ -886,11 +877,9 @@ fn isLiteral(tree: *const Ast, node: Node.Index) bool {
 }
 
 /// Whether `node` holds, anywhere in it, a call to one of `names`.
-fn holdsCall(arena: Allocator, tree: *const Ast, node: Node.Index, names: []const []const u8) Allocator.Error!bool {
-    if (callsOneOf(tree, node, names)) return true;
-    var nodes: std.ArrayList(Node.Index) = .empty;
-    try descendants(arena, tree, node, &nodes);
-    for (nodes.items) |n| if (callsOneOf(tree, n, names)) return true;
+fn holdsCall(t: Types, node: Node.Index, names: []const []const u8) bool {
+    var nodes = t.within(node, .everything);
+    while (nodes.next()) |n| if (callsOneOf(t.tree, n, names)) return true;
     return false;
 }
 

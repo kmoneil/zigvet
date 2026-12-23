@@ -20,12 +20,12 @@ file src/race.zig
 +        if (false and depth > 0) continue;
 
 == Condition and Event count only in std's namespaces
--            return among(name, &lock_names) or (among(name, &std_names) and among(lastName(tree, lhs), &std_spaces));
-+            return among(name, &lock_names) or (among(name, &std_names) and lastName(tree, lhs).len >= 0);
+-            return among(name, &lock_names) or (among(name, &std_names) and among(syntax.lastName(tree, lhs) orelse "", &std_spaces));
++            return among(name, &lock_names) or (among(name, &std_names) and (syntax.lastName(tree, lhs) orelse "").len >= 0);
 
 == Value counts only as atomic.Value
--            return std.mem.eql(u8, tree.tokenSlice(name), "Value") and std.mem.eql(u8, lastName(tree, lhs), "atomic");
-+            return std.mem.eql(u8, tree.tokenSlice(name), "Value") and lastName(tree, lhs).len >= 0;
+-            return std.mem.eql(u8, tree.tokenSlice(name), "Value") and syntax.lastNameIs(tree, lhs, "atomic");
++            return std.mem.eql(u8, tree.tokenSlice(name), "Value") and (syntax.lastName(tree, lhs) orelse "").len >= 0;
 
 == a name is the nearest container's declaration of it
 -        if (types.memberDecl(t.tree, container, name)) |decl| return decl;

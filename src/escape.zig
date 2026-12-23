@@ -91,6 +91,7 @@ const ints = @import("ints.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const Sink = report.Sink;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const Types = types.Types;
 const elementOf = types.elementOf;
@@ -1783,7 +1784,7 @@ const Rule = struct {
         const name = tree.tokenSlice(name_token);
         // `Dir.walk(dir, gpa)` passes the directory the method form is
         // called on.
-        const through_dir = std.mem.eql(u8, lastName(tree, receiver) orelse "", "Dir");
+        const through_dir = std.mem.eql(u8, syntax.lastName(tree, receiver) orelse "", "Dir");
         if (through_dir and call.ast.params.len == 0) return null;
         const given = call.ast.params.len - @intFromBool(through_dir);
         if (std.mem.eql(u8, name, "walk") or std.mem.eql(u8, name, "walkSelectively")) return if (given == 1) true else null;
@@ -2235,7 +2236,7 @@ const Rule = struct {
         const allocator = if (std_allocating_methods.has(name)) receiver else allocator: {
             const f = std_allocating_fns.get(name) orelse return null;
             if (f.namespaces.len > 0) {
-                const namespace = lastName(tree, receiver) orelse return null;
+                const namespace = syntax.lastName(tree, receiver) orelse return null;
                 if (!isOneOf(namespace, f.namespaces)) return null;
             }
             if (f.argument >= call.ast.params.len) return null;
@@ -2757,28 +2758,19 @@ const AllocatingFn = struct {
 fn allocatorMade(tree: *const Ast, fn_expr: Node.Index, type_expr: Node.OptionalIndex) ?enum { buffer, arena } {
     const type_name = switch (tree.nodeTag(fn_expr)) {
         .enum_literal => if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(fn_expr)), "init"))
-            lastName(tree, type_expr.unwrap() orelse return null) orelse return null
+            syntax.lastName(tree, type_expr.unwrap() orelse return null) orelse return null
         else
             return null,
         .field_access => name: {
             const receiver, const field = tree.nodeData(fn_expr).node_and_token;
             if (!std.mem.eql(u8, tree.tokenSlice(field), "init")) return null;
-            break :name lastName(tree, receiver) orelse return null;
+            break :name syntax.lastName(tree, receiver) orelse return null;
         },
         else => return null,
     };
     if (std.mem.eql(u8, type_name, "FixedBufferAllocator") or std.mem.eql(u8, type_name, "BufferFirstAllocator")) return .buffer;
     if (std.mem.eql(u8, type_name, "ArenaAllocator")) return .arena;
     return null;
-}
-
-/// The last name of `std.heap.FixedBufferAllocator` or `fmt`.
-fn lastName(tree: *const Ast, node: Node.Index) ?[]const u8 {
-    return switch (tree.nodeTag(node)) {
-        .identifier => tree.tokenSlice(tree.nodeMainToken(node)),
-        .field_access => tree.tokenSlice(tree.nodeData(node).node_and_token[1]),
-        else => null,
-    };
 }
 
 /// `node` without the parentheses, `try` or `catch` around the call in it:
@@ -2797,10 +2789,10 @@ fn unwrappedCall(tree: *const Ast, node: Node.Index) Node.Index {
 /// `std.Io.Dir` walker (true) or iterator (false): `Walker` or
 /// `SelectiveWalker` by any path, or `Dir.Iterator`.
 fn lenderType(tree: *const Ast, type_expr: Node.Index) ?bool {
-    const name = lastName(tree, type_expr) orelse return null;
+    const name = syntax.lastName(tree, type_expr) orelse return null;
     if (std.mem.eql(u8, name, "Walker") or std.mem.eql(u8, name, "SelectiveWalker")) return true;
     if (!std.mem.eql(u8, name, "Iterator") or tree.nodeTag(type_expr) != .field_access) return null;
-    const namespace = lastName(tree, tree.nodeData(type_expr).node_and_token[0]) orelse return null;
+    const namespace = syntax.lastName(tree, tree.nodeData(type_expr).node_and_token[0]) orelse return null;
     return if (std.mem.eql(u8, namespace, "Dir")) false else null;
 }
 
@@ -3440,11 +3432,7 @@ fn escapesWalking(gpa: Allocator, source: [:0]const u8, walked: usize) ![]u8 {
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try checkWalking(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings, walked);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {
@@ -3742,11 +3730,7 @@ test "the storage hint names the comptime fix in a function with a comptime para
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     const expected = [_][]const u8{ hint_storage_comptime, hint_storage_comptime, hint_storage, hint_literal };
     try std.testing.expectEqual(expected.len, findings.items.len);
     for (expected, findings.items) |hint, finding| try std.testing.expectEqualStrings(hint, finding.hint);
@@ -4303,11 +4287,7 @@ test "an if capture's hint: by pointer when the if is on a place" {
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     const expected = [_][]const u8{
         "capture it by pointer, `|*g|`, to point into `said` rather than the if's own copy, if `said` outlives the use; else copy what it points at",
         hint_branch,
@@ -4330,11 +4310,7 @@ test "a loop capture's hint: by pointer when the loop walks memory that outlives
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     const expected = [_][]const u8{
         "capture it by pointer, `|*n|`, to point into what the loop walks rather than a copy made for one turn",
         hint_storage,

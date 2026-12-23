@@ -83,6 +83,7 @@ const expect = @import("expect.zig");
 const refill = @import("refill.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const torn = @import("torn.zig");
 const types = @import("types.zig");
 const unlock = @import("unlock.zig");
@@ -319,7 +320,7 @@ const Rule = struct {
         while (nodes.next()) |n| {
             if (tree.nodeTag(n) != .assign) continue;
             const lhs = tree.nodeData(n).node_and_node[0];
-            if (tree.nodeTag(lhs) == .deref and isName(tree, tree.nodeData(lhs).node, root)) return true;
+            if (tree.nodeTag(lhs) == .deref and syntax.isName(tree, tree.nodeData(lhs).node, root)) return true;
         }
         return false;
     }
@@ -379,7 +380,7 @@ const Rule = struct {
                 var buffer: [1]Node.Index = undefined;
                 const call = tree.fullCall(&buffer, d) orelse continue;
                 if (refill.releaseCall(tree, d) != null) continue;
-                for (call.ast.params) |param| if (isName(tree, param, name)) return true;
+                for (call.ast.params) |param| if (syntax.isName(tree, param, name)) return true;
             }
         }
         return false;
@@ -478,7 +479,7 @@ fn holds(tree: *const Ast, value: Node.Index, freed: Freed) bool {
 /// Whether `node` is the variable that is or holds what is freed (`copy`,
 /// `it`), or the freed field as written (`it.name`).
 fn names(tree: *const Ast, node: Node.Index, freed: Freed) bool {
-    if (isName(tree, node, freed.root)) return true;
+    if (syntax.isName(tree, node, freed.root)) return true;
     return tree.nodeTag(node) == .field_access and std.mem.eql(u8, tree.getNodeSource(node), freed.place);
 }
 
@@ -488,10 +489,6 @@ fn fieldRoot(tree: *const Ast, place: Node.Index) ?Node.Index {
     var n = place;
     while (tree.nodeTag(n) == .field_access) n = tree.nodeData(n).node_and_token[0];
     return if (tree.nodeTag(n) == .identifier) n else null;
-}
-
-fn isName(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
 }
 
 /// The variable `node` is reached from: `self` of `self.names.items`.
@@ -621,11 +618,7 @@ fn expectKept(source: [:0]const u8, expected: []const u8) !void {
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

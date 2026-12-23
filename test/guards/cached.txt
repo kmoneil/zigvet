@@ -129,8 +129,8 @@ file src/cached.zig
 +        .findProgram => {},
 
 == a run on the build, not on another receiver
--        .run, .runFallible, .runAllowFail => if (call.ast.params.len > 0 and isName(tree, receiver, b)) try seen.runs.append(arena, node),
-+        .run, .runFallible, .runAllowFail => if (call.ast.params.len > 0 and (true or isName(tree, receiver, b))) try seen.runs.append(arena, node),
+-        .run, .runFallible, .runAllowFail => if (call.ast.params.len > 0 and syntax.isName(tree, receiver, b)) try seen.runs.append(arena, node),
++        .run, .runFallible, .runAllowFail => if (call.ast.params.len > 0 and (true or syntax.isName(tree, receiver, b))) try seen.runs.append(arena, node),
 
 == a probed name resolved to the string its const is made from
 -    const known = try knownPath(arena, tree, seen.body, path, 0);
@@ -157,8 +157,8 @@ file src/cached.zig
 +    const asked = path.text;
 
 == a read of the environment is of the build's own map (#433)
--    return std.mem.eql(u8, tree.tokenSlice(field), "graph") and isName(tree, of, b);
-+    return std.mem.eql(u8, tree.tokenSlice(field), "graph") and (true or isName(tree, of, b));
+-    return std.mem.eql(u8, tree.tokenSlice(field), "graph") and syntax.isName(tree, of, b);
++    return std.mem.eql(u8, tree.tokenSlice(field), "graph") and (true or syntax.isName(tree, of, b));
 
 == a read of the environment is of the map named environ_map (#433)
 -    if (!std.mem.eql(u8, tree.tokenSlice(map), "environ_map") or tree.nodeTag(graph) != .field_access) return false;

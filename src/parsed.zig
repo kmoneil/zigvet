@@ -41,6 +41,7 @@ const expect = @import("expect.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const ints = @import("ints.zig");
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const Types = types.Types;
 const wrap = @import("wrap.zig");
@@ -81,7 +82,7 @@ fn unbounded(t: Types, node: Node.Index, side: Node.Index, other: Node.Index) ?P
     const value = parsedAt(t, ints.unparen(tree, side)) orelse return null;
     if (widerThan(t, other, value.bits)) return null;
     const local = value.local orelse return value;
-    const function = wrap.enclosingFn(tree, t.parents, node) orelse return null;
+    const function = t.enclosingFn(node) orelse return null;
     if (wrap.changedBetween(tree, t.parents, function, value.call, node, local, null)) return null;
     if (boundedBefore(tree, tree.tokenSlice(tree.nodeMainToken(local)), tree.lastToken(value.call), tree.firstToken(node))) return null;
     return value;
@@ -130,15 +131,9 @@ fn parsedAt(t: Types, operand: Node.Index) ?Parsed {
 /// sign: `text[0..4]`, with both bounds numbers.
 fn shortText(tree: *const Ast, text: Node.Index) bool {
     const slice = tree.fullSlice(ints.unparen(tree, text)) orelse return false;
-    const start = number(tree, slice.ast.start) orelse return false;
-    const end = number(tree, slice.ast.end.unwrap() orelse return false) orelse return false;
+    const start = syntax.number(tree, slice.ast.start) orelse return false;
+    const end = syntax.number(tree, slice.ast.end.unwrap() orelse return false) orelse return false;
     return end >= start and end - start < 19;
-}
-
-/// What the number literal `node` says, when it is one.
-fn number(tree: *const Ast, node: Node.Index) ?u64 {
-    if (tree.nodeTag(node) != .number_literal) return null;
-    return std.fmt.parseInt(u64, tree.tokenSlice(tree.nodeMainToken(node)), 0) catch null;
 }
 
 /// The bits of `type_expr` when it names a signed integer no narrower than

@@ -83,6 +83,33 @@ pub const Types = struct {
         return null;
     }
 
+    /// The function `node` is in; null in a `test` block.
+    pub fn enclosingFn(t: Types, node: Node.Index) ?Node.Index {
+        var up = t.parents[@backingInt(node)].unwrap();
+        while (up) |parent| : (up = t.parents[@backingInt(parent)].unwrap()) {
+            switch (t.tree.nodeTag(parent)) {
+                .fn_decl => return parent,
+                .test_decl => return null,
+                else => {},
+            }
+        }
+        return null;
+    }
+
+    /// Whether `node` is in a `test` block, where a failure ends the test,
+    /// and not in a function declared there.
+    pub fn inTest(t: Types, node: Node.Index) bool {
+        var up = t.parents[@backingInt(node)].unwrap();
+        while (up) |parent| : (up = t.parents[@backingInt(parent)].unwrap()) {
+            switch (t.tree.nodeTag(parent)) {
+                .test_decl => return true,
+                .fn_decl => return false,
+                else => {},
+            }
+        }
+        return false;
+    }
+
     /// The member `name` of `container`, of `kind`: the first so named, as
     /// `memberDecl`, `memberFn` and a field's scan find it.
     pub fn member(t: Types, container: Node.Index, kind: Kind, name: []const u8) ?Node.Index {
@@ -365,6 +392,13 @@ pub const Types = struct {
             if (t.member(container, .variable, name)) |decl| return decl;
         }
         return null;
+    }
+
+    /// What the name `use` is declared as in a container around it: `X` of
+    /// `const Name = X;`.
+    pub fn declaredValue(t: Types, use: Node.Index) ?Node.Index {
+        const decl = t.declaredVariable(use, t.tree.tokenSlice(t.tree.nodeMainToken(use))) orelse return null;
+        return t.tree.fullVarDecl(decl).?.ast.init_node.unwrap();
     }
 
     /// The type `type_expr` stands for, when it is a name the file gives a

@@ -12,8 +12,8 @@ file src/twice.zig
 +            if (statements.len == 0) continue;
 
 == an errdefer's in a test block, where a failure ends the test
--        if (!plain and inTest(tree, parents, defer_node)) continue;
-+        if (false and !plain and inTest(tree, parents, defer_node)) continue;
+-        if (!plain and t.inTest(defer_node)) continue;
++        if (false and !plain and t.inTest(defer_node)) continue;
 
 == a release safe to run twice
 -        if (try safeTwice(arena, t, call.ast.fn_expr, elsewhere)) continue;

@@ -24,8 +24,8 @@ file src/nameless.zig
 +        .enum_literal, .field_access, .identifier => {},
 
 == an else prong is named only beside a `_` prong
--            for (tree.fullSwitchCase(other).?.ast.values) |v| if (isName(tree, v, "_")) return true;
-+            for (tree.fullSwitchCase(other).?.ast.values) |v| if (true or isName(tree, v, "_")) return true;
+-            for (tree.fullSwitchCase(other).?.ast.values) |v| if (syntax.isName(tree, v, "_")) return true;
++            for (tree.fullSwitchCase(other).?.ast.values) |v| if (true or syntax.isName(tree, v, "_")) return true;
 
 == a use under comptime
 -                .@"comptime" => return true,

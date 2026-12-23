@@ -21,7 +21,7 @@ src/freed.zig	isView	24	27	38	3	3	3
 src/grow.zig	Rule.insertsOnlyToLeave	20	19	29	1	1	1
 src/grow.zig	Rule.reached	18	27	30	3	2	2
 src/grow.zig	jumpTarget	14	26	19	3	3	3
-src/hoard.zig	Rule.once	16	28	26	3	2	2
+src/hoard.zig	Rule.once	16	28	25	3	2	2
 src/hoard.zig	Rule.unchecked	17	23	24	3	3	3
 src/kept.zig	Rule.failsAfter	12	29	23	4	4	4
 src/kept.zig	Rule.undone	13	26	17	4	5	5

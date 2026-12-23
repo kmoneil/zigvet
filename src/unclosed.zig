@@ -52,6 +52,7 @@ const Allocator = std.mem.Allocator;
 const expect = @import("expect.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 
 /// Appends a finding for every file or directory opened into a local and
@@ -193,7 +194,7 @@ fn settled(arena: Allocator, t: types.Types, rest: types.Within, name: []const u
         const local = followed.items[next];
         var nodes = rest;
         while (nodes.next()) |node| {
-            if (!isNamed(tree, node, local.name)) continue;
+            if (!syntax.isName(tree, node, local.name)) continue;
             switch (use(tree, t.parents, node, local.kind)) {
                 .lets_go => {},
                 .closed, .handed => return true,
@@ -241,7 +242,7 @@ fn stepUp(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.Inde
         },
         .assign => {
             const target, const value = tree.nodeData(parent).node_and_node;
-            return .{ .ends = if (value == node and isNamed(tree, target, "_")) .lets_go else .handed };
+            return .{ .ends = if (value == node and syntax.isName(tree, target, "_")) .lets_go else .handed };
         },
         .equal_equal, .bang_equal => .{ .ends = .lets_go },
         else => .{ .ends = .handed },
@@ -283,10 +284,6 @@ fn isOneOf(name: []const u8, list: []const []const u8) bool {
     return false;
 }
 
-fn isNamed(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
-}
-
 /// Whether `statement` runs once a turn of a loop in its function.
 fn inLoop(tree: *const Ast, parents: []const Node.OptionalIndex, statement: Node.Index) bool {
     var up = parents[@backingInt(statement)].unwrap();
@@ -312,11 +309,7 @@ fn expectUnclosed(source: [:0]const u8, expected: []const u8) !void {
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

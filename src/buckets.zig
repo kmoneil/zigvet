@@ -115,7 +115,7 @@ fn stdHashMap(t: types.Types, type_expr: Node.Index, depth: u8) bool {
     const tree = t.tree;
     if (depth > 4) return false;
     switch (tree.nodeTag(type_expr)) {
-        .identifier => return stdHashMap(t, declared(t, type_expr) orelse return false, depth + 1),
+        .identifier => return stdHashMap(t, t.declaredValue(type_expr) orelse return false, depth + 1),
         else => {},
     }
     var buffer: [1]Node.Index = undefined;
@@ -145,24 +145,11 @@ fn fromStd(t: types.Types, path: Node.Index, depth: u8) ?[]const u8 {
             return "";
         },
         .identifier => {
-            if (declared(t, path)) |init| return fromStd(t, init, depth + 1);
+            if (t.declaredValue(path)) |init| return fromStd(t, init, depth + 1);
             return if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(path)), "std")) "" else null;
         },
         else => return null,
     }
-}
-
-/// The value of the constant `name` names, declared in a container around
-/// it.
-fn declared(t: types.Types, name: Node.Index) ?Node.Index {
-    const tree = t.tree;
-    const text = tree.tokenSlice(tree.nodeMainToken(name));
-    var around = t.enclosingContainer(name);
-    while (around) |container| : (around = t.enclosingContainer(container)) {
-        const decl = types.memberDecl(tree, container, text) orelse continue;
-        return tree.fullVarDecl(decl).?.ast.init_node.unwrap();
-    }
-    return null;
 }
 
 /// Whether `capacity`, a call, is compared with something other than `0`,

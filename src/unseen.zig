@@ -52,6 +52,7 @@ const Allocator = std.mem.Allocator;
 const expect = @import("expect.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const Types = types.Types;
 
@@ -118,7 +119,7 @@ fn checked(t: Types, node: Node.Index) bool {
             var buffer: [1]Node.Index = undefined;
             const call = tree.fullCall(&buffer, parent).?;
             if (call.ast.fn_expr == child) return false;
-            const name = calleeName(tree, call.ast.fn_expr) orelse return false;
+            const name = syntax.lastName(tree, call.ast.fn_expr) orelse return false;
             return std.mem.eql(u8, name, "assert") or std.mem.startsWith(u8, name, "expect");
         },
         else => return false,
@@ -134,15 +135,6 @@ fn compileError(tree: *const Ast, node: Node.Index) bool {
     return switch (tree.nodeTag(first)) {
         .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(first)), "@compileError"),
         else => false,
-    };
-}
-
-/// The name a call's `fn_expr` ends in: `assert` of `std.debug.assert`.
-fn calleeName(tree: *const Ast, fn_expr: Node.Index) ?[]const u8 {
-    return switch (tree.nodeTag(fn_expr)) {
-        .identifier => tree.tokenSlice(tree.nodeMainToken(fn_expr)),
-        .field_access => tree.tokenSlice(tree.nodeData(fn_expr).node_and_token[1]),
-        else => null,
     };
 }
 
@@ -241,11 +233,7 @@ fn expectUnseen(source: [:0]const u8, expected: []const u8) !void {
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |f| {

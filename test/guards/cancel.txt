@@ -16,8 +16,8 @@ file src/cancel.zig
 +                if (false and std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "Canceled")) return false;
 
 == a name the file does not declare is a set from elsewhere (#271)
--        .identifier => return withoutCanceled(t, declaredValue(t, set) orelse return false, depth + 1),
-+        .identifier => return withoutCanceled(t, declaredValue(t, set) orelse return true, depth + 1),
+-        .identifier => return withoutCanceled(t, t.declaredValue(set) orelse return false, depth + 1),
++        .identifier => return withoutCanceled(t, t.declaredValue(set) orelse return true, depth + 1),
 
 == of the sets from outside the file, std's Allocator.Error alone is known (#425)
 -        .field_access => return namesStd(t, set, &.{ "std", "mem", "Allocator", "Error" }, 0),
@@ -70,7 +70,7 @@ file src/cancel.zig
 +            if (true) {
 
 == a switch on the error caught, not on something else
--    if (!isName(tree, full.ast.condition, capture orelse return null)) return null;
+-    if (!syntax.isName(tree, full.ast.condition, capture orelse return null)) return null;
 +    if (capture == null) return null;
 
 == the else prong, where an error no prong names goes
@@ -122,8 +122,8 @@ file src/cancel.zig
 +        if (false and try r.holdsWait(body, true)) return false;
 
 == a wait by name, not any Io call (#287)
--            if (isWait(calleeName(tree, callee) orelse "")) return true;
-+            if (true or isWait(calleeName(tree, callee) orelse "")) return true;
+-            if (isWait(syntax.lastName(tree, callee) orelse "")) return true;
++            if (true or isWait(syntax.lastName(tree, callee) orelse "")) return true;
 
 == a while with no else (#287)
 -            return loop.ast.cond_expr == call and loop.ast.else_expr == .none and try r.endsBody(body, use);
@@ -161,8 +161,8 @@ file src/cancel.zig
 +            if (try r.rearmsThrough(handler)) continue;
 
 == a wait only, where no task is seen to run the loop (#427)
--            if (!isWait(calleeName(tree, callee) orelse "")) continue;
-+            if (false and !isWait(calleeName(tree, callee) orelse "")) continue;
+-            if (!isWait(syntax.lastName(tree, callee) orelse "")) continue;
++            if (false and !isWait(syntax.lastName(tree, callee) orelse "")) continue;
 
 == in a loop of the function (#427)
 -            .fn_decl => return if (looping) parent else null,
@@ -186,7 +186,7 @@ file src/cancel.zig
 +        if (!drops(tree, node)) return;
 
 == a Client only std's: a name's path ends at std (#304)
--            if (path.len == 1 and isName(tree, node, "std")) return true;
+-            if (path.len == 1 and syntax.isName(tree, node, "std")) return true;
 +            if (path.len == 1) return true;
 
 == a looped callee's catch {} in a loop of its own is walk's, reported once (#305)

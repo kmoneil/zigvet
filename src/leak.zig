@@ -88,6 +88,7 @@ const kept = @import("kept.zig");
 const refill = @import("refill.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const unlock = @import("unlock.zig");
 
@@ -107,7 +108,7 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
             rule.paired = made.release;
             const release = try rule.released(statements, at, name) orelse continue;
             const point = try rule.leakedAt(statements[at + 1 .. release.at + 1], name, made.empty, release) orelse continue;
-            if (unlock.inTest(tree, t.parents, statement)) continue;
+            if (t.inTest(statement)) continue;
             const release_source = tree.getNodeSource(release.call);
             try findings.append(arena, .{
                 .offset = tree.tokenStart(tree.firstToken(point)),
@@ -188,7 +189,7 @@ fn making(tree: *const Ast, init: Node.Index) ?Made {
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, node) orelse return null;
     if (madeInArena(tree, call)) return null;
-    const callee = calleeName(tree, call.ast.fn_expr) orelse return if (fallible) .{ .empty = false } else null;
+    const callee = syntax.lastName(tree, call.ast.fn_expr) orelse return if (fallible) .{ .empty = false } else null;
     // `ArenaAllocator.init(gpa)`: an `init` that cannot fail has made
     // nothing it could fail to make.
     if (!fallible) return if (std.mem.eql(u8, callee, "init")) .{ .empty = true } else null;
@@ -334,9 +335,9 @@ const Rule = struct {
         while (nodes.next()) |node| {
             if (tree.nodeTag(node) != .@"try") continue;
             var buffer: [1]Node.Index = undefined;
-            const call = tree.fullCall(&buffer, stripped(tree, tree.nodeData(node).node)) orelse continue;
+            const call = tree.fullCall(&buffer, syntax.stripped(tree, tree.nodeData(node).node)) orelse continue;
             for (call.ast.params) |param| {
-                if (tree.nodeTag(param) == .address_of and isName(tree, tree.nodeData(param).node, name)) return true;
+                if (tree.nodeTag(param) == .address_of and syntax.isName(tree, tree.nodeData(param).node, name)) return true;
             }
         }
         return false;
@@ -353,7 +354,7 @@ const Rule = struct {
             .@"catch" => node = tree.nodeData(node).node_and_node[0],
             .assign => {
                 const lhs, const rhs = tree.nodeData(node).node_and_node;
-                if (!isName(tree, lhs, "_")) return null;
+                if (!syntax.isName(tree, lhs, "_")) return null;
                 node = rhs;
             },
             else => break,
@@ -414,19 +415,19 @@ const Rule = struct {
         const tree = r.tree;
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, node) orelse return false;
-        const callee = calleeName(tree, call.ast.fn_expr) orelse return false;
+        const callee = syntax.lastName(tree, call.ast.fn_expr) orelse return false;
         const word = releaseWord(callee) orelse return false;
         if (r.paired) |paired| if (!std.mem.eql(u8, callee, paired)) return false;
         if (intoArena(tree, call)) return false;
         // `a.free(x)`, `a.destroy(x)`, `a.rawFree(x, ...)` and `x.deinit()`.
-        if (refill.releaseCall(tree, node)) |found| return isName(tree, stripped(tree, found[1]), name);
+        if (refill.releaseCall(tree, node)) |found| return syntax.isName(tree, syntax.stripped(tree, found[1]), name);
         if (tree.nodeTag(call.ast.fn_expr) == .field_access) {
             const receiver = tree.nodeData(call.ast.fn_expr).node_and_token[0];
-            if (word == .whole and isName(tree, stripped(tree, receiver), name)) return true;
+            if (word == .whole and syntax.isName(tree, syntax.stripped(tree, receiver), name)) return true;
             if (!try r.isNamespace(receiver)) return false;
         }
         const params = if (call.ast.params.len > 1) call.ast.params[1..] else call.ast.params;
-        for (params) |param| if (isName(tree, stripped(tree, param), name)) return true;
+        for (params) |param| if (syntax.isName(tree, syntax.stripped(tree, param), name)) return true;
         return false;
     }
 
@@ -543,30 +544,6 @@ fn isDeferred(tree: *const Ast, statement: Node.Index) bool {
     };
 }
 
-/// The name a call's function is written with: `prepare` of `prepare(gpa)`
-/// or `finalize` of `stmt.finalize()`.
-fn calleeName(tree: *const Ast, fn_expr: Node.Index) ?[]const u8 {
-    return switch (tree.nodeTag(fn_expr)) {
-        .identifier => tree.tokenSlice(tree.nodeMainToken(fn_expr)),
-        .field_access => tree.tokenSlice(tree.nodeData(fn_expr).node_and_token[1]),
-        else => null,
-    };
-}
-
-/// `node` through `&`, `.*` and parentheses.
-fn stripped(tree: *const Ast, node: Node.Index) Node.Index {
-    var n = node;
-    while (true) switch (tree.nodeTag(n)) {
-        .address_of, .deref => n = tree.nodeData(n).node,
-        .grouped_expression => n = tree.nodeData(n).node_and_token[0],
-        else => return n,
-    };
-}
-
-fn isName(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
-}
-
 /// Whether a release word is all of `name` (`finalize`) or one word of it,
 /// split at `_` and where a capital follows a small letter
 /// (`sqlite3_finalize`, `destroyWindow`): not `closest` or `freeze`.
@@ -591,7 +568,7 @@ fn releaseWord(name: []const u8) ?Word {
 fn intoArena(tree: *const Ast, call: Ast.full.Call) bool {
     for (call.ast.params) |param| if (namesArena(tree, param)) return true;
     if (tree.nodeTag(call.ast.fn_expr) != .field_access) return false;
-    const callee = calleeName(tree, call.ast.fn_expr).?;
+    const callee = syntax.lastName(tree, call.ast.fn_expr).?;
     if (!std.mem.eql(u8, callee, "free") and !std.mem.eql(u8, callee, "destroy") and !std.mem.eql(u8, callee, "rawFree")) return false;
     return namesArena(tree, tree.nodeData(call.ast.fn_expr).node_and_token[0]);
 }
@@ -602,7 +579,7 @@ fn intoArena(tree: *const Ast, call: Ast.full.Call) bool {
 fn madeInArena(tree: *const Ast, call: Ast.full.Call) bool {
     for (call.ast.params) |param| if (namesArena(tree, param)) return true;
     if (tree.nodeTag(call.ast.fn_expr) != .field_access) return false;
-    const callee = calleeName(tree, call.ast.fn_expr).?;
+    const callee = syntax.lastName(tree, call.ast.fn_expr).?;
     if (pairedRelease(callee) == null) return false;
     return namesArena(tree, tree.nodeData(call.ast.fn_expr).node_and_token[0]);
 }
@@ -630,7 +607,7 @@ fn stores(t: types.Types, statement: Node.Index, name: []const u8) bool {
         if (tree.nodeTag(node) != .assign) continue;
         const lhs, const rhs = tree.nodeData(node).node_and_node;
         const root = kept.rootOf(tree, lhs) orelse continue;
-        if (!isName(tree, root, name) and !isName(tree, root, "_") and t.mentions(rhs, name)) return true;
+        if (!syntax.isName(tree, root, name) and !syntax.isName(tree, root, "_") and t.mentions(rhs, name)) return true;
     }
     return false;
 }
@@ -665,7 +642,7 @@ fn storedIn(t: types.Types, statements: []const Node.Index, name: []const u8) bo
             if (tree.nodeTag(node) != .assign) continue;
             const lhs, const rhs = tree.nodeData(node).node_and_node;
             const root = kept.rootOf(tree, lhs) orelse continue;
-            if (!isName(tree, root, name) and !isName(tree, root, "_") and isWhole(tree, rhs, name)) return true;
+            if (!syntax.isName(tree, root, name) and !syntax.isName(tree, root, "_") and isWhole(tree, rhs, name)) return true;
         }
     }
     return false;
@@ -674,8 +651,8 @@ fn storedIn(t: types.Types, statements: []const Node.Index, name: []const u8) bo
 /// Whether `node` is the local `name` itself, through `&` and parentheses,
 /// or a struct or array literal that holds it as a field or an element.
 fn isWhole(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    const n = stripped(tree, node);
-    if (isName(tree, n, name)) return true;
+    const n = syntax.stripped(tree, node);
+    if (syntax.isName(tree, n, name)) return true;
     var buffer: [2]Node.Index = undefined;
     if (tree.fullStructInit(&buffer, n)) |init| {
         for (init.ast.fields) |field| if (isWhole(tree, field, name)) return true;
@@ -692,7 +669,7 @@ fn isWhole(tree: *const Ast, node: Node.Index, name: []const u8) bool {
 fn setsField(tree: *const Ast, statement: Node.Index, name: []const u8) bool {
     if (tree.nodeTag(statement) != .assign) return false;
     const lhs, const rhs = tree.nodeData(statement).node_and_node;
-    if (tree.nodeTag(lhs) != .field_access or !isName(tree, tree.nodeData(lhs).node_and_token[0], name)) return false;
+    if (tree.nodeTag(lhs) != .field_access or !syntax.isName(tree, tree.nodeData(lhs).node_and_token[0], name)) return false;
     for (tree.firstToken(rhs)..tree.lastToken(rhs) + 1) |token| {
         switch (tree.tokenTag(@intCast(token))) {
             .l_paren, .keyword_try => return false,
@@ -725,7 +702,7 @@ fn isEmptyTest(tree: *const Ast, cond: Node.Index, name: []const u8) bool {
 fn isLen(tree: *const Ast, node: Node.Index, name: []const u8) bool {
     if (tree.nodeTag(node) != .field_access) return false;
     const holder, const field = tree.nodeData(node).node_and_token;
-    return std.mem.eql(u8, tree.tokenSlice(field), "len") and isName(tree, holder, name);
+    return std.mem.eql(u8, tree.tokenSlice(field), "len") and syntax.isName(tree, holder, name);
 }
 
 fn isZero(tree: *const Ast, node: Node.Index) bool {
@@ -740,7 +717,7 @@ fn assigns(t: types.Types, statements: []const Node.Index, name: []const u8) boo
     while (naming.next()) |k| {
         var nodes = t.within(statements[k], .no_defers);
         while (nodes.next()) |node| {
-            if (tree.nodeTag(node) == .assign and isName(tree, tree.nodeData(node).node_and_node[0], name)) return true;
+            if (tree.nodeTag(node) == .assign and syntax.isName(tree, tree.nodeData(node).node_and_node[0], name)) return true;
         }
     }
     return false;
@@ -774,11 +751,7 @@ fn expectLeaks(source: [:0]const u8, expected: []const u8) !void {
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

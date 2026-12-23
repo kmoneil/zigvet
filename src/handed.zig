@@ -45,6 +45,7 @@ const kept = @import("kept.zig");
 const refill = @import("refill.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 
 /// Appends a finding for every errdefer still armed after a call has
@@ -127,7 +128,7 @@ const Rule = struct {
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, value) orelse return null;
         const argument = for (call.ast.params, 0..) |param, i| {
-            if (isName(tree, param, name)) break i;
+            if (syntax.isName(tree, param, name)) break i;
         } else return null;
         const fn_decl, const offset = r.types.callee(call.ast.fn_expr) orelse return null;
         const param = paramName(tree, fn_decl, argument + offset) orelse return null;
@@ -151,13 +152,13 @@ const Rule = struct {
             var buffer: [2]Node.Index = undefined;
             if (tree.fullStructInit(&buffer, node)) |init| {
                 for (init.ast.fields) |field| {
-                    if (isName(tree, field, param)) try fields.append(r.arena, tree.tokenSlice(tree.firstToken(field) - 2));
+                    if (syntax.isName(tree, field, param)) try fields.append(r.arena, tree.tokenSlice(tree.firstToken(field) - 2));
                 }
                 continue;
             }
             if (tree.nodeTag(node) != .assign) continue;
             const lhs, const rhs = tree.nodeData(node).node_and_node;
-            if (tree.nodeTag(lhs) != .field_access or !isName(tree, rhs, param)) continue;
+            if (tree.nodeTag(lhs) != .field_access or !syntax.isName(tree, rhs, param)) continue;
             try fields.append(r.arena, tree.tokenSlice(tree.nodeData(lhs).node_and_token[1]));
         }
         return fields.items;
@@ -175,10 +176,10 @@ const Rule = struct {
             const call = tree.fullCall(&call_buffer, statement) orelse continue;
             const fn_decl, const offset = r.types.callee(call.ast.fn_expr) orelse continue;
             // What was made, as the receiver or an argument.
-            const index = if (offset == 1 and isName(tree, tree.nodeData(call.ast.fn_expr).node_and_token[0], handover.made))
+            const index = if (offset == 1 and syntax.isName(tree, tree.nodeData(call.ast.fn_expr).node_and_token[0], handover.made))
                 0
             else for (call.ast.params, 0..) |param, i| {
-                if (isName(tree, param, handover.made)) break i + offset;
+                if (syntax.isName(tree, param, handover.made)) break i + offset;
             } else continue;
             const param = paramName(tree, fn_decl, index) orelse continue;
             if (r.freesField(fn_decl, param, handover.fields)) return tree.getNodeSource(call.ast.fn_expr);
@@ -195,7 +196,7 @@ const Rule = struct {
             _, const operand = refill.releaseCall(tree, node) orelse continue;
             if (tree.nodeTag(operand) != .field_access) continue;
             const lhs, const field = tree.nodeData(operand).node_and_token;
-            if (!isName(tree, lhs, param)) continue;
+            if (!syntax.isName(tree, lhs, param)) continue;
             for (fields) |stored| if (std.mem.eql(u8, tree.tokenSlice(field), stored)) return true;
         }
         return false;
@@ -221,7 +222,7 @@ const Rule = struct {
 
 /// Whether `statement` assigns `name` anew.
 fn assigns(tree: *const Ast, statement: Node.Index, name: []const u8) bool {
-    return tree.nodeTag(statement) == .assign and isName(tree, tree.nodeData(statement).node_and_node[0], name);
+    return tree.nodeTag(statement) == .assign and syntax.isName(tree, tree.nodeData(statement).node_and_node[0], name);
 }
 
 /// The name of `fn_decl`'s parameter at `index`.
@@ -234,10 +235,6 @@ fn paramName(tree: *const Ast, fn_decl: Node.Index, index: usize) ?[]const u8 {
         if (i == index) return tree.tokenSlice(param.name_token orelse return null);
     }
     return null;
-}
-
-fn isName(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
 }
 
 /// Runs the rule over `source` and compares one line per finding,

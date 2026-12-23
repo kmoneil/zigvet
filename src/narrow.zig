@@ -176,7 +176,7 @@ const Rule = struct {
             const narrow = narrowType(t, x) orelse continue;
             if (narrow.bits >= 32) continue;
             if (known(t, x)) continue;
-            const function = enclosingFn(tree, t.parents, candidate) orelse continue;
+            const function = t.enclosingFn(candidate) orelse continue;
             const top, const constant = chain(tree, t.parents, candidate, k);
             const into, const target = try widened(r, c, site, function, top, x, narrow) orelse continue;
             try r.findings.append(r.arena, .{
@@ -314,8 +314,8 @@ fn constantNumber(t: Types, value: Node.Index) bool {
 fn comptimeParameter(t: Types, use: Node.Index) ?bool {
     const tree = t.tree;
     const name = tree.tokenSlice(tree.nodeMainToken(use));
-    var function = enclosingFn(tree, t.parents, use);
-    while (function) |fn_decl| : (function = enclosingFn(tree, t.parents, fn_decl)) {
+    var function = t.enclosingFn(use);
+    while (function) |fn_decl| : (function = t.enclosingFn(fn_decl)) {
         var buffer: [1]Node.Index = undefined;
         const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
         var params = proto.iterate(tree);
@@ -379,7 +379,7 @@ fn placed(t: Types, init: Node.Index, depth: u8) ?Node.Index {
     if (depth > 4) return null;
     const parent = t.parents[@backingInt(init)].unwrap() orelse return null;
     switch (tree.nodeTag(parent)) {
-        .@"return" => return types.returned(tree, enclosingFn(tree, t.parents, parent) orelse return null),
+        .@"return" => return types.returned(tree, t.enclosingFn(parent) orelse return null),
         .simple_var_decl, .local_var_decl, .global_var_decl => return tree.fullVarDecl(parent).?.ast.type_node.unwrap(),
         .assign => {
             const place, const value = tree.nodeData(parent).node_and_node;
@@ -1185,14 +1185,6 @@ fn widthOf(tree: *const Ast, type_expr: Node.Index) ?u16 {
     return null;
 }
 
-fn enclosingFn(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.Index) ?Node.Index {
-    var up = parents[@backingInt(node)].unwrap();
-    while (up) |parent| : (up = parents[@backingInt(parent)].unwrap()) {
-        if (tree.nodeTag(parent) == .fn_decl) return parent;
-    }
-    return null;
-}
-
 /// Runs the rule over `source` and compares one line per finding,
 /// `line:col expression (operand type, overflows at n)`, in source order.
 fn expectNarrows(source: [:0]const u8, expected: []const u8) !void {
@@ -1204,11 +1196,7 @@ fn expectNarrows(source: [:0]const u8, expected: []const u8) !void {
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings, null);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {
@@ -1347,11 +1335,7 @@ fn expectNarrowsAcross(sources: []const [2][:0]const u8, expected: []const u8) !
     for (sources, trees, 0..) |file, *tree, f| {
         var findings: std.ArrayList(Finding) = .empty;
         try check(arena, try .init(arena, tree), &findings, .{ .params = declared, .fields = structs, .resolver = &resolver, .file = f });
-        std.mem.sort(Finding, findings.items, {}, struct {
-            fn before(_: void, a: Finding, b: Finding) bool {
-                return a.offset < b.offset;
-            }
-        }.before);
+        std.mem.sort(Finding, findings.items, {}, Finding.before);
         for (findings.items) |finding| {
             const loc = report.location(file[1], finding.offset);
             const n = finding.detail.narrow;

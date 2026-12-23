@@ -20,9 +20,9 @@ file src/remainder.zig
 +    if (params.len != 2) return null;
 
 == the same dividend in the division and the subtraction
--    if (!wrap.sameTokens(tree, ints.unparen(tree, params[0]), a)) return null;
-+    if (false and !wrap.sameTokens(tree, ints.unparen(tree, params[0]), a)) return null;
+-    if (!syntax.sameTokens(tree, ints.unparen(tree, params[0]), a)) return null;
++    if (false and !syntax.sameTokens(tree, ints.unparen(tree, params[0]), a)) return null;
 
 == the same divisor in the division and the product
--    if (!wrap.sameTokens(tree, ints.unparen(tree, params[1]), ints.unparen(tree, d))) return null;
-+    if (false and !wrap.sameTokens(tree, ints.unparen(tree, params[1]), ints.unparen(tree, d))) return null;
+-    if (!syntax.sameTokens(tree, ints.unparen(tree, params[1]), ints.unparen(tree, d))) return null;
++    if (false and !syntax.sameTokens(tree, ints.unparen(tree, params[1]), ints.unparen(tree, d))) return null;

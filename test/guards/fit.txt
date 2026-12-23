@@ -29,8 +29,8 @@ file src/fit.zig
 +                it.literal += if (escaped) 2 else 1;
 
 == a local made with a remainder is bounded
--                if (isLiteral(tree, value) or cutDown(tree, value) or try holdsCall(arena, tree, value, &.{ "@floatFromInt", "@min", "@max", "clamp", "@mod", "@rem", "%" }))
-+                if (isLiteral(tree, value) or cutDown(tree, value) or try holdsCall(arena, tree, value, &.{ "@floatFromInt", "@min", "@max", "clamp" }))
+-                if (isLiteral(tree, value) or cutDown(tree, value) or holdsCall(t, value, &.{ "@floatFromInt", "@min", "@max", "clamp", "@mod", "@rem", "%" }))
++                if (isLiteral(tree, value) or cutDown(tree, value) or holdsCall(t, value, &.{ "@floatFromInt", "@min", "@max", "clamp" }))
 
 == a local cut down by a mask or a shift (#485)
 -        .bit_and, .shr => return true,

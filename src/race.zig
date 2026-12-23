@@ -46,6 +46,7 @@ const Allocator = std.mem.Allocator;
 const expect = @import("expect.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const Types = types.Types;
 
@@ -133,7 +134,7 @@ fn optionalVars(arena: Allocator, tree: *const Ast) Allocator.Error![]const Node
 fn anyRead(tree: *const Ast, candidates: []const Node.Index) bool {
     for (0..tree.nodes.len) |i| {
         const read = readOf(tree, @fromBackingInt(@intCast(i))) orelse continue;
-        const name = lastName(tree, ungrouped(tree, read.operand));
+        const name = syntax.lastName(tree, ungrouped(tree, read.operand)) orelse "";
         for (candidates) |decl| {
             if (std.mem.eql(u8, name, tree.tokenSlice(tree.fullVarDecl(decl).?.ast.mut_token + 1))) return true;
         }
@@ -148,8 +149,8 @@ fn readOf(tree: *const Ast, node: Node.Index) ?Read {
     switch (tree.nodeTag(node)) {
         .equal_equal, .bang_equal => {
             const lhs, const rhs = tree.nodeData(node).node_and_node;
-            if (isNull(tree, rhs)) return .{ .operand = lhs };
-            if (isNull(tree, lhs)) return .{ .operand = rhs };
+            if (syntax.isNull(tree, rhs)) return .{ .operand = lhs };
+            if (syntax.isNull(tree, lhs)) return .{ .operand = rhs };
             return null;
         },
         .if_simple, .@"if" => {
@@ -168,10 +169,6 @@ fn captured(tree: *const Ast, keyword: []const u8, cond: Node.Index, payload_tok
     const capture = payload_token orelse return null;
     if (tree.tokenTag(capture) == .asterisk) return null;
     return .{ .operand = cond, .capture = capture, .keyword = keyword };
-}
-
-fn isNull(tree: *const Ast, node: Node.Index) bool {
-    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "null");
 }
 
 /// `decl` as a `Global`, when its payload is a struct or union the file
@@ -224,7 +221,7 @@ fn isSync(t: Types, type_expr: Node.Index, depth: u8) bool {
         .field_access => {
             const lhs, const name_token = tree.nodeData(type_expr).node_and_token;
             const name = tree.tokenSlice(name_token);
-            return among(name, &lock_names) or (among(name, &std_names) and among(lastName(tree, lhs), &std_spaces));
+            return among(name, &lock_names) or (among(name, &std_names) and among(syntax.lastName(tree, lhs) orelse "", &std_spaces));
         },
         .call_one, .call_one_comma, .call, .call_comma => {
             var buffer: [1]Node.Index = undefined;
@@ -246,7 +243,7 @@ fn isValue(t: Types, fn_expr: Node.Index, depth: u8) bool {
     switch (tree.nodeTag(fn_expr)) {
         .field_access => {
             const lhs, const name = tree.nodeData(fn_expr).node_and_token;
-            return std.mem.eql(u8, tree.tokenSlice(name), "Value") and std.mem.eql(u8, lastName(tree, lhs), "atomic");
+            return std.mem.eql(u8, tree.tokenSlice(name), "Value") and syntax.lastNameIs(tree, lhs, "atomic");
         },
         .identifier => return isValue(t, aliasOf(t, fn_expr) orelse return false, depth + 1),
         else => return false,
@@ -259,15 +256,6 @@ fn aliasOf(t: Types, use: Node.Index) ?Node.Index {
     const tree = t.tree;
     const decl = declared(t, use, tree.tokenSlice(tree.nodeMainToken(use))) orelse return null;
     return tree.fullVarDecl(decl).?.ast.init_node.unwrap();
-}
-
-/// The last name of `node`: `Io` of `std.Io`, `Thread` of `Thread`.
-fn lastName(tree: *const Ast, node: Node.Index) []const u8 {
-    return switch (tree.nodeTag(node)) {
-        .identifier => tree.tokenSlice(tree.nodeMainToken(node)),
-        .field_access => tree.tokenSlice(tree.nodeData(node).node_and_token[1]),
-        else => "",
-    };
 }
 
 fn ungrouped(tree: *const Ast, node: Node.Index) Node.Index {

@@ -16,8 +16,8 @@ file src/gone.zig
 +        if (false and (!allocatorLike(tree, receiver) or allocatorLike(tree, place))) return null;
 
 == a function that starts with self.* = undefined fills it in after
--        if (!last or tree.nodeTag(lhs) != .deref or !isName(tree, rhs, "undefined")) return null;
-+        if ((false and !last) or tree.nodeTag(lhs) != .deref or !isName(tree, rhs, "undefined")) return null;
+-        if (!last or tree.nodeTag(lhs) != .deref or !syntax.isName(tree, rhs, "undefined")) return null;
++        if ((false and !last) or tree.nodeTag(lhs) != .deref or !syntax.isName(tree, rhs, "undefined")) return null;
 
 == a slice keeps its length and pointer in the local
 -            return same(tree, lhs, place) and !std.mem.eql(u8, name, "len") and !std.mem.eql(u8, name, "ptr");

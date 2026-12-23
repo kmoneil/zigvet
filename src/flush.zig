@@ -56,6 +56,7 @@ const children = @import("children.zig");
 const expect = @import("expect.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const unlock = @import("unlock.zig");
 
@@ -522,7 +523,7 @@ fn use(tree: *const Ast, node: Node.Index, name: []const u8, aliases: []const []
         const method = tree.tokenSlice(method_token);
         // `fw.flush()`, a `File.Writer`'s own, and `fw.end()`, which
         // flushes and sets the file's length.
-        if (isNamed(tree, receiver, name)) {
+        if (syntax.isName(tree, receiver, name)) {
             return if (std.mem.eql(u8, method, "flush") or std.mem.eql(u8, method, "end")) .flush else .none;
         }
         if (!isInterface(tree, receiver, name, aliases)) return .none;
@@ -531,7 +532,7 @@ fn use(tree: *const Ast, node: Node.Index, name: []const u8, aliases: []const []
     switch (tree.nodeTag(node)) {
         .@"return" => {
             const value = tree.nodeData(node).opt_node.unwrap() orelse return .none;
-            if (isHandle(tree, value, name, aliases) or isNamed(tree, value, name)) return .handed;
+            if (isHandle(tree, value, name, aliases) or syntax.isName(tree, value, name)) return .handed;
         },
         .assign => if (isHandle(tree, tree.nodeData(node).node_and_node[1], name, aliases)) return .handed,
         else => {},
@@ -548,9 +549,9 @@ fn use(tree: *const Ast, node: Node.Index, name: []const u8, aliases: []const []
 fn isInterface(tree: *const Ast, node: Node.Index, name: []const u8, aliases: []const []const u8) bool {
     if (tree.nodeTag(node) == .field_access) {
         const of, const field = tree.nodeData(node).node_and_token;
-        return std.mem.eql(u8, tree.tokenSlice(field), "interface") and isNamed(tree, of, name);
+        return std.mem.eql(u8, tree.tokenSlice(field), "interface") and syntax.isName(tree, of, name);
     }
-    for (aliases) |alias| if (isNamed(tree, node, alias)) return true;
+    for (aliases) |alias| if (syntax.isName(tree, node, alias)) return true;
     return false;
 }
 
@@ -559,14 +560,10 @@ fn isInterface(tree: *const Ast, node: Node.Index, name: []const u8, aliases: []
 fn isHandle(tree: *const Ast, node: Node.Index, name: []const u8, aliases: []const []const u8) bool {
     if (tree.nodeTag(node) == .address_of) {
         const operand = tree.nodeData(node).node;
-        return isNamed(tree, operand, name) or isInterface(tree, operand, name, &.{});
+        return syntax.isName(tree, operand, name) or isInterface(tree, operand, name, &.{});
     }
-    for (aliases) |alias| if (isNamed(tree, node, alias)) return true;
+    for (aliases) |alias| if (syntax.isName(tree, node, alias)) return true;
     return false;
-}
-
-fn isNamed(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
 }
 
 /// Runs the rule over `source` and compares one line per finding,
@@ -580,11 +577,7 @@ fn expectFlush(source: [:0]const u8, expected: []const u8) !void {
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

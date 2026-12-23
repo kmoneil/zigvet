@@ -48,7 +48,7 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
             const wiping = if (deferred) tree.nodeData(statement).node else statement;
             const name = wiped(tree, wiping) orelse continue;
             if (!heldByValue(t, statements[0..at], name)) continue;
-            if (inTest(tree, t.parents, block)) continue;
+            if (t.inTest(block)) continue;
             if (deferred) {
                 // A defer declared before it runs after it, and may read it.
                 if (names(tree, statements[0..at], name, true)) continue;
@@ -102,19 +102,6 @@ fn isZero(tree: *const Ast, node: Node.Index) bool {
     };
 }
 
-/// Whether `node` is in a `test` block.
-fn inTest(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node.Index) bool {
-    var up = parents[@backingInt(node)].unwrap();
-    while (up) |parent| : (up = parents[@backingInt(parent)].unwrap()) {
-        switch (tree.nodeTag(parent)) {
-            .test_decl => return true,
-            .fn_decl => return false,
-            else => {},
-        }
-    }
-    return false;
-}
-
 /// Whether `name` is a `var` local declared among `statements`, held by
 /// value: an array, made with an initializer, or of a struct the file
 /// declares.
@@ -162,11 +149,7 @@ fn expectWipe(source: [:0]const u8, expected: []const u8) !void {
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {

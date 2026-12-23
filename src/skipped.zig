@@ -236,7 +236,7 @@ fn named(t: Types, node: Node.Index, depth: u8) Named {
     if (depth > 4) return .other;
     const n = ints.unparen(tree, node);
     switch (tree.nodeTag(n)) {
-        .identifier => return named(t, declaredAs(t, n) orelse return .other, depth + 1),
+        .identifier => return named(t, t.declaredValue(n) orelse return .other, depth + 1),
         .field_access => {
             const object, const field = tree.nodeData(n).node_and_token;
             return member(named(t, object, depth), tree.tokenSlice(field));
@@ -266,20 +266,6 @@ fn member(of: Named, field: []const u8) Named {
         if (of == entry[0] and std.mem.eql(u8, field, entry[1])) return entry[2];
     }
     return .other;
-}
-
-/// The initializer of the declaration the name `use` is, a member of a
-/// container around it. A namespace or a function can only be held by a
-/// `const`, so a `var` is never one of them.
-fn declaredAs(t: Types, use: Node.Index) ?Node.Index {
-    const tree = t.tree;
-    const name = tree.tokenSlice(tree.nodeMainToken(use));
-    var around = t.enclosingContainer(use);
-    while (around) |container| : (around = t.enclosingContainer(container)) {
-        const decl = types.memberDecl(tree, container, name) orelse continue;
-        return tree.fullVarDecl(decl).?.ast.init_node.unwrap();
-    }
-    return null;
 }
 
 /// Runs the rule over `source` and compares one line per finding,

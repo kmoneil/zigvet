@@ -56,6 +56,7 @@ const Allocator = std.mem.Allocator;
 const expect = @import("expect.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 
 /// Appends a finding for every optional given an undefined payload of a
@@ -141,11 +142,11 @@ fn undefinedGiven(tree: *const Ast, node: Node.Index, value: Node.Index) ?Given 
 
 /// Whether `n` is `undefined`, or an `if` with an arm that is.
 fn isUndefined(tree: *const Ast, n: Node.Index) bool {
-    if (isName(tree, n, "undefined")) return true;
+    if (syntax.isName(tree, n, "undefined")) return true;
     const full = tree.fullIf(n) orelse return false;
-    if (isName(tree, ungrouped(tree, full.ast.then_expr), "undefined")) return true;
+    if (syntax.isName(tree, ungrouped(tree, full.ast.then_expr), "undefined")) return true;
     const otherwise = full.ast.else_expr.unwrap() orelse return false;
-    return isName(tree, ungrouped(tree, otherwise), "undefined");
+    return syntax.isName(tree, ungrouped(tree, otherwise), "undefined");
 }
 
 /// `n` through parentheses.
@@ -164,7 +165,7 @@ fn undefinedAs(tree: *const Ast, n: Node.Index) ?Node.Index {
     if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(n)), "@as")) return null;
     var buffer: [2]Node.Index = undefined;
     const params = tree.builtinCallParams(&buffer, n).?;
-    if (params.len != 2 or !isName(tree, params[1], "undefined")) return null;
+    if (params.len != 2 or !syntax.isName(tree, params[1], "undefined")) return null;
     return params[0];
 }
 
@@ -191,9 +192,9 @@ fn holdsNull(t: types.Types, type_expr: Node.Index, depth: u8) ?Kind {
             return if (std.mem.eql(u8, tree.tokenSlice(field), "child")) .generic else null;
         },
         .identifier => {
-            if (isName(tree, type_expr, "anyerror")) return .written;
+            if (syntax.isName(tree, type_expr, "anyerror")) return .written;
             if (t.localInit(type_expr)) |init| return holdsNull(t, init, depth + 1);
-            if (declared(t, type_expr)) |init| return holdsNull(t, init, depth + 1);
+            if (t.declaredValue(type_expr)) |init| return holdsNull(t, init, depth + 1);
             return if (typeParameter(t, type_expr)) .generic else null;
         },
         else => {
@@ -202,19 +203,6 @@ fn holdsNull(t: types.Types, type_expr: Node.Index, depth: u8) ?Kind {
             return .written;
         },
     }
-}
-
-/// The value of the constant `name` names, declared in a container around
-/// it.
-fn declared(t: types.Types, name: Node.Index) ?Node.Index {
-    const tree = t.tree;
-    const text = tree.tokenSlice(tree.nodeMainToken(name));
-    var around = t.enclosingContainer(name);
-    while (around) |container| : (around = t.enclosingContainer(container)) {
-        const decl = types.memberDecl(tree, container, text) orelse continue;
-        return tree.fullVarDecl(decl).?.ast.init_node.unwrap();
-    }
-    return null;
 }
 
 /// Whether `name`, the type of an `@as`, is a parameter of a function
@@ -342,8 +330,8 @@ fn useOf(tree: *const Ast, node: Node.Index) ?struct { operand: Node.Index, by: 
 /// What `node`, `==` or `!=`, compares with `null`.
 fn comparedWithNull(tree: *const Ast, node: Node.Index) ?Node.Index {
     const lhs, const rhs = tree.nodeData(node).node_and_node;
-    if (isName(tree, rhs, "null")) return lhs;
-    if (isName(tree, lhs, "null")) return rhs;
+    if (syntax.isName(tree, rhs, "null")) return lhs;
+    if (syntax.isName(tree, lhs, "null")) return rhs;
     return null;
 }
 
@@ -373,11 +361,6 @@ fn sameTokens(tree: *const Ast, at: Ast.TokenIndex, first: Ast.TokenIndex, last:
         if (!std.mem.eql(u8, tree.tokenSlice(x), tree.tokenSlice(y))) return false;
     }
     return true;
-}
-
-/// Whether `node` is the identifier `name`.
-fn isName(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name);
 }
 
 /// The byte just past `token`.

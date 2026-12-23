@@ -87,6 +87,7 @@ const children = @import("children.zig");
 const expect = @import("expect.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
+const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const unrun = @import("unrun.zig");
 
@@ -267,14 +268,13 @@ const Rule = struct {
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, node) orelse return null;
         if (!isFuzz(tree, call.ast.fn_expr) or call.ast.params.len < 2) return null;
-        const fn_decl = r.enclosingFn(node) orelse return null;
+        const fn_decl = r.types.enclosingFn(node) orelse return null;
         if (r.types.parents[@backingInt(fn_decl)].unwrap() != .root) return null;
         const target_fn = r.targetOf(call.ast.params[1]) orelse return null;
         var proto_buffer: [1]Node.Index = undefined;
         const proto = tree.fullFnProto(&proto_buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try descendants(r.arena, tree, tree.nodeData(target_fn).node_and_node[1], &nodes);
-        const called = for (nodes.items) |n| {
+        var nodes = r.types.within(tree.nodeData(target_fn).node_and_node[1], .everything);
+        const called = while (nodes.next()) |n| {
             var inner_buffer: [1]Node.Index = undefined;
             const inner = tree.fullCall(&inner_buffer, n) orelse continue;
             if (paramIndex(tree, proto, inner.ast.fn_expr)) |at| break at;
@@ -284,19 +284,6 @@ const Rule = struct {
             .target = called,
             .context = paramIndex(tree, proto, call.ast.params[0]),
         };
-    }
-
-    /// The function `node` is in, unless a `test` block holds it first.
-    fn enclosingFn(r: *const Rule, node: Node.Index) ?Node.Index {
-        var up = r.types.parents[@backingInt(node)].unwrap();
-        while (up) |parent| : (up = r.types.parents[@backingInt(parent)].unwrap()) {
-            switch (r.tree.nodeTag(parent)) {
-                .fn_decl => return parent,
-                .test_decl => return null,
-                else => {},
-            }
-        }
-        return null;
     }
 
     /// Reports the calls in `fn_decl`, a fuzz target given `context`, that
@@ -340,16 +327,16 @@ const Rule = struct {
     /// own functions that gives back all it takes with it is no taker.
     fn takersOf(r: *const Rule, fn_decl: Node.Index, ctx: Context, follow: bool) Allocator.Error![]const Taker {
         const tree = r.tree;
-        var nodes: std.ArrayList(Node.Index) = .empty;
-        try descendants(r.arena, tree, tree.nodeData(fn_decl).node_and_node[1], &nodes);
+        const body = r.types.within(tree.nodeData(fn_decl).node_and_node[1], .everything);
         var takers: std.ArrayList(Taker) = .empty;
-        for (nodes.items) |node| {
+        var nodes = body;
+        while (nodes.next()) |node| {
             var call_buffer: [1]Node.Index = undefined;
             const call = tree.fullCall(&call_buffer, node) orelse continue;
             const from = r.takesFrom(call, ctx) orelse continue;
             if (follow and try r.helperGivesBack(call, from)) continue;
             const holder = r.holderOf(node, call, from);
-            const kept = if (holder) |h| !r.givenBack(nodes.items, h) else true;
+            const kept = if (holder) |h| !r.givenBack(body, h) else true;
             try takers.append(r.arena, .{ .call = node, .from = from, .kept = kept and !try r.once(node, fn_decl) });
         }
         return takers.items;
@@ -400,7 +387,7 @@ const Rule = struct {
             .field_access => {
                 const receiver, const field = tree.nodeData(node).node_and_token;
                 const name = tree.tokenSlice(field);
-                if (oneOf(name, &unchecked_names)) return std.mem.eql(u8, lastName(tree, receiver), "heap");
+                if (oneOf(name, &unchecked_names)) return syntax.lastNameIs(tree, receiver, "heap");
                 // `ctx.gpa`, with the fuzz call's context writing `.gpa`.
                 const ctx_name = ctx.name orelse return false;
                 if (tree.nodeTag(receiver) != .identifier or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(receiver)), ctx_name)) return false;
@@ -466,9 +453,10 @@ const Rule = struct {
 
     /// Whether a call among `nodes`, outside an `errdefer`, gives back what
     /// `holder` holds: frees, destroys, deinits, resets or clears it.
-    fn givenBack(r: *const Rule, nodes: []const Node.Index, holder: []const u8) bool {
+    fn givenBack(r: *const Rule, body: types.Within, holder: []const u8) bool {
         const tree = r.tree;
-        for (nodes) |node| {
+        var nodes = body;
+        while (nodes.next()) |node| {
             var buffer: [1]Node.Index = undefined;
             const call = tree.fullCall(&buffer, node) orelse continue;
             if (tree.nodeTag(call.ast.fn_expr) != .field_access) continue;
@@ -506,17 +494,16 @@ const Rule = struct {
                     if (tag != .equal_equal and tag != .bang_equal) continue;
                     const lhs, const rhs = tree.nodeData(full.ast.cond_expr).node_and_node;
                     // `g == null` or `null == g`.
-                    const g = if (isNull(tree, rhs)) lhs else if (isNull(tree, lhs)) rhs else continue;
+                    const g = if (syntax.isNull(tree, rhs)) lhs else if (syntax.isNull(tree, lhs)) rhs else continue;
                     // For `g != null`, the fill is in the `else`.
                     break :fill .{ g, if (tag == .equal_equal) full.ast.then_expr else full.ast.else_expr.unwrap() orelse continue };
                 },
                 else => continue,
             };
             if (child != branch or !r.global(empty)) continue;
-            var nodes: std.ArrayList(Node.Index) = .empty;
-            try descendants(r.arena, tree, branch, &nodes);
+            var nodes = r.types.within(branch, .everything);
             const name = tree.getNodeSource(empty);
-            for (nodes.items) |n| {
+            while (nodes.next()) |n| {
                 if (tree.nodeTag(n) == .assign and std.mem.eql(u8, tree.getNodeSource(tree.nodeData(n).node_and_node[0]), name)) return true;
             }
         }
@@ -574,38 +561,16 @@ fn paramIndex(tree: *const Ast, proto: Ast.full.FnProto, node: Node.Index) ?usiz
     return null;
 }
 
-/// Whether `node` is `null`, which the parser reads as a name.
-fn isNull(tree: *const Ast, node: Node.Index) bool {
-    return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "null");
-}
-
 /// Whether `fn_expr` names `std.testing.fuzz` or `testing.fuzz`.
 fn isFuzz(tree: *const Ast, fn_expr: Node.Index) bool {
     if (tree.nodeTag(fn_expr) != .field_access) return false;
     const receiver, const field = tree.nodeData(fn_expr).node_and_token;
-    return std.mem.eql(u8, tree.tokenSlice(field), "fuzz") and std.mem.eql(u8, lastName(tree, receiver), "testing");
-}
-
-/// The last name of `node`: `heap` of `std.heap`, `x` of `x`.
-fn lastName(tree: *const Ast, node: Node.Index) []const u8 {
-    return switch (tree.nodeTag(node)) {
-        .identifier => tree.tokenSlice(tree.nodeMainToken(node)),
-        .field_access => tree.tokenSlice(tree.nodeData(node).node_and_token[1]),
-        else => "",
-    };
+    return std.mem.eql(u8, tree.tokenSlice(field), "fuzz") and syntax.lastNameIs(tree, receiver, "testing");
 }
 
 fn oneOf(name: []const u8, names: []const []const u8) bool {
     for (names) |n| if (std.mem.eql(u8, name, n)) return true;
     return false;
-}
-
-/// Appends every node under `node`, not counting `node` itself.
-fn descendants(arena: Allocator, tree: *const Ast, node: Node.Index, out: *std.ArrayList(Node.Index)) Allocator.Error!void {
-    const start = out.items.len;
-    try children.append(arena, tree, node, out);
-    const end = out.items.len;
-    for (start..end) |i| try descendants(arena, tree, out.items[i], out);
 }
 
 /// Runs the rule over `source` and compares one line per finding,
@@ -619,11 +584,7 @@ fn expectHoard(source: [:0]const u8, expected: []const u8) !void {
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
     try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings, null);
-    std.mem.sort(Finding, findings.items, {}, struct {
-        fn before(_: void, a: Finding, b: Finding) bool {
-            return a.offset < b.offset;
-        }
-    }.before);
+    std.mem.sort(Finding, findings.items, {}, Finding.before);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     for (findings.items) |finding| {
@@ -752,6 +713,8 @@ test "given back, checked by the runner, or not a fuzz target: not reported" {
         \\var later: ?[]u8 = null;
         \\fn nullFirst(_: void, _: *std.testing.Smith) anyerror!void { if (null == first) { first = try std.heap.page_allocator.dupe(u8, "x"); } }
         \\fn notNull(_: void, _: *std.testing.Smith) anyerror!void { if (later != null) {} else { later = try std.heap.page_allocator.dupe(u8, "z"); } }
+        \\var bare: ?[]u8 = null;
+        \\fn noBlock(_: void, _: *std.testing.Smith) anyerror!void { if (bare == null) bare = try std.heap.page_allocator.dupe(u8, "x"); }
         \\fn validate(gpa: std.mem.Allocator, s: []const u8) !void { const copy = try gpa.dupe(u8, s); gpa.free(copy); }
         \\fn scratch(_: void, _: *std.testing.Smith) anyerror!void { try validate(std.heap.page_allocator, "x"); }
         \\const Box = struct { fn check(b: *Box, gpa: std.mem.Allocator) !void { _ = b; const c = try gpa.alloc(u8, 1); defer gpa.free(c); } };
@@ -764,6 +727,7 @@ test "given back, checked by the runner, or not a fuzz target: not reported" {
         \\    try std.testing.fuzz({}, checked, .{});
         \\    try std.testing.fuzz({}, freed, .{});
         \\    try std.testing.fuzz({}, destroyed, .{});
+        \\    try std.testing.fuzz({}, noBlock, .{});
         \\    try std.testing.fuzz({}, listed, .{});
         \\    try std.testing.fuzz({}, cleared, .{});
         \\    try std.testing.fuzz({}, arena, .{});
