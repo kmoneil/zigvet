@@ -64,8 +64,9 @@ errdefer p.destroy();
 ## What handed reports
 
 An `errdefer` that frees a name, as [kept](kept.md) reads one
-(`x.free(name)`, `x.destroy(name)`, `x.rawFree(name, ...)` or
-`name.deinit(...)`, alone or in a block), followed in its block by:
+(`x.free(name)`, `x.destroy(name)`, `x.rawFree(name, ...)`,
+`name.deinit(...)` or `name.free(gpa)`, alone or in a block), followed in
+its block by:
 
 - a declaration made by a call that is handed the name as an argument
   (`const p = try Pending.make(gpa, url);`, through a `try` or a `catch`,

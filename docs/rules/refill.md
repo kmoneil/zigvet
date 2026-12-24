@@ -37,7 +37,10 @@ self.items = items;
 ## What refill reports
 
 `x.free(place)`, `x.destroy(place)`, `x.rawFree(place, ...)` or
-`place.deinit(...)`, or a call to one of the file's own functions that
+`place.deinit(...)`, a type's own `place.free(gpa)` or
+`place.destroy(gpa)`, handed the allocator it frees with
+([#521](https://github.com/kmoneil/zigvet/issues/521)), or a call to one
+of the file's own functions that
 frees the parameter the place is passed to (`self.destroyLocal(self.one)`,
 where a statement of `destroyLocal` frees `local` or a field of it), as a
 statement or the body of an `if` with no `else`, or
@@ -112,6 +115,7 @@ The local form adds twelve over the application repos and well-known
 public Zig projects, all real: a page token freed and copied again in a
 paging loop, a pool or a scene rebuilt in a fuzz harness or a test, a
 polled result freed and fetched again, and a slug rebuilt under an
-`errdefer` that frees it.
+`errdefer` that frees it. A type's own `free` adds one, real: a text
+editor's undo step freed and captured again.
 
 [All rules](index.md)

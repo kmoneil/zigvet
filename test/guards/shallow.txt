@@ -16,8 +16,8 @@ file src/shallow.zig
 +        if (tree.nodeTag(value) != .@"try") continue;
 
 == a release that names the box, after the fill and before the failure
--        if (releases(tree, statement, box.name) or empties(tree, statement, box.name)) return null;
-+        if (empties(tree, statement, box.name)) return null;
+-        if (releases(tree, statement, box.name) or empties(t, statement, box.name)) return null;
++        if (empties(t, statement, box.name)) return null;
 
 == a failure in a test ends the test
 -            if (t.inTest(statement)) continue;
@@ -32,5 +32,5 @@ file src/shallow.zig
 +            if (kept.fails(t, node)) first = node;
 
 == what it holds released in a statement of its own (#491)
--        if (releases(tree, statement, box.name) or empties(tree, statement, box.name)) return null;
+-        if (releases(tree, statement, box.name) or empties(t, statement, box.name)) return null;
 +        if (releases(tree, statement, box.name)) return null;

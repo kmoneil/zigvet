@@ -23,7 +23,8 @@
 //!
 //! A function takes a parameter on failure when its body has
 //! `errdefer x.free(p)`, `errdefer x.destroy(p)`,
-//! `errdefer x.rawFree(p, ...)` or `errdefer p.deinit(...)` for the
+//! `errdefer x.rawFree(p, ...)`, `errdefer p.deinit(...)` or a type's own
+//! `errdefer p.free(gpa)`, handed the allocator (#521), for the
 //! parameter `p`, and something after it can fail: a `try` or a
 //! `return error.X`. It takes it too when it releases `p` itself, or a
 //! local copy of it (`var pushed = frame;`), by hand or in a `defer`, with
@@ -86,7 +87,7 @@ const Types = types.Types;
 /// Everything is allocated with `arena`.
 pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
     const tree = t.tree;
-    const owners = try ownerNames(arena, tree);
+    const owners = try ownerNames(arena, t);
     if (owners.count() == 0) return;
     // The names the file's errdefers free, and the calls under `try` to a
     // function that may free what it is handed whose arguments mention
@@ -98,7 +99,7 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         var buffer: [2]Node.Index = undefined;
         const statements = tree.blockStatements(&buffer, deferred) orelse (&deferred)[0..1];
         for (statements) |statement| {
-            _, const operand = refill.releaseCall(tree, statement) orelse continue;
+            _, const operand = refill.releaseCall(t, statement) orelse continue;
             if (tree.nodeTag(operand) == .identifier) try freed.put(arena, tree.tokenSlice(tree.nodeMainToken(operand)), {});
         }
     }
@@ -224,7 +225,8 @@ fn mentions(tree: *const Ast, node: Node.Index, freed: std.StringHashMapUnmanage
 /// `return error.X` or a `return` of what a capture caught after it. Most
 /// files have functions that free a parameter (every `deinit`); few can
 /// fail after it.
-fn ownerNames(arena: Allocator, tree: *const Ast) Allocator.Error!std.StringHashMapUnmanaged(void) {
+fn ownerNames(arena: Allocator, t: Types) Allocator.Error!std.StringHashMapUnmanaged(void) {
+    const tree = t.tree;
     var names: std.StringHashMapUnmanaged(void) = .empty;
     var functions: std.ArrayList(Function) = .empty;
     for (tree.nodes.items(.tag), 0..) |tag, i| {
@@ -256,7 +258,7 @@ fn ownerNames(arena: Allocator, tree: *const Ast) Allocator.Error!std.StringHash
         const function = innermost(functions.items, tree.nodeMainToken(node)) orelse continue;
         if (function.taken) continue;
         if (function.held == null) function.held = try heldTokens(arena, tree, function.*);
-        if (releasesAny(tree, node, function.held.?) == null) continue;
+        if (releasesAny(t, node, function.held.?) == null) continue;
         if (function.caught == null) function.caught = try caughtTokens(arena, tree, function.*);
         if (!failsLater(tree, tree.lastToken(node), function.*)) continue;
         function.taken = true;
@@ -393,10 +395,11 @@ fn isIn(names: []const []const u8, name: []const u8) bool {
 /// argument or one after the first, which is most often what it releases
 /// into (`releasePages(pool, pages)`). A method's receiver is not taken as
 /// released that way: `build_env.freeReports(reports)` frees `reports`.
-fn releasesAny(tree: *const Ast, node: Node.Index, names: []const []const u8) ?Node.Index {
+fn releasesAny(t: Types, node: Node.Index, names: []const []const u8) ?Node.Index {
+    const tree = t.tree;
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, node) orelse return null;
-    if (refill.releaseCall(tree, node)) |found| return if (isHeld(tree, found[1], names)) found[1] else null;
+    if (refill.releaseCall(t, node)) |found| return if (isHeld(tree, found[1], names)) found[1] else null;
     const params = if (call.ast.params.len > 1) call.ast.params[1..] else call.ast.params;
     const released = for (params) |param| {
         if (isHeld(tree, param, names)) break param;
@@ -596,7 +599,7 @@ const Rule = struct {
             var buffer: [2]Node.Index = undefined;
             const statements = tree.blockStatements(&buffer, deferred) orelse (&deferred)[0..1];
             for (statements) |statement| {
-                _, const operand = refill.releaseCall(tree, statement) orelse continue;
+                _, const operand = refill.releaseCall(r.types, statement) orelse continue;
                 if (!isHeld(tree, operand, &.{name}) or !r.failsAfter(node)) continue;
                 try found.append(r.arena, .{ .param = index, .path = try fieldsTo(r.arena, tree, operand) });
             }
@@ -606,7 +609,7 @@ const Rule = struct {
         try copies(r.arena, tree, nodes, &held);
         var releases = nodes;
         while (releases.next()) |node| {
-            const released = releasesAny(tree, node, held.items) orelse continue;
+            const released = releasesAny(r.types, node, held.items) orelse continue;
             // What the release is handed: a statement after it that assigns
             // to one of them leaves it something else to free.
             var call_buffer: [1]Node.Index = undefined;
@@ -654,7 +657,7 @@ const Rule = struct {
             const statements = tree.blockStatements(&buffer, parent) orelse continue;
             var naming = r.types.mentioning(statements[0 .. std.mem.findScalar(Node.Index, statements, child) orelse 0], name);
             while (naming.next()) |at| {
-                if (tree.nodeTag(statements[at]) == .@"errdefer" and frees(tree, tree.nodeData(statements[at]).node, name)) return true;
+                if (tree.nodeTag(statements[at]) == .@"errdefer" and frees(r.types, tree.nodeData(statements[at]).node, name)) return true;
             }
         }
         return false;
@@ -662,13 +665,14 @@ const Rule = struct {
 };
 
 /// Whether `deferred`, what an `errdefer` runs, frees `name`: a release
-/// of it (`x.free(name)`, `x.destroy(name)`, `name.deinit(...)`) alone or
+/// of it (`x.free(name)`, `name.deinit(...)`, `name.free(gpa)`) alone or
 /// as one statement of a block.
-fn frees(tree: *const Ast, deferred: Node.Index, name: []const u8) bool {
+fn frees(t: Types, deferred: Node.Index, name: []const u8) bool {
+    const tree = t.tree;
     var buffer: [2]Node.Index = undefined;
     const statements = tree.blockStatements(&buffer, deferred) orelse (&deferred)[0..1];
     for (statements) |statement| {
-        _, const operand = refill.releaseCall(tree, statement) orelse continue;
+        _, const operand = refill.releaseCall(t, statement) orelse continue;
         if (tree.nodeTag(operand) != .identifier) continue;
         if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(operand)), name)) return true;
     }
@@ -720,6 +724,15 @@ test "an allocation freed by the caller's errdefer and the callee's (#40)" {
     );
 }
 
+test "a value freed by its own free, not the allocator that is handed (#521)" {
+    try expectOwners(
+        \\fn make(gpa: std.mem.Allocator, text: []const u8) !Pair { const pair: Pair = .{ .a = try gpa.dupe(u8, text) }; errdefer pair.free(gpa); try check(pair); return pair; }
+        \\fn two(gpa: std.mem.Allocator) ![2]Pair { const first = try make(gpa, "one"); errdefer first.free(gpa); const second = try make(gpa, "two"); return .{ first, second }; }
+        \\fn take(gpa: std.mem.Allocator, pair: Pair) !void { errdefer pair.free(gpa); try check(pair); }
+        \\fn give(gpa: std.mem.Allocator) !void { const pair = try make(gpa, "one"); errdefer pair.free(gpa); try take(gpa, pair); }
+    , "4:105 take pair\n");
+}
+
 test "a function with no name, which parses (#454)" {
     const gpa = std.testing.allocator;
     const source =
@@ -732,7 +745,7 @@ test "a function with no name, which parses (#454)" {
     defer tree.deinit(gpa);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const names = try ownerNames(arena_state.allocator(), &tree);
+    const names = try ownerNames(arena_state.allocator(), try .init(arena_state.allocator(), &tree));
     try std.testing.expect(names.contains("adopt"));
 }
 

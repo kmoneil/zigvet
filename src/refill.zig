@@ -14,7 +14,9 @@
 //! build corrupts the heap and says nothing.
 //!
 //! What frees is `x.free(place)`, `x.destroy(place)`,
-//! `x.rawFree(place, ...)` or `place.deinit(...)`, or a call to one of the
+//! `x.rawFree(place, ...)` or `place.deinit(...)`, a type's own
+//! `place.free(gpa)` or `place.destroy(gpa)`, handed the allocator it frees
+//! with (#521), or a call to one of the
 //! file's own functions that frees the parameter the place is passed to
 //! (`self.destroyLocal(self.one)`, where a statement of `destroyLocal` frees
 //! `local` or a field of it), as a statement or the body of an `if`, or
@@ -407,7 +409,7 @@ const Rule = struct {
     /// frees the parameter its argument is passed to.
     fn releaseOf(r: *Rule, node: Node.Index) Allocator.Error!?Found {
         const t = r.tree;
-        if (releaseCall(t, node)) |found| return .{ .call = found[0], .operand = found[1], .reset = false };
+        if (releaseCall(r.types, node)) |found| return .{ .call = found[0], .operand = found[1], .reset = false };
         var buffer: [1]Node.Index = undefined;
         const call = t.fullCall(&buffer, node) orelse return null;
         if (call.ast.params.len == 0) return null;
@@ -416,7 +418,7 @@ const Rule = struct {
             .field_access => t.tokenSlice(t.nodeData(call.ast.fn_expr).node_and_token[1]),
             else => return null,
         };
-        if (r.freeing == null) r.freeing = try .of(r.arena, t);
+        if (r.freeing == null) r.freeing = try .of(r.arena, r.types);
         if (!r.freeing.?.names.contains(name)) return null;
         const fn_decl, const receiver = r.types.callee(call.ast.fn_expr) orelse return null;
         for (r.freeing.?.params.get(fn_decl) orelse return null) |param| {
@@ -773,23 +775,66 @@ const Rule = struct {
 };
 
 /// `x.free(operand)`, `x.destroy(operand)` or `x.rawFree(operand, ...)`, or
-/// `operand.deinit(...)`: the call and what it frees.
-pub fn releaseCall(t: *const Ast, node: Node.Index) ?struct { Node.Index, Node.Index } {
+/// `operand.deinit(...)`: the call and what it frees. So is a type's own
+/// `operand.free(gpa)` or `operand.destroy(gpa)`, handed the allocator to
+/// free with as a `deinit` is (#521).
+pub fn releaseCall(t: types.Types, node: Node.Index) ?struct { Node.Index, Node.Index } {
+    const receiver, const operand = asWritten(t.tree, node) orelse return null;
+    const own = receiver != operand and isAllocator(t, operand) and !isAllocator(t, receiver);
+    return .{ node, if (own) receiver else operand };
+}
+
+/// Whether `node` is a call `releaseCall` takes, whatever it frees.
+pub fn isRelease(tree: *const Ast, node: Node.Index) bool {
+    return asWritten(tree, node) != null;
+}
+
+/// What the release `node` is called on, and what it is written to free:
+/// its argument, or for a `deinit` what it is called on.
+fn asWritten(tree: *const Ast, node: Node.Index) ?struct { Node.Index, Node.Index } {
     var buffer: [1]Node.Index = undefined;
-    const call = t.fullCall(&buffer, node) orelse return null;
-    if (t.nodeTag(call.ast.fn_expr) != .field_access) return null;
-    const receiver, const name_token = t.nodeData(call.ast.fn_expr).node_and_token;
-    const name = t.tokenSlice(name_token);
-    if (std.mem.eql(u8, name, "deinit")) return .{ node, receiver };
+    const call = tree.fullCall(&buffer, node) orelse return null;
+    if (tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
+    const receiver, const name_token = tree.nodeData(call.ast.fn_expr).node_and_token;
+    const name = tree.tokenSlice(name_token);
+    if (std.mem.eql(u8, name, "deinit")) return .{ receiver, receiver };
     // `rawFree(memory, alignment, return_address)`, an allocator's own.
-    if (std.mem.eql(u8, name, "rawFree") and call.ast.params.len == 3) return .{ node, call.ast.params[0] };
+    if (std.mem.eql(u8, name, "rawFree") and call.ast.params.len == 3) return .{ receiver, call.ast.params[0] };
     if (call.ast.params.len != 1) return null;
-    if (std.mem.eql(u8, name, "free") or std.mem.eql(u8, name, "destroy")) return .{ node, call.ast.params[0] };
+    if (std.mem.eql(u8, name, "free") or std.mem.eql(u8, name, "destroy")) return .{ receiver, call.ast.params[0] };
     return null;
 }
 
-/// Whether `call`, which frees `operand`, is `operand.deinit(...)` rather
-/// than `a.free(operand)` and its kind.
+/// Whether `node` is an allocator, which a release handed it frees with and
+/// never frees: declared one (`arena: Allocator`), or where the file writes
+/// no type for it, a `const` given one (`const a = fba.allocator();`) or
+/// named as one (`conn.gpa`, `std.testing.allocator`).
+fn isAllocator(t: types.Types, node: Node.Index) bool {
+    const tree = t.tree;
+    if (t.typeOf(node, 0)) |of| return syntax.lastNameIs(tree, of, "Allocator");
+    const given = if (tree.nodeTag(node) == .identifier) t.constInit(node) orelse node else node;
+    var buffer: [1]Node.Index = undefined;
+    // What `pool.alloc()` gives is memory.
+    if (tree.fullCall(&buffer, given)) |call| return namedAs(tree, call.ast.fn_expr, &.{"allocator"});
+    return namedAs(tree, given, &.{ "allocator", "alloc", "gpa" });
+}
+
+/// Whether the last name of `node` ends with one of `words`, in any case.
+fn namedAs(tree: *const Ast, node: Node.Index, words: []const []const u8) bool {
+    const name = syntax.lastName(tree, node) orelse return false;
+    for (words) |word| if (std.ascii.endsWithIgnoreCase(name, word)) return true;
+    return false;
+}
+
+/// Whether `call`, a release, is `x.deinit(...)`.
+pub fn isDeinit(tree: *const Ast, call: Node.Index) bool {
+    var buffer: [1]Node.Index = undefined;
+    return syntax.lastNameIs(tree, tree.fullCall(&buffer, call).?.ast.fn_expr, "deinit");
+}
+
+/// Whether `call`, which frees `operand`, is called on it,
+/// `operand.deinit(...)` or `operand.free(gpa)`, rather than
+/// `a.free(operand)` and its kind.
 pub fn deinits(tree: *const Ast, call: Node.Index, operand: Node.Index) bool {
     var buffer: [1]Node.Index = undefined;
     const full = tree.fullCall(&buffer, call).?;
@@ -806,16 +851,17 @@ const Freeing = struct {
     /// whether a store after puts something else there.
     const Param = struct { index: usize, reset: bool };
 
-    fn of(arena: Allocator, t: *const Ast) Allocator.Error!Freeing {
+    fn of(arena: Allocator, t: types.Types) Allocator.Error!Freeing {
+        const tree = t.tree;
         var freeing: Freeing = .{};
-        for (t.nodes.items(.tag), 0..) |tag, i| {
+        for (tree.nodes.items(.tag), 0..) |tag, i| {
             if (tag != .fn_decl) continue;
             const fn_decl: Node.Index = @fromBackingInt(@intCast(i));
             const params = try freedParams(arena, t, fn_decl);
             if (params.len == 0) continue;
             var buffer: [1]Node.Index = undefined;
-            const proto = t.fullFnProto(&buffer, t.nodeData(fn_decl).node_and_node[0]).?;
-            try freeing.names.put(arena, t.tokenSlice(proto.name_token orelse continue), {});
+            const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
+            try freeing.names.put(arena, tree.tokenSlice(proto.name_token orelse continue), {});
             try freeing.params.put(arena, fn_decl, params);
         }
         return freeing;
@@ -827,17 +873,18 @@ const Freeing = struct {
 /// `else` (`self.gpa.free(local.bytes)` frees `local`). It is reset when
 /// each thing freed of it is given a value by a later statement
 /// (`local.bytes = &.{};`, `local.* = .{};`).
-fn freedParams(arena: Allocator, t: *const Ast, fn_decl: Node.Index) Allocator.Error![]const Freeing.Param {
+fn freedParams(arena: Allocator, t: types.Types, fn_decl: Node.Index) Allocator.Error![]const Freeing.Param {
+    const tree = t.tree;
     var block: [2]Node.Index = undefined;
-    const statements = t.blockStatements(&block, t.nodeData(fn_decl).node_and_node[1]) orelse return &.{};
+    const statements = tree.blockStatements(&block, tree.nodeData(fn_decl).node_and_node[1]) orelse return &.{};
     const freed = try freedNames(arena, t, statements);
     if (freed.count() == 0) return &.{};
     var found: std.ArrayList(Freeing.Param) = .empty;
     var buffer: [1]Node.Index = undefined;
-    var params = t.fullFnProto(&buffer, t.nodeData(fn_decl).node_and_node[0]).?.iterate(t);
+    var params = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?.iterate(tree);
     var index: usize = 0;
     while (params.next()) |param| : (index += 1) {
-        const reset = freed.get(t.tokenSlice(param.name_token orelse continue)) orelse continue;
+        const reset = freed.get(tree.tokenSlice(param.name_token orelse continue)) orelse continue;
         try found.append(arena, .{ .index = index, .reset = reset });
     }
     return found.items;
@@ -845,15 +892,16 @@ fn freedParams(arena: Allocator, t: *const Ast, fn_decl: Node.Index) Allocator.E
 
 /// The names `statements` free, or free something reached from, and
 /// whether each thing freed of it is given a value by a later one.
-fn freedNames(arena: Allocator, t: *const Ast, statements: []const Node.Index) Allocator.Error!std.StringHashMapUnmanaged(bool) {
+fn freedNames(arena: Allocator, t: types.Types, statements: []const Node.Index) Allocator.Error!std.StringHashMapUnmanaged(bool) {
+    const tree = t.tree;
     var freed: std.StringHashMapUnmanaged(bool) = .empty;
     var resets: ?Resets = null;
     for (statements, 0..) |statement, at| {
-        _, const operand = releaseCall(t, alwaysOrIf(t, statement) orelse continue) orelse continue;
-        const name = rootName(t, operand) orelse continue;
-        if (resets == null) resets = try .of(arena, t, statements);
+        _, const operand = releaseCall(t, alwaysOrIf(tree, statement) orelse continue) orelse continue;
+        const name = rootName(tree, operand) orelse continue;
+        if (resets == null) resets = try .of(arena, tree, statements);
         const entry = try freed.getOrPutValue(arena, name, true);
-        entry.value_ptr.* = entry.value_ptr.* and resets.?.after(t, at, operand, name);
+        entry.value_ptr.* = entry.value_ptr.* and resets.?.after(tree, at, operand, name);
     }
     return freed;
 }
@@ -1213,6 +1261,60 @@ test "a place freed through the file's own function (#64)" {
         \\11:41 t.one <- gpa.alloc
         \\
     );
+}
+
+test "what a release frees: its argument, or what it is called on when that is an allocator (#521)" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\fn declared(pair: Pair, a: Allocator, arena: std.mem.Allocator) void { pair.free(a); pair.destroy(arena); a.free(pair.text); }
+        \\const Held = struct { s: Allocator, buf: []u8, pair: Pair, fn drop(h: *Held) void { h.pair.free(h.s); h.s.free(h.buf); } };
+        \\fn pointers(owner: Allocator, pool: *Pool, arena: *std.heap.ArenaAllocator, gpa: *Debug) void { owner.destroy(arena); pool.destroy(gpa); }
+        \\fn given(pair: anytype) void { const a = std.testing.allocator; pair.free(a); const b = fba.allocator(); pair.free(b); }
+        \\fn memory(pool: anytype) void { const alloc = pool.alloc(); pool.free(alloc); }
+        \\fn named(pair: anytype, c: anytype) void { pair.free(c.gpa); pair.free(c.page_alloc); pair.free(c.fba.allocator()); pair.free(c.arena); c.gpa.free(c.page_alloc); }
+        \\fn rest(gpa: Allocator, list: *List, buf: []u8) void { list.deinit(gpa); gpa.rawFree(buf, .@"1", 0); gpa.free(buf); gpa.free(buf, 1); }
+    ;
+    var tree = try Ast.parse(gpa, source, .{});
+    defer tree.deinit(gpa);
+    try std.testing.expectEqual(0, tree.errors.len);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const t: types.Types = try .init(arena_state.allocator(), &tree);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for (0..tree.nodes.len) |i| {
+        const call, const operand = releaseCall(t, @fromBackingInt(@intCast(i))) orelse continue;
+        try out.writer.print("{s}: {s}\n", .{ tree.getNodeSource(call), tree.getNodeSource(operand) });
+    }
+    try std.testing.expectEqualStrings(
+        \\pair.free(a): pair
+        \\pair.destroy(arena): pair
+        \\a.free(pair.text): pair.text
+        \\h.pair.free(h.s): h.pair
+        \\h.s.free(h.buf): h.buf
+        \\owner.destroy(arena): arena
+        \\pool.destroy(gpa): gpa
+        \\pair.free(a): pair
+        \\pair.free(b): pair
+        \\pool.free(alloc): alloc
+        \\pair.free(c.gpa): pair
+        \\pair.free(c.page_alloc): pair
+        \\pair.free(c.fba.allocator()): pair
+        \\pair.free(c.arena): c.arena
+        \\c.gpa.free(c.page_alloc): c.page_alloc
+        \\list.deinit(gpa): list
+        \\gpa.rawFree(buf, .@"1", 0): buf
+        \\gpa.free(buf): buf
+        \\
+    , out.written());
+}
+
+test "a place freed by its own free, handed the allocator (#521)" {
+    try expectRefills(
+        \\fn moved(gpa: Allocator, top: *Top) !void { top.after.free(gpa); top.after = try State.copy(gpa); }
+        \\fn made(gpa: Allocator, top: *Top) !void { const after = try State.copy(gpa); top.after.free(gpa); top.after = after; }
+        \\fn allocators(gpa: Allocator, top: *Top) !void { top.after.free(top.gpa); top.gpa = try pick(gpa); }
+    , "1:45 top.after <- State.copy\n");
 }
 
 test "a store counts for the way it is on: a branch that leaves, a file's own var (#476)" {

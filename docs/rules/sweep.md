@@ -32,7 +32,9 @@ free what it held.
 
 A `for` over `p.items`, or a slice of it, where `p` is reached as [kept](kept.md)'s
 stores are, whose body frees what the loop's capture holds
-(`x.free(e)`, `x.destroy(e)`, `x.rawFree(e, ...)` or `e.deinit(...)`, with
+(`x.free(e)`, `x.destroy(e)`, `x.rawFree(e, ...)`, `e.deinit(...)` or a
+type's own `e.free(gpa)`, handed the allocator,
+[#521](https://github.com/kmoneil/zigvet/issues/521), with
 `e` the capture, reached through it, or captured from it by a `switch` or
 an `if`) and can fail (a `try`, or a `catch` or `orelse` that returns), so
 a later turn fails after an earlier turn's free, when `p` is emptied after

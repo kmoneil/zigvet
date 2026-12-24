@@ -13,7 +13,8 @@
 //! put there next.
 //!
 //! What frees is `defer x.deinit(...)`, `defer a.free(x)`,
-//! `defer a.destroy(x)` or `defer a.rawFree(x, ...)`, alone or as the one
+//! `defer a.destroy(x)`, `defer a.rawFree(x, ...)` or a type's own
+//! `defer x.free(gpa)`, handed the allocator (#521), alone or as the one
 //! statement of a block, where `x` is a name or a field of one
 //! (`self.list`). It is reported at a `return` later in the same block,
 //! before anything assigns to `x` or to what holds it, whose value is a
@@ -117,7 +118,7 @@ fn checkReturns(arena: Allocator, t: types.Types, findings: *std.ArrayList(Findi
                 if (one.len != 1) continue;
                 deferred = one[0];
             }
-            const call, const operand = refill.releaseCall(tree, deferred) orelse continue;
+            const call, const operand = refill.releaseCall(t, deferred) orelse continue;
             if (!syntax.isPlace(tree, operand)) continue;
             const root = tree.tokenSlice(tree.firstToken(operand));
             const of = try uses.getOrPut(arena, root);
@@ -151,7 +152,7 @@ const Freeing = struct {
             var views: std.ArrayList(View) = .empty;
             const scope: Scope = .{ .rest = f.rest, .at = tree.nodeMainToken(node), .types = f.t };
             try viewsOf(arena, tree, value, name, scope, "", &views);
-            for (views.items) |view| try findings.append(arena, try findingOf(arena, scope.types, view, name, f.call, f.operand));
+            for (views.items) |view| try findings.append(arena, try findingOf(arena, scope.types, view, name, f.call));
         }
     }
 
@@ -468,9 +469,8 @@ const View = struct { node: Node.Index, through: []const u8, owner: []const u8 =
 /// the file's types.
 const Scope = struct { rest: []const Node.Index, at: Ast.TokenIndex, types: types.Types };
 
-/// The finding for `view`, returned while `call` frees `operand`, which is
-/// `name` as written.
-fn findingOf(arena: Allocator, t: types.Types, view: View, name: []const u8, call: Node.Index, operand: Node.Index) Allocator.Error!Finding {
+/// The finding for `view`, returned while `call` frees `name`.
+fn findingOf(arena: Allocator, t: types.Types, view: View, name: []const u8, call: Node.Index) Allocator.Error!Finding {
     const tree = t.tree;
     const offset = tree.tokenStart(tree.firstToken(view.node));
     const release = tree.getNodeSource(call);
@@ -484,7 +484,7 @@ fn findingOf(arena: Allocator, t: types.Types, view: View, name: []const u8, cal
             .borrowed = tree.getNodeSource(input),
         } } };
     }
-    const hint = if (view.owner.len != 0) hint_owned else if (refill.deinits(tree, call, operand)) hint_deinit else hint_free;
+    const hint = if (view.owner.len != 0) hint_owned else if (refill.isDeinit(tree, call)) hint_deinit else hint_free;
     return .{ .offset = offset, .hint = hint, .detail = .{ .freed = .{
         .returned = tree.getNodeSource(view.node),
         .release = release,
@@ -598,7 +598,7 @@ fn arenaField(t: types.Types, fn_decl: Node.Index) ?[]const u8 {
         var value = tree.nodeData(node).opt_node.unwrap() orelse continue;
         if (tree.nodeTag(value) == .@"try") value = tree.nodeData(value).node;
         const field = allocatedFrom(tree, value, self) orelse continue;
-        if (releasesField(tree, deinit, field)) return field;
+        if (releasesField(t, deinit, field)) return field;
     }
     return null;
 }
@@ -622,13 +622,14 @@ fn allocatedFrom(tree: *const Ast, value: Node.Index, self: []const u8) ?[]const
 
 /// Whether `deinit`'s body releases `field` of its receiver: a statement,
 /// or the one statement of a `defer`, `x.field.deinit()`.
-fn releasesField(tree: *const Ast, deinit: Node.Index, field: []const u8) bool {
+fn releasesField(t: types.Types, deinit: Node.Index, field: []const u8) bool {
+    const tree = t.tree;
     var block: [2]Node.Index = undefined;
     const statements = tree.blockStatements(&block, tree.nodeData(deinit).node_and_node[1]) orelse return false;
     for (statements) |statement| {
         var s = statement;
         if (tree.nodeTag(s) == .@"defer") s = tree.nodeData(s).node;
-        _, const operand = refill.releaseCall(tree, s) orelse continue;
+        _, const operand = refill.releaseCall(t, s) orelse continue;
         if (tree.nodeTag(operand) != .field_access) continue;
         if (std.mem.eql(u8, tree.tokenSlice(tree.nodeData(operand).node_and_token[1]), field)) return true;
     }
@@ -831,6 +832,13 @@ test "a function returns what its own defer frees (#54)" {
         \\10:82 self.list.items <- self.list.deinit(gpa)
         \\
     );
+}
+
+test "a value its own free frees, not the allocator that is handed (#521)" {
+    try expectFreed(
+        \\fn thing(gpa: Allocator) !Thing { const pair = try Pair.make(gpa); defer pair.free(gpa); try use(pair); return .{ .gpa = gpa }; }
+        \\fn whole(gpa: Allocator) !Pair { const pair = try Pair.make(gpa); defer pair.free(gpa); try use(pair); return pair; }
+    , "2:111 pair <- pair.free(gpa) (errdefer)\n");
 }
 
 test "not reported: handed over, copied, read, an errdefer, a guarded defer, assigned first" {

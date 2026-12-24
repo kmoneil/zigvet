@@ -14,8 +14,9 @@
 //! free each, then clear. It is refill's mistake in a loop: freed, then a
 //! failure before the place is reset.
 //!
-//! What frees is `x.free(e)`, `x.destroy(e)`, `x.rawFree(e, ...)` or
-//! `e.deinit(...)`, where `e` is the loop's capture or reached through it,
+//! What frees is `x.free(e)`, `x.destroy(e)`, `x.rawFree(e, ...)`,
+//! `e.deinit(...)` or a type's own `e.free(gpa)`, handed the allocator
+//! (#521), where `e` is the loop's capture or reached through it,
 //! or captured from it by a `switch` or an `if` (`.texture => |t|
 //! t.deinit()`). The loop walks `p.items`, or a slice of it, where `p` is
 //! reached as kept's stores are (through a parameter, a local pointer made
@@ -138,7 +139,7 @@ fn freeOf(arena: Allocator, t: types.Types, body: types.Within, name: []const u8
     }
     var nodes = body;
     while (nodes.next()) |node| {
-        _, const operand = refill.releaseCall(tree, node) orelse continue;
+        _, const operand = refill.releaseCall(t, node) orelse continue;
         const root = kept.rootOf(tree, operand) orelse continue;
         const root_name = tree.tokenSlice(tree.nodeMainToken(root));
         for (names.items) |n| if (std.mem.eql(u8, n, root_name)) return node;
@@ -239,6 +240,12 @@ test "a loop frees what a list holds, can fail part way, and empties the list on
         \\4:84 self.queue <- self.send ; self.queue.clearRetainingCapacity()
         \\
     );
+}
+
+test "a loop frees each by its own free, handed the allocator (#521)" {
+    try expectSweep(
+        \\fn flush(self: *Queue) !void { for (self.queue.items) |m| { try self.send(m); m.free(self.gpa); } self.queue.clearRetainingCapacity(); }
+    , "1:79 self.queue <- self.send ; self.queue.clearRetainingCapacity()\n");
 }
 
 test "not reported: taken apart, a local, no failure, not emptied after, reset on error" {

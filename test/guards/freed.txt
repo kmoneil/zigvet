@@ -12,8 +12,8 @@ file src/freed.zig
 +        if (ownedDoc(doc) or true) return try arena.print("`{s}`'s doc comment ties to `{s}`", .{ method, name });
 
 == an arena the receiver's deinit frees
--        if (releasesField(tree, deinit, field)) return field;
-+        if (releasesField(tree, deinit, field) or true) return field;
+-        if (releasesField(t, deinit, field)) return field;
++        if (releasesField(t, deinit, field) or true) return field;
 
 == a store into a field of the local returned, not of another
 -            if (!syntax.isName(tree, tree.nodeData(store.place).node_and_token[0], local)) continue;

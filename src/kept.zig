@@ -17,7 +17,8 @@
 //! owner: a failure that leaves what the caller owns holding freed memory.
 //!
 //! What frees is an `errdefer` of `x.free(name)`, `x.destroy(name)`,
-//! `x.rawFree(name, ...)` or `name.deinit(...)`, alone or in a block. A
+//! `x.rawFree(name, ...)`, `name.deinit(...)` or a type's own
+//! `name.free(gpa)`, handed the allocator (#521), alone or in a block. A
 //! store is `name` itself handed to `append`, `appendAssumeCapacity`,
 //! `insert`, `put`, `putAssumeCapacity` or `putNoClobber`, as an argument
 //! or a field of one (`.{ .name = name }`), or assigned to a field, what a
@@ -100,7 +101,7 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
         if (tag != .@"errdefer") continue;
         const node: Node.Index = @fromBackingInt(@intCast(i));
         const deferred = tree.nodeData(node).node;
-        if (freedName(tree, deferred)) |name| {
+        if (freedName(t, deferred)) |name| {
             if (try rule.errdeferred(node, .{ .root = name, .place = name })) continue;
         } else if (try rule.freedField(deferred)) |freed| {
             if (try rule.errdeferred(node, freed)) continue;
@@ -108,7 +109,7 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
         var buffer: [2]Node.Index = undefined;
         const statements = tree.blockStatements(&buffer, deferred) orelse (&deferred)[0..1];
         for (statements) |statement| {
-            _, const operand = refill.releaseCall(tree, statement) orelse continue;
+            _, const operand = refill.releaseCall(t, statement) orelse continue;
             if (try rule.unwrapped(node, operand)) break;
         }
     }
@@ -174,7 +175,7 @@ const Rule = struct {
         var buffer: [2]Node.Index = undefined;
         const statements = tree.blockStatements(&buffer, deferred) orelse (&deferred)[0..1];
         for (statements) |statement| {
-            _, const operand = refill.releaseCall(tree, statement) orelse continue;
+            _, const operand = refill.releaseCall(r.types, statement) orelse continue;
             if (tree.nodeTag(operand) != .field_access) continue;
             const root = fieldRoot(tree, operand) orelse continue;
             if (r.types.localInit(root) == null) continue;
@@ -449,7 +450,7 @@ const Rule = struct {
         while (nodes.next()) |node| {
             var buffer: [1]Node.Index = undefined;
             const call = tree.fullCall(&buffer, node) orelse continue;
-            if (refill.releaseCall(tree, node) != null) continue;
+            if (refill.isRelease(tree, node)) continue;
             for (call.ast.params) |param| if (syntax.isName(tree, param, name)) return true;
         }
         return false;
@@ -547,13 +548,14 @@ pub fn failureText(arena: Allocator, t: types.Types, point: Node.Index) Allocato
 }
 
 /// The name an errdefer's `deferred` frees: `x.free(name)`,
-/// `x.destroy(name)`, `x.rawFree(name, ...)` or `name.deinit(...)`, alone or
-/// as a statement of a block.
-pub fn freedName(tree: *const Ast, deferred: Node.Index) ?[]const u8 {
+/// `x.destroy(name)`, `x.rawFree(name, ...)`, `name.deinit(...)` or
+/// `name.free(gpa)`, alone or as a statement of a block.
+pub fn freedName(t: types.Types, deferred: Node.Index) ?[]const u8 {
+    const tree = t.tree;
     var buffer: [2]Node.Index = undefined;
     const statements = tree.blockStatements(&buffer, deferred) orelse (&deferred)[0..1];
     for (statements) |statement| {
-        _, const operand = refill.releaseCall(tree, statement) orelse continue;
+        _, const operand = refill.releaseCall(t, statement) orelse continue;
         if (tree.nodeTag(operand) == .identifier) return tree.tokenSlice(tree.nodeMainToken(operand));
     }
     return null;
@@ -750,6 +752,13 @@ test "an errdefer frees what the function stored where its caller keeps it (#63)
         \\8:92 owned self.last <- it returns err
         \\
     );
+}
+
+test "an errdefer frees a value by its own free, not the allocator that is handed (#521)" {
+    try expectKept(
+        \\fn open(self: *Store, gpa: Allocator) !void { const pair = try Pair.make(gpa); errdefer pair.free(gpa); self.gpa = gpa; try more(); self.pair = pair; }
+        \\fn put(self: *Store, gpa: Allocator) !void { const pair = try Pair.make(gpa); errdefer pair.free(gpa); try self.pairs.append(gpa, pair); try more(); }
+    , "2:79 pair self.pairs <- more fails\n");
 }
 
 test "an errdefer frees a field of a local after the local went where the caller keeps it (#429)" {

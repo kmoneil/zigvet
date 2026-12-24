@@ -150,7 +150,7 @@ fn givenAllocator(tree: *const Ast, call: Ast.full.Call, allocator: Node.Index) 
 fn failsAfter(t: types.Types, statements: []const Node.Index, box: Box) ?struct { Node.Index, usize } {
     const tree = t.tree;
     for (statements, 0..) |statement, at| {
-        if (releases(tree, statement, box.name) or empties(tree, statement, box.name)) return null;
+        if (releases(tree, statement, box.name) or empties(t, statement, box.name)) return null;
         var first: ?Node.Index = null;
         var nodes = t.within(statement, .no_defers);
         while (nodes.next()) |node| {
@@ -167,14 +167,15 @@ fn failsAfter(t: types.Types, statements: []const Node.Index, box: Box) ?struct 
 /// `if (bad) { t.deinit(); return error.Bad; }` (#491).
 fn emptiedBefore(t: types.Types, node: Node.Index, statement: Node.Index, name: []const u8) bool {
     var earlier = paths.before(t, node, statement);
-    while (earlier.next()) |s| if (releases(t.tree, s, name) or empties(t.tree, s, name)) return true;
+    while (earlier.next()) |s| if (releases(t.tree, s, name) or empties(t, s, name)) return true;
     return false;
 }
 
 /// Whether `statement` releases what the box `name` holds: `t.deinit()`,
 /// `gpa.free(t.name)`. Not the box itself, `gpa.destroy(t)`.
-fn empties(tree: *const Ast, statement: Node.Index, name: []const u8) bool {
-    const call, const operand = refill.releaseCall(tree, statement) orelse return false;
+fn empties(t: types.Types, statement: Node.Index, name: []const u8) bool {
+    const tree = t.tree;
+    const call, const operand = refill.releaseCall(t, statement) orelse return false;
     const root = kept.rootOf(tree, operand) orelse return false;
     return syntax.isName(tree, root, name) and (root != operand or refill.deinits(tree, call, operand));
 }

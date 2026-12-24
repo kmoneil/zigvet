@@ -32,7 +32,7 @@ A local made by a call that can fail, under `try` or `catch`
 (`try prepare(gpa)`, `try gpa.alloc(u8, n)`), or made empty (`.empty`,
 `.{}`, an `init` that cannot fail), then released later in the same
 block by a statement: a call on it whose name is a release word
-(`stmt.finalize()`, `file.close(io)`, `list.deinit(gpa)`), or one handed
+(`stmt.finalize()`, `file.close(io)`, `pair.free(gpa)`), or one handed
 it, as its only argument or one after the first, whose name is or has
 one: an allocator's (`gpa.free(buf)`), a namespace's (`posix.close(fd)`,
 `c.sqlite3_finalize(stmt)`) or a function's. The release words are

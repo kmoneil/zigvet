@@ -432,7 +432,7 @@ const Rule = struct {
         if (r.paired) |paired| if (!std.mem.eql(u8, callee, paired)) return false;
         if (intoArena(tree, call)) return false;
         // `a.free(x)`, `a.destroy(x)`, `a.rawFree(x, ...)` and `x.deinit()`.
-        if (refill.releaseCall(tree, node)) |found| return syntax.isName(tree, syntax.stripped(tree, found[1]), name);
+        if (refill.releaseCall(r.types, node)) |found| return syntax.isName(tree, syntax.stripped(tree, found[1]), name);
         if (tree.nodeTag(call.ast.fn_expr) == .field_access) {
             const receiver = tree.nodeData(call.ast.fn_expr).node_and_token[0];
             if (word == .whole and syntax.isName(tree, syntax.stripped(tree, receiver), name)) return true;
@@ -803,6 +803,18 @@ test "a local released by hand after something that can fail (#112)" {
         \\12:58 stmt <- step, c.sqlite3_finalize(stmt)
         \\13:83 stored <- more, stored.deinit()
         \\14:87 x <- more, x.deinit() errdefer
+        \\
+    );
+}
+
+test "a local released by its own free, handed the allocator (#521)" {
+    try expectLeaks(
+        \\fn used(gpa: Allocator) !void { const pair = try Pair.make(gpa); try use(pair); pair.free(gpa); }
+        \\fn created(gpa: Allocator) !void { const pair = try gpa.create(Pair); try fill(pair); pair.destroy(gpa); }
+        \\fn covered(gpa: Allocator) !void { const pair = try Pair.make(gpa); defer pair.free(gpa); try use(pair); }
+    ,
+        \\1:66 pair <- use, pair.free(gpa)
+        \\2:71 pair <- fill, pair.destroy(gpa)
         \\
     );
 }
