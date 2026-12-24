@@ -3,21 +3,30 @@
 # scripts/guardcheck.sh; with any one of them gone, a test must fail.
 file src/cancel.zig
 
-== a wait, or another Io call only in a set written out without Canceled (#271)
--        const promise: ?[]const u8 = if (wait) null else promisedSet(r.types, taken.node) orelse return;
-+        const promise: ?[]const u8 = if (wait) null else promisedSet(r.types, taken.node) orelse "";
+== a wait, or another Io call only in a set written out (#271)
+-        const promise = if (r.types.enclosingFn(taken.node)) |function| Promise.of(r.types, function) else null;
+-        if (!wait and promise == null) return;
++        const promise = if (r.types.enclosingFn(taken.node)) |function| Promise.of(r.types, function) else null;
+
+== a set that does not say, and may hold Canceled (#271, #524)
+-        if (!canceled and !isKnown(t, written, 0)) return null;
++        if (false and !canceled and !isKnown(t, written, 0)) return null;
+
+== a set that names Canceled, which is not to be added to it (#524)
+-        return if (p.canceled) "" else arena.print(", and add Canceled to `{s}`", .{p.set});
++        return if (false) "" else arena.print(", and add Canceled to `{s}`", .{p.set});
+
+== a callee of the file's own whose set names Canceled can cancel (#295, #524)
+-        return !set.canceled;
++        return true or !set.canceled;
 
 == concurrent, which fails only for want of a thread (#271)
 -            if (!wait and std.mem.eql(u8, name, "concurrent")) continue;
 +            if (false and !wait and std.mem.eql(u8, name, "concurrent")) continue;
 
-== a written-out set that names Canceled (#271)
--                if (std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "Canceled")) return false;
-+                if (false and std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "Canceled")) return false;
-
 == a name the file does not declare is a set from elsewhere (#271)
--        .identifier => return withoutCanceled(t, t.declaredValue(set) orelse return false, depth + 1),
-+        .identifier => return withoutCanceled(t, t.declaredValue(set) orelse return true, depth + 1),
+-        .identifier => return isKnown(t, t.declaredValue(set) orelse return false, depth + 1),
++        .identifier => return isKnown(t, t.declaredValue(set) orelse return true, depth + 1),
 
 == of the sets from outside the file, std's Allocator.Error alone is known (#425)
 -        .field_access => return t.namesStd(set, &.{ "std", "mem", "Allocator", "Error" }, 0),
@@ -50,12 +59,12 @@ file src/cancel.zig
 +            if (true or t.namesStd(set, &.{ "std", "Io", "Cancelable" }, 0)) return true;
 
 == a merge is known whole only when its first part is (#425)
--            return withoutCanceled(t, lhs, depth + 1) and withoutCanceled(t, rhs, depth + 1);
-+            return (true or withoutCanceled(t, lhs, depth + 1)) and withoutCanceled(t, rhs, depth + 1);
+-            return isKnown(t, lhs, depth + 1) and isKnown(t, rhs, depth + 1);
++            return (true or isKnown(t, lhs, depth + 1)) and isKnown(t, rhs, depth + 1);
 
 == and its second (#425)
--            return withoutCanceled(t, lhs, depth + 1) and withoutCanceled(t, rhs, depth + 1);
-+            return withoutCanceled(t, lhs, depth + 1) and (true or withoutCanceled(t, rhs, depth + 1));
+-            return isKnown(t, lhs, depth + 1) and isKnown(t, rhs, depth + 1);
++            return isKnown(t, lhs, depth + 1) and (true or isKnown(t, rhs, depth + 1));
 
 == a bare error value only where the catch is returned (#271)
 -            const instead = returnedFor(tree, handler, taken.capture, returned.contains(node)) orelse continue;
@@ -77,9 +86,10 @@ file src/cancel.zig
 -        if (prong.ast.values.len == 0) return returnedFor(tree, prong.ast.target_expr, capture, returned);
 +        if (true) return returnedFor(tree, prong.ast.target_expr, capture, returned);
 
-== a value for a wait, or for another Io call only in a set written out without Canceled (#284, #428)
--        const promise: ?[]const u8 = if (wait) null else writtenSet(t, function) orelse return;
-+        const promise: ?[]const u8 = if (wait) null else writtenSet(t, function) orelse "";
+== a value for a wait, or for another Io call only in a set written out (#284, #428)
+-        const promise = Promise.of(t, function);
+-        if (!wait and promise == null) return;
++        const promise = Promise.of(t, function);
 
 == a value written out, not one computed (#284)
 -            } else if (isAnswer(tree, instead)) {
