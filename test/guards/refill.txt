@@ -68,8 +68,8 @@ file src/refill.zig
 +        if (false and freed.reset) return true;
 
 == all of what it frees of its parameter, not some (#476)
--        entry.value_ptr.* = entry.value_ptr.* and resets.?.after(t, at, operand, name);
-+        entry.value_ptr.* = entry.value_ptr.* or resets.?.after(t, at, operand, name);
+-        entry.value_ptr.* = entry.value_ptr.* and resets.?.after(tree, at, operand, name);
++        entry.value_ptr.* = entry.value_ptr.* or resets.?.after(tree, at, operand, name);
 
 == a parameter freed itself, which no store resets (#476)
 -        if (t.nodeTag(freed) == .identifier) return false;
@@ -86,3 +86,19 @@ file src/refill.zig
 == a statement that never returns ends its way (#476)
 -        if (paths.neverReturns(w.rule.types, node)) way.left = true;
 +        if (false and paths.neverReturns(w.rule.types, node)) way.left = true;
+
+== a type's own free, handed the allocator it frees with
+-    const own = receiver != operand and isAllocator(t, operand) and !isAllocator(t, receiver);
++    const own = false and receiver != operand and isAllocator(t, operand) and !isAllocator(t, receiver);
+
+== what an allocator is named for, freed by one
+-    const own = receiver != operand and isAllocator(t, operand) and !isAllocator(t, receiver);
++    const own = receiver != operand and isAllocator(t, operand);
+
+== a pointer the file declares, which is no allocator whatever its name
+-    if (t.typeOf(node, 0)) |of| return syntax.lastNameIs(tree, of, "Allocator");
++    if (t.typeOf(node, 0)) |of| if (syntax.lastNameIs(tree, of, "Allocator")) return true;
+
+== memory, which is what a pool's alloc gives
+-    if (tree.fullCall(&buffer, given)) |call| return namedAs(tree, call.ast.fn_expr, &.{"allocator"});
++    if (tree.fullCall(&buffer, given)) |call| return namedAs(tree, call.ast.fn_expr, &.{ "allocator", "alloc" });

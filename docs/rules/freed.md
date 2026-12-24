@@ -106,8 +106,10 @@ loop walks, and one reset each turn for what a turn makes.
 
 ## What freed reports
 
-`defer x.deinit(...)`, `defer a.free(x)`, `defer a.destroy(x)` or
-`defer a.rawFree(x, ...)`, where `x` is a name or a field of one
+`defer x.deinit(...)`, `defer a.free(x)`, `defer a.destroy(x)`,
+`defer a.rawFree(x, ...)` or a type's own `defer x.free(gpa)`, handed the
+allocator ([#521](https://github.com/kmoneil/zigvet/issues/521)), where
+`x` is a name or a field of one
 (`self.list`), then a `return` later in the same block, before anything
 assigns to `x` or to what holds it, whose value is a view of `x`: `x`
 itself, `x.items`, `.ptr` of a view, a slice or `&` of an element of one,

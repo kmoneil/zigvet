@@ -138,9 +138,9 @@ const Rule = struct {
     /// `undefined` (`std.ArrayList(u8)`).
     fn byStd(r: *Rule, node: Node.Index) Allocator.Error!?Release {
         const tree = r.tree;
-        const call, const operand = refill.releaseCall(tree, node) orelse return null;
+        const call, const operand = refill.releaseCall(r.types, node) orelse return null;
         const place = placeOf(tree, operand) orelse return null;
-        if (isDeinit(tree, call)) {
+        if (refill.isDeinit(tree, call)) {
             const type_expr = r.types.typeOf(place, 0) orelse return null;
             return if (isStdContainer(tree, type_expr)) .{ .call = call, .place = place } else null;
         }
@@ -320,7 +320,7 @@ fn useOf(t: types.Types, node: Node.Index, place: Node.Index) ?Use {
     const tree = t.tree;
     // `self.* = .{};` stores to all of it and reads nothing.
     if (readsThrough(tree, node, place) and !(syntax.covers(tree, node, place) and t.isStoredTo(node))) return .{ .at = tree.firstToken(node), .node = node, .read = true };
-    if (!ends(tree, node, place)) return null;
+    if (!ends(t, node, place)) return null;
     // A store comes after its value is read: `p = p.next.?` reads `p`.
     const stores = tree.nodeTag(node) == .assign or tree.nodeTag(node) == .assign_destructure;
     return .{ .at = if (stores) tree.lastToken(node) else tree.firstToken(node), .node = node, .read = false };
@@ -345,7 +345,8 @@ fn readsThrough(tree: *const Ast, node: Node.Index, place: Node.Index) bool {
 
 /// Whether `node` gives `place` something new, a store to all of it or
 /// the taking of its address (`covers`), or releases it again.
-fn ends(tree: *const Ast, node: Node.Index, place: Node.Index) bool {
+fn ends(t: types.Types, node: Node.Index, place: Node.Index) bool {
+    const tree = t.tree;
     return switch (tree.nodeTag(node)) {
         .assign, .assign_destructure => {
             var stores = syntax.stores(tree, node);
@@ -354,7 +355,7 @@ fn ends(tree: *const Ast, node: Node.Index, place: Node.Index) bool {
         },
         .address_of => syntax.covers(tree, tree.nodeData(node).node, place),
         .call_one, .call_one_comma, .call, .call_comma => {
-            _, const operand = refill.releaseCall(tree, node) orelse return false;
+            _, const operand = refill.releaseCall(t, node) orelse return false;
             return same(tree, operand, place);
         },
         else => false,
@@ -374,7 +375,7 @@ fn destroyedParam(t: types.Types, fn_decl: Node.Index) ?usize {
     for (statements, 0..) |statement, i| {
         var s = statement;
         if (tree.nodeTag(s) == .@"defer") s = tree.nodeData(s).node;
-        const name = freedName(tree, s, i + 1 == statements.len) orelse continue;
+        const name = freedName(t, s, i + 1 == statements.len) orelse continue;
         var params = proto.iterate(tree);
         var index: usize = 0;
         while (params.next()) |param| : (index += 1) {
@@ -400,26 +401,19 @@ fn mayReturn(t: types.Types, statements: []const Node.Index) bool {
 /// `p.* = undefined` when it is the `last` statement, since a function
 /// that starts so fills it in after (`initHeader`). Not `p` of
 /// `p.deinit()`, which may free only what `p` holds.
-fn freedName(tree: *const Ast, statement: Node.Index, last: bool) ?[]const u8 {
+fn freedName(t: types.Types, statement: Node.Index, last: bool) ?[]const u8 {
+    const tree = t.tree;
     if (tree.nodeTag(statement) == .assign) {
         const lhs, const rhs = tree.nodeData(statement).node_and_node;
         if (!last or tree.nodeTag(lhs) != .deref or !syntax.isName(tree, rhs, "undefined")) return null;
         const pointer = tree.nodeData(lhs).node;
         return if (tree.nodeTag(pointer) == .identifier) tree.tokenSlice(tree.nodeMainToken(pointer)) else null;
     }
-    const call, const operand = refill.releaseCall(tree, statement) orelse return null;
-    if (isDeinit(tree, call) or tree.nodeTag(operand) != .identifier or allocatorLike(tree, operand)) return null;
+    const call, const operand = refill.releaseCall(t, statement) orelse return null;
+    if (refill.isDeinit(tree, call) or tree.nodeTag(operand) != .identifier or allocatorLike(tree, operand)) return null;
     var buffer: [1]Node.Index = undefined;
     if (!allocatorLike(tree, tree.nodeData(tree.fullCall(&buffer, call).?.ast.fn_expr).node_and_token[0])) return null;
     return tree.tokenSlice(tree.nodeMainToken(operand));
-}
-
-/// Whether `call` is `x.deinit(...)`.
-fn isDeinit(tree: *const Ast, call: Node.Index) bool {
-    var buffer: [1]Node.Index = undefined;
-    const full = tree.fullCall(&buffer, call).?;
-    if (tree.nodeTag(full.ast.fn_expr) != .field_access) return false;
-    return std.mem.eql(u8, tree.tokenSlice(tree.nodeData(full.ast.fn_expr).node_and_token[1]), "deinit");
 }
 
 /// `node`, through parentheses, when it is a name or a field of one

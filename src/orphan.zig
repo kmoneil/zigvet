@@ -380,8 +380,8 @@ fn armed(tree: *const Ast, node: Node.Index) ?Node.Index {
 /// Whether `node` is a call that releases something, or a block of them.
 fn onlyReleases(tree: *const Ast, node: Node.Index) bool {
     var buffer: [2]Node.Index = undefined;
-    const statements = tree.blockStatements(&buffer, node) orelse return refill.releaseCall(tree, node) != null;
-    for (statements) |statement| if (refill.releaseCall(tree, statement) == null) return false;
+    const statements = tree.blockStatements(&buffer, node) orelse return refill.isRelease(tree, node);
+    for (statements) |statement| if (!refill.isRelease(tree, statement)) return false;
     return true;
 }
 

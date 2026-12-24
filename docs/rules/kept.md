@@ -45,8 +45,10 @@ or to undo the store in an `errdefer` after it
 
 ## What kept reports
 
-An `errdefer` of `x.free(name)`, `x.destroy(name)`, `x.rawFree(name, ...)`
-or `name.deinit(...)`, alone or in a block, and after it a store of `name`
+An `errdefer` of `x.free(name)`, `x.destroy(name)`, `x.rawFree(name, ...)`,
+`name.deinit(...)` or a type's own `name.free(gpa)`, handed the allocator
+([#521](https://github.com/kmoneil/zigvet/issues/521)),
+alone or in a block, and after it a store of `name`
 itself: handed to `append`, `appendAssumeCapacity`, `insert`, `put`,
 `putAssumeCapacity` or `putNoClobber`, as an argument or a field of one
 (`.{ .name = name }`), or assigned to a field, what a pointer points at or

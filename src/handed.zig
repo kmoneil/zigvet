@@ -58,7 +58,7 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
     for (tree.nodes.items(.tag), 0..) |tag, i| {
         if (tag != .@"errdefer") continue;
         const node: Node.Index = @fromBackingInt(@intCast(i));
-        const name = kept.freedName(tree, tree.nodeData(node).node) orelse continue;
+        const name = kept.freedName(t, tree.nodeData(node).node) orelse continue;
         try rule.freed(node, name);
     }
 }
@@ -230,7 +230,7 @@ const Rule = struct {
         const tree = r.tree;
         var nodes = r.types.within(tree.nodeData(fn_decl).node_and_node[1], .and_defers);
         while (nodes.next()) |node| {
-            _, const operand = refill.releaseCall(tree, node) orelse continue;
+            _, const operand = refill.releaseCall(r.types, node) orelse continue;
             if (tree.nodeTag(operand) != .field_access) continue;
             const lhs, const field = tree.nodeData(operand).node_and_token;
             if (!syntax.isName(tree, lhs, param)) continue;

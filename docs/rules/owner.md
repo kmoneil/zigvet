@@ -45,8 +45,11 @@ frees, or carries one: its address (`&list`), a field of an initializer,
 as deep as they nest (`.{ .state = .{ .items = items } }`), or a local
 made from one of those that nothing assigns to before the call.
 A function takes a parameter on failure when an `errdefer` in it frees
-the parameter (`x.free(p)`, `x.destroy(p)`, `x.rawFree(p, ...)` or
-`p.deinit(...)`) and something after it can fail: a `try` or a
+the parameter (`x.free(p)`, `x.destroy(p)`, `x.rawFree(p, ...)`,
+`p.deinit(...)` or a type's own `p.free(gpa)`, which frees `p` and never
+the allocator it is handed,
+[#521](https://github.com/kmoneil/zigvet/issues/521))
+and something after it can fail: a `try` or a
 `return error.X`. It takes it too when it releases the parameter itself,
 or a local copy of it, by hand or in a `defer`, with one of those calls or
 with a call whose name says it releases, handed it as its only argument or
@@ -111,7 +114,7 @@ assignment to it; and a function declared in another file.
 Over Zig 0.17.0's standard library and compiler sources and the
 application repos, owner reports three, all real: two in two application
 repos, and a copy of one of them another keeps. Over fourteen well-known
-public Zig projects, six, all real, in one compiler, two of them in its
+public Zig projects, seven, all real, in one compiler, two of them in its
 tests.
 
 [All rules](index.md)

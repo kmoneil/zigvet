@@ -104,8 +104,8 @@ file src/kept.zig
 +        for (naming[0 * after ..]) |node| {
 
 == undone by a call, not freed by it
--            if (refill.releaseCall(tree, node) != null) continue;
-+            if (false and refill.releaseCall(tree, node) != null) continue;
+-            if (refill.isRelease(tree, node)) continue;
++            if (false and refill.isRelease(tree, node)) continue;
 
 == undone by a call handed what was stored
 -            for (call.ast.params) |param| if (syntax.isName(tree, param, name)) return true;
