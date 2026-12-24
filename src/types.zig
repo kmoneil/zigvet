@@ -43,7 +43,12 @@ pub const Types = struct {
 
     /// Where `node` writes the name `name`, in source order.
     pub fn mentionsIn(t: Types, node: Node.Index, name: []const u8) []const Word {
-        return t.words.?.between(t.tree, name, t.tree.firstToken(node), t.tree.lastToken(node));
+        return t.mentionsBetween(t.tree.firstToken(node), t.tree.lastToken(node), name);
+    }
+
+    /// Those from the token `first` to the token `last`.
+    pub fn mentionsBetween(t: Types, first: Ast.TokenIndex, last: Ast.TokenIndex, name: []const u8) []const Word {
+        return t.words.?.between(t.tree, name, first, last);
     }
 
     /// What assigns to a place or takes the address of one with its

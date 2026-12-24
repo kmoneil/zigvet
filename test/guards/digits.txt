@@ -88,61 +88,157 @@ file src/digits.zig
 +    return ints.constant(t, node, 0) != null;
 
 == the text's length held before the loop
--        if (try f.isHeld(at, n, held)) return true;
-+        if (false and try f.isHeld(at, n, held)) return true;
+-        return least(try f.compared(at, bare), try f.mostOf(at, bare, depth));
++        return f.mostOf(at, bare, depth);
 
 == a length held where the loop is
--                if (most <= held orelse most and paths.holdsAt(t, length.node, when, at)) return true;
-+                if (most <= held orelse most) return true;
+-                if (paths.holdsAt(t, length.node, when, at)) fewest = least(fewest, limit);
++                fewest = least(fewest, limit);
 
 == a length held to what the type has room for
--                if (most <= held orelse most and paths.holdsAt(t, length.node, when, at)) return true;
-+                if ((true or most <= held orelse most) and paths.holdsAt(t, length.node, when, at)) return true;
+-            if (most) |characters| if (characters <= step.held(tree) orelse characters) continue;
++            if (most != null) continue;
 
 == the length of the same text
--            if (!syntax.sameTokens(tree, length.text, text)) continue;
-+            if (false and !syntax.sameTokens(tree, length.text, text)) continue;
+-            if (!text.isWritten(tree, length.text) and !text.isWritten(tree, padded orelse continue)) continue;
++            if (false and !text.isWritten(tree, padded orelse continue)) continue;
+
+== the text without the zeros it starts with (#522)
+-            if (!text.isWritten(tree, length.text) and !text.isWritten(tree, padded orelse continue)) continue;
++            if (!text.isWritten(tree, length.text) and (true or !text.isWritten(tree, padded orelse continue))) continue;
+
+== zeros that add nothing, only to a number that is 0 (#522)
+-            const padded = if (text.from_zero) length.padded else null;
++            const padded = length.padded;
+
+== a number declared as another than 0 (#522)
+-        if (ints.constant(t, init, 0) != 0) return false;
++        if (false and ints.constant(t, init, 0) != 0) return false;
+
+== a number set since, or read into by a loop around the loop (#522)
+-        return t.mentionsBetween(first, last, t.tree.getNodeSource(s.number)).len == 0;
++        return t.mentionsBetween(first, last, "").len == 0;
+
+== a trim of zeros, not of other characters (#522)
+-        return if (std.mem.eql(u8, tree.getNodeSource(call.ast.params[2]), "\"0\"")) whole else null;
++        return whole;
+
+== a trim of the start, not of the end (#522)
+-        if (!syntax.lastNameIs(tree, call.ast.fn_expr, "trimStart") and !syntax.lastNameIs(tree, call.ast.fn_expr, "trimLeft")) return null;
++        if (false and !syntax.lastNameIs(tree, call.ast.fn_expr, "trimStart")) return null;
+
+== a length by a name (#522)
+-            if (tree.nodeTag(n) != .identifier) return null;
++            if (true or tree.nodeTag(n) != .identifier) return null;
+
+== a trim by a name (#522)
+-        const value = if (tree.nodeTag(n) == .identifier) ints.unparen(tree, t.localConst(n) orelse return null) else n;
++        const value = if (false and tree.nodeTag(n) == .identifier) ints.unparen(tree, t.localConst(n) orelse return null) else n;
+
+== what a trim gives is no longer than what it is given (#522)
+-        if (trimmed(tree, call)) |whole| return f.most(at, text.in(whole), depth + 1);
++        if (false) if (trimmed(tree, call)) |whole| return f.most(at, text.in(whole), depth + 1);
 
 == a length that the text is under, not over
 -            .ne, .gt, .ge => null,
 +            .ne, .gt, .ge => k,
 
 == a function every call of which gives a short text
--                return f.everyCall(function, index, held, depth);
-+                return false and try f.everyCall(function, index, held, depth);
+-                return if (text.part == null) f.mostGiven(.{ .function = function, .parameter = index, .from_zero = text.from_zero }, depth) else null;
++                return if (false) f.mostGiven(.{ .function = function, .parameter = index, .from_zero = text.from_zero }, depth) else null;
+
+== a part of what a function is given is not all of it (#523)
+-                return if (text.part == null) f.mostGiven(.{ .function = function, .parameter = index, .from_zero = text.from_zero }, depth) else null;
++                return f.mostGiven(.{ .function = function, .parameter = index, .from_zero = text.from_zero }, depth);
 
 == a pub function, which others call
--        if (tree.fullFnProto(&buffer, function).?.visib_token != null) return false;
-+        if (false and tree.fullFnProto(&buffer, function).?.visib_token != null) return false;
+-        if (tree.fullFnProto(&buffer, asked.function).?.visib_token != null) return null;
++        if (false and tree.fullFnProto(&buffer, asked.function).?.visib_token != null) return null;
 
 == a call in a test says nothing of the rest
 -            if (f.t.inTest(node)) continue;
 +            if (false and f.t.inTest(node)) continue;
 
 == every call, not one of them
--            if (!try f.short(call.node, params[index - call.receiver], held, depth + 1)) return false;
-+            if (!try f.short(call.node, params[index - call.receiver], held, depth + 1)) continue;
+-            longest = greatest(longest, try f.most(call.node, text, depth + 1));
++            longest = greatest(longest, try f.most(call.node, text, depth + 1) orelse 0);
 
 == a fixed width that the type has room for
--                if (syntax.width(tree, slice)) |width| return width <= held orelse width;
-+                if (syntax.width(tree, slice)) |_| return true;
+-                return syntax.width(tree, slice) orelse if (endsPast(t, slice)) 0 else null;
++                return if (syntax.width(tree, slice) != null or endsPast(t, slice)) 0 else null;
 
 == a string written out
--            .string_literal => return true,
-+            .string_literal => return false,
+-            .string_literal => return 0,
++            .string_literal => return null,
 
 == an end that is so many past the start
--                return endsPast(t, slice);
-+                return false;
+-                return syntax.width(tree, slice) orelse if (endsPast(t, slice)) 0 else null;
++                return syntax.width(tree, slice);
 
 == a method's receiver is not one of the call's arguments
--            if (!try f.short(call.node, params[index - call.receiver], held, depth + 1)) return false;
-+            if (!try f.short(call.node, params[@min(index, params.len - 1)], held, depth + 1)) return false;
+-            const text: Text = .{ .node = params[asked.parameter - call.receiver], .from_zero = asked.from_zero };
++            const text: Text = .{ .node = params[@min(asked.parameter, params.len - 1)], .from_zero = asked.from_zero };
 
 == numbers past the first eight of one loop, each a walk of it
 -        if (seen.value_ptr.* == most_numbers) continue;
 +        if (false and seen.value_ptr.* == most_numbers) continue;
 
 == lengths past the first sixty-four of one function, each asked where it holds
--            if (asked == most_lengths) return true;
-+            if (false and asked == most_lengths) return true;
+-            if (asked == most_lengths) return 0;
++            if (false and asked == most_lengths) return 0;
+
+== what a function of the file returns, followed into it (#523)
+-        const function, _ = f.t.callee(call.ast.fn_expr) orelse return null;
++        const function, _ = f.t.callee(if (true) return null else call.ast.fn_expr) orelse return null;
+
+== every return, not one of them (#523)
+-            longest = greatest(longest, try f.most(node, text.in(value), depth + 1));
++            longest = greatest(longest, try f.most(node, text.in(value), depth + 1) orelse 0);
+
+== a return of null or of an error gives no text (#523)
+-            if (tree.nodeData(node).opt_node.unwrap()) |value| if (tree.nodeTag(value) == .error_value or syntax.isName(tree, value, "null")) continue;
++            if (false) continue;
+
+== returns past the first sixteen of one function, each asked for what it gives (#523)
+-        if (returns.len > most_returns) return 0;
++        if (false and returns.len > most_returns) return 0;
+
+== the part that is read, by its name (#523)
+-        return std.mem.eql(u8, other, part) and syntax.sameTokens(tree, of, text.node);
++        return other.len > 0 and part.len > 0 and syntax.sameTokens(tree, of, text.node);
+
+== a part of the same (#523)
+-        return std.mem.eql(u8, other, part) and syntax.sameTokens(tree, of, text.node);
++        return std.mem.eql(u8, other, part) and (true or syntax.sameTokens(tree, of, text.node));
+
+== an index that is the same wherever it is written (#523)
+-                return if (tree.nodeTag(index) == .number_literal) .{ of, tree.getNodeSource(index) } else null;
++                return .{ of, tree.getNodeSource(index) };
+
+== a part, not the array or the struct it is in (#523)
+-        if (text.part != null) return f.most(at, text.value(tree) orelse return null, depth + 1);
++        if (false and text.part != null) return f.most(at, text.value(tree) orelse return null, depth + 1);
+
+== fields past the first sixty-four of a struct, each read for its name (#523)
+-        for (init.ast.fields[0..@min(init.ast.fields.len, most_fields)]) |field| {
++        for (init.ast.fields) |field| {
+
+== the part's own value in an array written out (#523)
+-            return if (index < init.ast.elements.len) .{ .node = init.ast.elements[index], .from_zero = text.from_zero } else null;
++            return if (index < init.ast.elements.len) .{ .node = init.ast.elements[0], .from_zero = text.from_zero } else null;
+
+== the part's own value in a struct written out (#523)
+-            if (std.mem.eql(u8, tree.tokenSlice(tree.firstToken(field) - 2), part)) return .{ .node = field, .from_zero = text.from_zero };
++            if (part.len > 0) return .{ .node = field, .from_zero = text.from_zero };
+
+== a name that an if or a while captures (#523)
+-        if (types.captureAt(tree, payload orelse continue, name) != null) return tested;
++        if (types.captureAt(tree, payload orelse continue, name) != null) return if (false) tested else null;
+
+== what stands in for nothing, where the function goes on with it (#523)
+-                if (paths.leaves(t, other)) return f.most(at, text.in(value), depth + 1);
++                if (true or paths.leaves(t, other)) return f.most(at, text.in(value), depth + 1);
+
+== what stands in for nothing, where it leaves (#523)
+-                if (paths.leaves(t, other)) return f.most(at, text.in(value), depth + 1);
++                if (false and paths.leaves(t, other)) return f.most(at, text.in(value), depth + 1);
