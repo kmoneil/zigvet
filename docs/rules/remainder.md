@@ -37,21 +37,36 @@ does not overflow, and one that cannot overflow.
 
 `a - q * d` or `a - d * q`, with plain `-` and `*`, where `q` is
 `@divFloor(a, d)`, written in place or as a local's initializer, and `a`
-and `d` are the same tokens in both. `a` has to be a parameter of the
-function, or a place reached from one (`s.at`, `at.*`), declared a signed
-integer by what the file shows of its type, with nothing assigned to it
-or to the local between the division and the subtraction.
+and `d` are the same tokens in both. `a` has to be a signed integer the
+function is handed, by what the file shows of its type:
 
-A parameter is what the function cannot bound: its caller picks it. A
-local is what the function computed, and its range is the computation's,
-which the syntax does not show.
+- a parameter, or a place reached from one (`s.at`, `at.*`);
+- a `const` local that is a copy of one, or a sum or difference of them
+  and of numbers written out (`const local = parts.sec + parts.offset;`),
+  which comes as near the minimum as what it is made of.
+
+Nothing may be assigned to it, or to the quotient's local, between the
+division and the subtraction.
+
+What the function is handed, it cannot bound: its caller picks it. What it
+computed any other way has the computation's range, which the syntax does
+not show.
 
 Not reported:
 
-- a dividend that is a local, such as the `z` and `y` of Howard Hinnant's
+- a dividend the function computed: a quotient, a call's result, a cast, an
+  `@max`, an `if`, or a local declared wider than what it is given
+  (`const y: i64 = year;` of a `year: i32`);
+- one with enough added to it that no multiple of the divisor is below the
+  minimum, whatever it is made from, such as the `z` of Howard Hinnant's
   date algorithms (`const z = days + 719468;`, then
-  `z - @divFloor(z, 146097) * 146097`), made from a day count that is
-  itself a quotient, or from a year widened from an `i32`;
+  `z - @divFloor(z, 146097) * 146097`);
+- one the function holds up from the minimum before the subtraction, by
+  comparing it, or what it is a sum of, with a number or a name that is not
+  its own (`if (t < 0) return null;`, `assert(t > limits.first)`). One held
+  only from above is reported. After sixty-four comparisons, every dividend
+  is taken to be held;
+- a divisor that is a power of two, which divides the minimum;
 - a product made in a wider type than the dividend's, where it fits: the
   quotient's local is declared one (`const days: i64 = @divFloor(secs,
   86400);` of a `secs: i32`), or the divisor is;
@@ -77,16 +92,20 @@ The line and column are the subtraction's.
 remainder was written for the date formatting of an application framework
 ([#239](https://github.com/kmoneil/zigvet/issues/239)), the two
 statements above, on a timestamp an app may take from a request. Over
-eleven application repos it reports that one and one other, both real: a
+eleven application repos it reported that one and one other, both real: a
 charting library's conversion of milliseconds since the epoch to a date
-and a time of day.
+and a time of day. Another date formatter had the same twice, for UTC and,
+thirteen lines below, for a zone, on a local that is the sum of the instant
+and the zone's offset. The second was found by eye, after the report of
+the first, and is why such a local counts
+([#520](https://github.com/kmoneil/zigvet/issues/520)).
 
-Over Zig 0.17.1's standard library and compiler sources and fourteen
-well-known public Zig projects it reports nothing. Taking a local as the
-dividend too, whatever its type, adds sixteen reports over the same code,
-and nothing its authors would call a bug: thirteen are the `z` and `y` of
-Hinnant's algorithms, made from a day count or a year that a timestamp's
-range or a date's digits already bound, one is a reading of the wall
-clock, and two are pixel offsets in a terminal editor.
+All of those are fixed. Over Zig 0.17.1's standard library and compiler
+sources, the same repos and fourteen well-known public Zig projects,
+seventeen remainders by hand are left, and it reports none: thirteen are
+the `z` and `y` of Hinnant's algorithms, one is a reading of the wall
+clock, and three are pixel offsets in a terminal editor. Four of the `z`
+are made from a day count that is a parameter. They would be reported if
+what is added to it did not count, and none of them can overflow.
 
 [All rules](index.md)

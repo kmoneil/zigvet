@@ -160,6 +160,12 @@ pub fn unsignedBits(tree: *const Ast, type_expr: Node.Index) ?u16 {
     return bitsAfter(tree, type_expr, 'u');
 }
 
+/// The bits of the signed integer type `type_expr` names (`i64`), when it
+/// names one; not `isize` or C's, whose width is the target's.
+pub fn signedBits(tree: *const Ast, type_expr: Node.Index) ?u16 {
+    return bitsAfter(tree, type_expr, 'i');
+}
+
 /// The bits of the integer type `type_expr` names with the letter `sign`
 /// (`i` or `u`) and digits: 64 of `i64`.
 fn bitsAfter(tree: *const Ast, type_expr: Node.Index, sign: u8) ?u16 {
