@@ -8,16 +8,16 @@ file src/kept.zig
 +            if (false and !callersKeep(tree, r.types.parents, store.holder)) continue;
 
 == a function that makes what it stores in
--            if (try r.initializes(errdefer_node, store.holder)) continue;
-+            if (false and r.initializes(errdefer_node, store.holder)) continue;
+-            if (try r.initializes(block, store.holder)) continue;
++            if (false and try r.initializes(block, store.holder)) continue;
 
 == a store another defer undoes
--            if (try r.undone(errdefer_node, store.node, name, store.holder, point)) continue;
-+            if (false and try r.undone(errdefer_node, store.node, name, store.holder, point)) continue;
+-            if (try r.undone(errdefer_node, store.node, freed.root, store.holder, point)) continue;
++            if (false and try r.undone(errdefer_node, store.node, freed.root, store.holder, point)) continue;
 
 == a store after the errdefer, not before it
--        var nodes = r.types.naming(statements[at + 1 ..], name, .no_defers);
-+        var nodes = r.types.naming(statements[at * 0 ..], name, .no_defers);
+-        for (stores[after..]) |*exposed| {
++        for (stores[after * 0 ..]) |*exposed| {
 
 == a field of a local, not of a parameter (#429)
 -            if (r.types.localInit(root) == null) continue;

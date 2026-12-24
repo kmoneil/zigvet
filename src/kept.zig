@@ -143,6 +143,13 @@ const Store = struct {
     holder: Node.Index,
 };
 
+/// A store of what a block's errdefers free, where the caller keeps it.
+const Exposed = struct {
+    store: Store,
+    /// What fails after it, once asked for; the inner null for nothing.
+    fails: ??Node.Index = null,
+};
+
 /// What an errdefer frees, as written (`copy`, `it.name`), and the
 /// variable that is or holds it (`copy`, `it`): a store of either keeps
 /// what is freed.
@@ -164,6 +171,8 @@ const Rule = struct {
     defers: std.AutoHashMapUnmanaged(Node.Index, []const Node.Index) = .empty,
     /// What `allNaming` found in each, by where it first mentions the name.
     naming: std.AutoHashMapUnmanaged(struct { Node.Index, Ast.TokenIndex }, []const Node.Index) = .empty,
+    /// What `storesIn` found in each block, by what is freed, as written.
+    stored: std.AutoHashMapUnmanaged(Node.Index, std.StringHashMapUnmanaged([]Exposed)) = .empty,
 
     /// The field of a local that an errdefer's `deferred` frees, when it
     /// frees no name (#429): `it.name` of `errdefer gpa.free(it.name);`
@@ -188,34 +197,52 @@ const Rule = struct {
     /// where the caller keeps it and something fails after the store with
     /// the errdefer armed. Whether it reported.
     fn errdeferred(r: *Rule, errdefer_node: Node.Index, freed: Freed) Allocator.Error!bool {
-        const name = freed.root;
         const tree = r.tree;
         const block = r.types.parents[@backingInt(errdefer_node)].unwrap() orelse return false;
-        var buffer: [2]Node.Index = undefined;
-        const statements = tree.blockStatements(&buffer, block) orelse return false;
-        const at = std.mem.findScalar(Node.Index, statements, errdefer_node) orelse return false;
+        const stores = try r.storesIn(block, freed);
         // A store before the errdefer may be of another binding of the
         // name, a capture of a loop that ended before it was declared.
-        var nodes = r.types.naming(statements[at + 1 ..], name, .no_defers);
-        while (nodes.next()) |node| {
-            const store = r.storeOf(node, freed) orelse continue;
-            if (!callersKeep(tree, r.types.parents, store.holder)) continue;
-            if (try r.initializes(errdefer_node, store.holder)) continue;
-            const holder = tree.getNodeSource(store.holder);
-            const point = r.failsAfter(store.node, block, freed) orelse continue;
-            if (try r.undone(errdefer_node, store.node, name, store.holder, point)) continue;
+        const armed: Place = .{ .tree = tree, .token = tree.nodeMainToken(errdefer_node) };
+        const after = std.sort.lowerBound(Exposed, stores, armed, Place.orderStore);
+        for (stores[after..]) |*exposed| {
+            const store = exposed.store;
+            if (exposed.fails == null) exposed.fails = r.failsAfter(store.node, block, freed);
+            const point = exposed.fails.? orelse continue;
+            if (try r.undone(errdefer_node, store.node, freed.root, store.holder, point)) continue;
             try r.findings.append(r.arena, .{
-                .offset = tree.tokenStart(tree.nodeMainToken(errdefer_node)),
+                .offset = tree.tokenStart(armed.token),
                 .hint = hint,
                 .detail = .{ .kept = .{
                     .name = freed.place,
-                    .holder = holder,
+                    .holder = tree.getNodeSource(store.holder),
                     .fails = try r.what(point),
                 } },
             });
             return true;
         }
         return false;
+    }
+
+    /// Where `block` stores `freed` for its caller to keep, in source order.
+    /// The same for each errdefer in it that frees this, so read once: there
+    /// may be thousands of them.
+    fn storesIn(r: *Rule, block: Node.Index, freed: Freed) Allocator.Error![]Exposed {
+        const tree = r.tree;
+        const in_block = try r.stored.getOrPut(r.arena, block);
+        if (!in_block.found_existing) in_block.value_ptr.* = .empty;
+        const known = try in_block.value_ptr.getOrPut(r.arena, freed.place);
+        if (known.found_existing) return known.value_ptr.*;
+        var found: std.ArrayList(Exposed) = .empty;
+        var buffer: [2]Node.Index = undefined;
+        var nodes = r.types.naming(tree.blockStatements(&buffer, block) orelse &.{}, freed.root, .no_defers);
+        while (nodes.next()) |node| {
+            const store = r.storeOf(node, freed) orelse continue;
+            if (!callersKeep(tree, r.types.parents, store.holder)) continue;
+            if (try r.initializes(block, store.holder)) continue;
+            try found.append(r.arena, .{ .store = store });
+        }
+        known.value_ptr.* = found.items;
+        return found.items;
     }
 
     /// Reports `errdefer_node`, which frees `operand`, if `operand` is
@@ -415,6 +442,10 @@ const Rule = struct {
 
         fn order(p: Place, node: Node.Index) std.math.Order {
             return std.math.order(p.token, p.tree.nodeMainToken(node));
+        }
+
+        fn orderStore(p: Place, exposed: Exposed) std.math.Order {
+            return p.order(exposed.store.node);
         }
     };
 
@@ -759,6 +790,18 @@ test "an errdefer frees a value by its own free, not the allocator that is hande
         \\fn open(self: *Store, gpa: Allocator) !void { const pair = try Pair.make(gpa); errdefer pair.free(gpa); self.gpa = gpa; try more(); self.pair = pair; }
         \\fn put(self: *Store, gpa: Allocator) !void { const pair = try Pair.make(gpa); errdefer pair.free(gpa); try self.pairs.append(gpa, pair); try more(); }
     , "2:79 pair self.pairs <- more fails\n");
+}
+
+test "each of a block's errdefers by the stores after it, which are read once for them all (#521)" {
+    try expectKept(
+        \\fn three(self: *S, gpa: Allocator, v: []u8) !void { errdefer gpa.free(v); self.a = v; errdefer gpa.free(v); self.b = v; errdefer gpa.free(v); try work(); }
+        \\fn two(self: *S, gpa: Allocator, v: It) !void { errdefer gpa.free(v.a); const it: It = .{ .a = v.a }; errdefer gpa.free(it.a); self.it = it; errdefer gpa.free(it.b); try work(); }
+    ,
+        \\1:53 v self.a <- work fails
+        \\1:87 v self.b <- work fails
+        \\2:103 it.a self.it <- work fails
+        \\
+    );
 }
 
 test "an errdefer frees a field of a local after the local went where the caller keeps it (#429)" {
