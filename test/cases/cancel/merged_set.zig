@@ -2,8 +2,8 @@
 // whose error set is a merge of sets known whole, none with
 // error.Canceled (#425): `error{...} || Allocator.Error`, by a name or
 // written in the signature, which is how most functions that allocate
-// are declared. Not reported when a part of the merge may hold
-// error.Canceled.
+// are declared. Not reported when a part of the merge is from elsewhere,
+// and may hold error.Canceled.
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -18,11 +18,7 @@ fn written(file: Io.File, io: Io, bytes: []const u8, at: u64) (error{SpoolFailed
     file.writePositionalAll(io, bytes, at) catch return error.SpoolFailed;
 }
 
-// Not reported: a part that holds error.Canceled, and one from elsewhere.
-fn cancelable(file: Io.File, io: Io, bytes: []const u8, at: u64) (error{SpoolFailed} || Io.Cancelable)!void {
-    file.writePositionalAll(io, bytes, at) catch return error.SpoolFailed;
-}
-
+// Not reported: a part from elsewhere.
 fn elsewhere(file: Io.File, io: Io, bytes: []const u8, at: u64) (error{SpoolFailed} || Io.File.SeekError)!void {
     file.writePositionalAll(io, bytes, at) catch return error.SpoolFailed;
 }
@@ -30,7 +26,6 @@ fn elsewhere(file: Io.File, io: Io, bytes: []const u8, at: u64) (error{SpoolFail
 comptime {
     _ = &merged;
     _ = &written;
-    _ = &cancelable;
     _ = &elsewhere;
     // Allocator.Error is OutOfMemory alone: the switch names every error.
     const e: Allocator.Error = error.OutOfMemory;

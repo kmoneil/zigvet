@@ -7,8 +7,8 @@ parent: Rules
 
 In a task's loop, an `Io` call whose error is dropped with `catch {}` or
 `catch continue`. And anywhere, a wait whose error is returned as another,
-or any `Io` call's, in a function whose error set is written out without
-`error.Canceled`; and a wait whose handler returns a value in its place.
+or any `Io` call's, in a function whose error set is written out; and a
+wait whose handler returns a value in its place.
 
 ```zig
 fn worker(io: Io) void {
@@ -154,10 +154,10 @@ handler returning it:
 `return f(io) catch |err| switch (err) { ..., else => error.X };`.
 
 Any other `Io` call is reported the same way in a function whose error
-set is written out without `error.Canceled`
-([#271](https://github.com/kmoneil/zigvet/issues/271)): the signature
-promises the caller no cancel, so one the function meets comes back as
-something else.
+set is written out
+([#271](https://github.com/kmoneil/zigvet/issues/271)). Without
+`error.Canceled` in it, the signature promises the caller no cancel, so
+one the function meets comes back as something else:
 
 ```zig
 fn load(io: Io, gpa: Allocator) error{ OutOfMemory, Bad }![]u8 {
@@ -189,6 +189,26 @@ A canceled task that loads the roots is told the file was bad. The set is
 (`const Error = error{ NoRootCertificates };`, then `Error!void`). Let the
 cancel through with `error.Canceled => |e| return e` and add `Canceled` to
 the set.
+
+With `error.Canceled` in it
+([#524](https://github.com/kmoneil/zigvet/issues/524)), the signature
+promises the caller a cancel, and the one this call meets is not it:
+
+```zig
+pub const SpoolError = error{SpoolFailed} || Io.Cancelable;
+
+pub fn append(file: Io.File, io: Io, bytes: []const u8) SpoolError!void {
+    const at = file.length(io) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return error.SpoolFailed,
+    };
+    file.writePositionalAll(io, bytes, at) catch return error.SpoolFailed;
+}
+```
+
+Most functions that name it let it through at one call, as here, and miss
+it at another. A set names it in an `error{...}`, as `std.Io.Cancelable`,
+or by a name the file declares, in any part of a merge.
 
 `std.http.Client` holds its `Io` in a field, so its calls are passed none.
 They are known by the receiver's type instead
@@ -249,7 +269,7 @@ a `switch` on the error caught. The value is one written out: `true`,
 (`catch return .stale`).
 
 An `Io` call that is no wait, answered with a value, is reported in a
-function whose error set is written out without `error.Canceled`
+function whose error set is written out, with `error.Canceled` or without
 ([#428](https://github.com/kmoneil/zigvet/issues/428)), as one returned
 as another error is:
 
@@ -317,9 +337,8 @@ a function passed by name to a call (`io.concurrent(poll, ...)`,
 `fx.spawn(poll, ...)`), whose result is how a task answers its cancel, or
 a callback's caller's to read. Of other `Io` calls (a read, an open, a connect), one in a
 function whose error set is inferred (`!T`), declared in another file, or
-a merge with such a part (`error{Bad} || Io.Cancelable`,
-`error{Bad} || Io.File.OpenError`), any of which may hold
-`error.Canceled`; one in a test; and
+a merge with such a part (`error{Bad} || Io.File.OpenError`) and none that
+names `error.Canceled`, any of which may hold it; one in a test; and
 `concurrent`, which fails only for want of a thread. Those calls have many
 errors of their own, and the handler is written for them in code nothing
 cancels, the standard library's included. And a call, a wait or any
@@ -369,7 +388,7 @@ well-known public Zig projects. Read as any `Io` call under
 `catch return error.X`, the same code gives 196 more, 45 of them in the
 standard library (an `openFile`, a `length`, a `std.process.run`), which
 is why the rule stops at waits, unless the function's error set is
-written out without `error.Canceled`.
+written out.
 
 Read that way (#271), it adds 24 over the Zig 0.17.1 lib directory, eleven
 application repos and the fourteen public projects. Three are the issue's
@@ -399,6 +418,15 @@ application repos: the issue's `exists`, and a checker's "not run". Two
 are in Ghostty and one in Flow. Read in any function, a call answered
 with a value by a `catch` alone gives 186 over the same code, 110 of them
 from a function with no error set.
+
+A set that names `error.Canceled`, read as one that does not (#524), adds
+seventeen, sixteen of them errors renamed. Ten are in the Zig 0.17.1 lib
+directory, in the package fetcher, the fuzzer's coverage server and
+`std.zig`'s subprocess, and six in zls's reader of a build's
+configuration. Each is in a function that lets the cancel of its other
+calls through by name. The value is an application repo's, a process that
+"did not start", in a function whose comment says that a canceled request
+is `error.Canceled`.
 
 Of waits answered with a value (#284), it reports nothing over the Zig
 0.17.1 lib directory and the eleven application repos, and two over the
