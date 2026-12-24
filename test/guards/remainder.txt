@@ -3,17 +3,81 @@
 # must fail.
 file src/remainder.zig
 
-== a parameter, or reached from one, not a local the function computed
--        if (!isParameter(tree, function, wrap.rootName(tree, a) orelse continue)) continue;
-+        if (false and !isParameter(tree, function, wrap.rootName(tree, a) orelse continue)) continue;
-
 == declared a signed integer
--        if (!ints.isSignedInt(tree, declared) or widened(t, quotient, declared)) continue;
-+        if (widened(t, quotient, declared)) continue;
+-            return if (ints.isSignedInt(tree, declared)) .{ .type = declared } else null;
++            return .{ .type = declared };
+
+== a local that does not change, not a var (#520)
+-        const made = try r.of(t.localConst(place) orelse return null, depth + 1) orelse return null;
++        const made = try r.of(t.localInit(place) orelse return null, depth + 1) orelse return null;
+
+== a local of what the function is handed, not of what it computed (#520)
+-        const made = try r.of(t.localConst(place) orelse return null, depth + 1) orelse return null;
++        const made = try r.of(t.localConst(place) orelse return null, depth + 1) orelse Range{ .type = ints.declaredType(t, place, 0) orelse return null };
+
+== a local declared wider holds no more than what it is given (#520)
+-        if (t.bindingType(place, 0)) |declared| if (!ints.noWider(tree, declared, made.type)) return null;
++        if (t.bindingType(place, 0)) |declared| if (!ints.noWider(tree, declared, made.type)) return .{ .type = declared };
+
+== a sum of two whose wider type the file does not show (#520)
+-        return if (fits) r else if (holds) other else null;
++        return if (fits) r else if (holds) other else r;
+
+== the narrower part of a sum does not take it to the minimum (#520)
+-        if (fits and holds) return .{ .type = r.type, .low = nearest(r.low, other.low), .high = nearest(r.high, other.high) };
++        if (fits or holds) return .{ .type = r.type, .low = nearest(r.low, other.low), .high = nearest(r.high, other.high) };
+
+== what is added keeps it from the minimum (#520)
+-            .low = if (r.low) |low| (low +| up) -| down else null,
++            .low = if (r.low) |low| low -| down else null,
+
+== a multiple below the minimum, by the type's width and the divisor
+-    return low < (@as(u128, 1) << @intCast(bits - 1)) % d;
++    return low < d - 1;
+
+== with something added, a divisor the file does not show may be under it (#520)
+-    const d = ints.constant(t, divisor, 0) orelse return low == 0;
++    const d = ints.constant(t, divisor, 0) orelse return true;
+
+== with something added, a type of a width the file does not show (#520)
+-    if (bits == 0 or bits > 128) return low == 0 and !std.math.isPowerOfTwo(d);
++    if (bits == 0 or bits > 128) return !std.math.isPowerOfTwo(d);
+
+== a power of two divides the minimum, whatever the width
+-    if (bits == 0 or bits > 128) return low == 0 and !std.math.isPowerOfTwo(d);
++    if (bits == 0 or bits > 128) return low == 0;
+
+== a type of no bits, or of more than are counted
+-    if (bits == 0 or bits > 128) return low == 0 and !std.math.isPowerOfTwo(d);
++    if (bits > 128) return low == 0 and !std.math.isPowerOfTwo(d);
+
+== a divisor of zero, which Zig refuses
+-    if (d == 0) return false;
++    if (d == 0) return true;
+
+== held up from the minimum by a comparison
+-                    .gt, .ge => rest.low = null,
++                    .gt, .ge => {},
+
+== held from the maximum, for what is taken from another
+-                    .lt, .le => rest.high = null,
++                    .lt, .le => {},
+
+== equal to something is nowhere else
+-                    .eq => return held,
++                    .eq => {},
+
+== a sum that wraps, of what is held at both ends
+-        return if (r.low == null and r.high == null) r else .{ .type = r.type };
++        return .{ .type = r.type };
+
+== after more comparisons than are looked at
+-            if (asked == most) return held;
++            if (asked == most) break;
 
 == a product made in a wider type does not overflow (#500)
--        if (!ints.isSignedInt(tree, declared) or widened(t, quotient, declared)) continue;
-+        if (!ints.isSignedInt(tree, declared)) continue;
+-        if (!fallsBelow(t, range, quotient.divisor) or widened(t, quotient, range.type)) continue;
++        if (!fallsBelow(t, range, quotient.divisor)) continue;
 
 == the quotient's local is declared wider (#500)
 -        if (t.bindingType(local, 0)) |type_expr| if (!ints.noWider(t.tree, type_expr, declared)) return true;
