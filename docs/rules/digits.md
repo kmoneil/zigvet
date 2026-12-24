@@ -59,17 +59,26 @@ Not reported, where something bounds the digits or may:
 - the text's `.len` held before the loop to what the type has room for
   (`if (text.len > 9) return null;` for a `u32`), or compared with a limit
   whose value the file does not show;
+- the same without the zeros the text starts with, when the number is 0 at
+  the loop: they add nothing to it
+  (`if (std.mem.trimStart(u8, text, "0").len > 38) return error.TooLong;`
+  for an `i128`). A trim of the end, or of other characters, holds no
+  digits back;
 - a function that is not `pub`, when every call the file has of it gives
   it a text of a fixed width (`digits(text[0..4])`, a year), or one held
-  so. Calls in tests are not counted;
+  so, there or in the function of the file that returned it
+  (`const parts = split(text) orelse return null; digits(parts[0])`, where
+  `split` returns only after `if (parts[0].len > 2) return null;`). Calls
+  in tests are not counted;
 - a slice with an end (`text[a..b]`), an array, a local buffer the program
   printed the number to itself, and a `comptime` parameter;
 - `*|`, `+|`, `*%`, `+%`, `std.math.mul`, which say what happens, and a
   float, which does not overflow so;
 - another base, and `n *= 10;` with the digit added after;
-- numbers past the first eight of one loop, and a text in a function that
-  compares lengths more than 64 times before the loop, which keep a file
-  made to be slow from being so.
+- numbers past the first eight of one loop, a text in a function that
+  compares lengths more than 64 times before the loop, and one that a
+  function with more than sixteen `return`s gives, which keep a file made
+  to be slow from being so.
 
 ## The report
 

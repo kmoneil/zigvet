@@ -153,7 +153,7 @@ fn outOfReach(t: Types, place: Node.Index) bool {
 
 /// The tokens from `add` to `test_node`, widened to the whole of each loop
 /// in `function` around the test and not around the sum.
-fn between(tree: *const Ast, parents: []const Node.OptionalIndex, function: Node.Index, add: Node.Index, test_node: Node.Index) struct { Ast.TokenIndex, Ast.TokenIndex } {
+pub fn between(tree: *const Ast, parents: []const Node.OptionalIndex, function: Node.Index, add: Node.Index, test_node: Node.Index) struct { Ast.TokenIndex, Ast.TokenIndex } {
     const sum_at = tree.firstToken(add);
     var start = sum_at;
     var end = tree.firstToken(test_node);

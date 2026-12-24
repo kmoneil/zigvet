@@ -199,7 +199,7 @@ pub fn inside(tree: *const Ast, outer: Node.Index, node: Node.Index) bool {
 
 /// Whether nothing after `branch` runs once it has: it is a `return` and
 /// the like (`paths.ends`), or a block whose last statement is.
-fn leaves(t: Types, branch: Node.Index) bool {
+pub fn leaves(t: Types, branch: Node.Index) bool {
     var buffer: [2]Node.Index = undefined;
     const statements = t.tree.blockStatements(&buffer, branch) orelse return ends(t, branch);
     return statements.len > 0 and ends(t, statements[statements.len - 1]);
