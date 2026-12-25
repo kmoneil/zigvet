@@ -281,9 +281,28 @@ pub const Finding = struct {
         /// The method that grows the list, when `pointer` names a method
         /// whose doc says the slice it returns stays valid (#189).
         grower: []const u8 = "",
-        /// When `call` is a method of the file's own, the call in it that
-        /// grows the list, as written there: `s.items.append` (#273).
+        /// When `call` is of a function of the file's own, the call that
+        /// grows the list, in it or in one it hands the list on to, as
+        /// written there: `s.items.append` (#273).
         through: []const u8 = "",
+        /// The function `through` is in, when it is not the one called.
+        function: []const u8 = "",
+        /// The argument that says a function the file does not declare can
+        /// grow the list: `&out` (#540).
+        handed: []const u8 = "",
+        /// What points into the list in the statement `call` is in, and is
+        /// worked out before `call` runs (#540). `pointer` is empty then.
+        early: ?Early = null,
+
+        pub const Early = struct {
+            /// As written: `out.items`.
+            text: []const u8,
+            role: Role,
+            /// What it is an argument of, or is called on it: `put`.
+            called: []const u8 = "",
+
+            pub const Role = enum { argument, receiver, target, value };
+        };
     };
 
     pub const Copy = struct {
@@ -1203,14 +1222,29 @@ fn writeGrow(w: *Writer, g: Finding.Grow) Writer.Error!void {
     if (g.grower.len > 0) return w.print("'{s}' returns a slice of {s} and its doc says it stays valid, but `{s}` in '{s}' can move them, and what it returned then points at freed memory", .{
         g.pointer, g.moved, g.call, g.grower,
     });
-    if (g.rebased) return w.print("`{s}` can move the bytes in {s} and read others into their place, and '{s}', taken before it, still points there where it is used after", .{
-        g.call, g.moved, g.pointer,
-    });
     try w.print("`{s}` ", .{g.call});
-    if (g.through.len > 0) try w.print("calls `{s}`, which ", .{g.through});
-    try w.print("can move {s}, and ", .{g.moved});
+    if (g.function.len > 0) {
+        try w.print("leads to `{s}` in '{s}', which ", .{ g.through, g.function });
+    } else if (g.through.len > 0) try w.print("calls `{s}`, which ", .{g.through});
+    if (g.handed.len > 0) try w.print("is handed `{s}` and ", .{g.handed});
+    if (g.rebased) {
+        try w.print("can move the bytes in {s} and read others into their place, and ", .{g.moved});
+    } else try w.print("can move {s}, and ", .{g.moved});
+    if (g.early) |early| return writeEarly(w, early);
+    if (g.rebased) return w.print("'{s}', taken before it, still points there where it is used after", .{g.pointer});
     if (g.pointer.len == 0) return w.writeAll("the `for` around it walks on through the old memory on its next turn");
     try w.print("'{s}', taken before it, still points at the old memory where it is used after", .{g.pointer});
+}
+
+/// What the part of the statement worked out before the call is left with.
+fn writeEarly(w: *Writer, early: Finding.Grow.Early) Writer.Error!void {
+    try w.print("`{s}`, ", .{early.text});
+    try switch (early.role) {
+        .argument => w.print("an argument before it, is read first: `{s}` is handed the old memory", .{early.called}),
+        .receiver => w.print("which `{s}` is called on, is worked out first: it changes the old memory", .{early.called}),
+        .target => w.writeAll("which the value is stored to, is worked out first: it is stored in the old memory"),
+        .value => w.writeAll("a value before it here, is read first: it still points at the old memory"),
+    };
 }
 
 /// twice's message: which deferred call runs as well, and when.

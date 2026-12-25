@@ -25,6 +25,32 @@ The fix is to keep the index and take the pointer again after the growth,
 or to reserve with `ensureUnusedCapacity` first and grow with
 `appendAssumeCapacity`, which cannot move anything.
 
+## In one statement
+
+The same bug fits in one statement, with no variable to see
+([#540](https://github.com/kmoneil/zigvet/issues/540)):
+
+```zig
+put(out.items, 1, try append(gpa, &out, blob)); // put gets the old slice
+out.items[1] = try append(gpa, &out, blob); // stored in the old memory
+```
+
+Zig works out the parts of a statement in the order they are written: what
+a call is called on and then its arguments, the values of an initializer,
+and the place an assignment stores to before the value. `out.items` is
+taken before `append` grows the list, and by the time it is written
+through, the list may be somewhere else. It is a natural way to write
+"append this and note where it went", and right as long as the list has
+room. With an arena nothing fails at run time either: what was stored is
+just not there.
+
+The fix is to make the call first, in a statement of its own:
+
+```zig
+const at = try append(gpa, &out, blob);
+out.items[1] = at;
+```
+
 ## A reader's buffer
 
 A `std.Io.Reader`'s buffer moves the same way
@@ -89,13 +115,25 @@ reallocate (`append`, `appendSlice`, `insert`, `addOne`, `resize`,
 `fetchPut`, `ensureTotalCapacity` and the rest for a map; for a reader,
 any call that can read more: `fill`, `fillMore`, `rebase`, and those
 named `peek`, `take`, `discard`, `read`, `stream`, `append` or `alloc`
-and more), or a method of the file's own called on what holds the list,
-when the list is a field (`s.add(...)` for `s.items`), that calls one of
-those on its receiver's field, or calls another method of the type that
-does ([#273](https://github.com/kmoneil/zigvet/issues/273)); and on a path
+and more), or, for a list, a function of the file's own that is handed the
+list or what holds it, as an argument or as what it is called on
+(`append(gpa, &out)`, `s.add(...)` for `s.items`), and calls one of those on
+it, or hands it on to one that does
+([#273](https://github.com/kmoneil/zigvet/issues/273),
+[#540](https://github.com/kmoneil/zigvet/issues/540)); and on a path
 after it a use of the pointer, or the `for`'s next turn: later in the same
-block, after the loop or block a `break` leaves, or on the next turn of a
-loop around the call that the pointer was declared outside of.
+statement or block, after the loop or block a `break` leaves, or on the
+next turn of a loop around the call that the pointer was declared outside
+of.
+
+In one statement, any of these pointers, or a place in what they point at,
+before a call that moves it: an argument, a value of a struct, tuple or
+array written out, the target of an assignment (`x.items[i].field`,
+`s.itemAt(i).field`), or the place a method is called on, when that takes a
+pointer to it (`x.items[i].list.append(gpa, try s.add())`). Here a list
+handed to a function the file does not declare counts too, as `&out` of a
+`var` or as a pointer that is not to `const`, when the file shows it is an
+`ArrayList`: the fix costs nothing if that one never grows it.
 
 Not reported: the `AssumeCapacity` calls; a pointer into what an element
 points at, which stays where it is when the list moves
@@ -114,10 +152,21 @@ length, `found_existing` or `index` read out of it, which are copies; a
 `getOrPut` that makes a new entry only on a path that leaves at once, when
 a `getOrPut` made the pointer and so left a free slot; a reader made with
 `fixed`, which reads the bytes it was given in place; `toss`, which reads
-nothing; a list, map or reader handed to a call, which only the callee
-can judge; of a method called on what holds a list, one that grows
-another of its lists, one two methods away from the growing call, and one
-the file does not declare; a method that returns other memory on some
+nothing; a list handed to a function with room made in it before the
+pointer is taken (`try list.ensureUnusedCapacity(gpa, 1);` in a block
+around it), as whoever wrote that knows what the function adds, though not
+a `try list.append(...)` beside it, for which the room is a first guess at
+the size; a `for` that captures no item (`|_|`),
+which reads how many there are once; a type's own `append` or `insert` that
+moves nothing, such as a menu's that fills a buffer it was given; a map or
+reader handed to a call, which only the callee can judge; a function that
+grows another list of what it is handed; but in one statement, a list
+handed to a function the file does not declare; a method of another file
+called on what holds the list (`eb.extra.items[at] = try eb.addMessage(m);`),
+which may add to another of its lists, or have made room in this one
+before; for the next turn of a `for`, a list handed on more than once
+before it grows, as what runs on each item may grow the list only for
+those of another kind; a method that returns other memory on some
 path, which may be what the caller gets; and a type the file does not
 show, such as
 `std.SegmentedList`, whose elements never move.
@@ -139,12 +188,34 @@ that phase being over, which the syntax does not show.
 
 ## Found in real code
 
-Over Zig 0.17.0's standard library and compiler sources, the application
+A pointer kept in a local, by calls on the list itself: over Zig 0.17.0's
+standard library and compiler sources, the application
 repos and fourteen well-known public Zig projects, grow reports nothing.
 The shape is common in correct code (a depth-first walk that appends and
 then `continue`s), and the one place in Zig's own LLVM IR builder that
 keeps a `getOrPut` pointer across another `getOrPut` is correct because
 the second only inserts on a path that returns.
+
+Through the file's own functions, over Zig 0.17.1's lib directory, the
+application repos and the fourteen public projects, grow reports six more.
+The C parser that Zig carries keeps the slots of an old-style function's
+parameters while it parses their declarations, which add to the same list
+where one takes a function. A shader parser keeps the values of a `switch`
+case while it parses the case's body, which goes through the same scratch
+list. Three are in a compiler's planner, which walks a slice of a list that
+planning an item can add to, and one is an application's `for` over the
+profiles that a method called in it may add to.
+
+In one statement: this was written for a builder of binary test data, where
+the first form stood 20 times in one file, and some of the offsets it noted
+were 0. Over the same code grow reports three. One is in Zig's standard
+library: `std.zig.ErrorBundle` copies the notes of an error from one bundle
+to another with
+`wip.extra.items[note] = @backingInt(try wip.addOtherMessage(other, other_note));`,
+and the call adds to `extra`. The note copied when the list moves is lost,
+and its place in the new bundle is never set, as an error with 64 notes on
+one source location shows. The other two are in the same planner, whose
+call can add to the list five functions further on.
 
 Readers: over Zig 0.17.1's standard library and compiler sources, which
 make about 130 locals from a reader's `take`, `peek` or `buffered`, grow

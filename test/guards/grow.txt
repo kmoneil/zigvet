@@ -11,17 +11,25 @@ file src/grow.zig
 -                .fn_decl, .test_decl, .@"return" => return false,
 +                .fn_decl, .test_decl => return false,
 
-== a method called on what holds the list, not on another value (#273)
--        if (into.kind == .list and into.holder.len > 0 and std.mem.eql(u8, on, into.holder)) {
-+        if (into.kind == .list and into.holder.len > 0 and (true or std.mem.eql(u8, on, into.holder))) {
+== a function handed the list or what holds it, not another value (#273)
+-            const rest = restOf(tree, argument, hands.owner) orelse continue;
++            const rest = restOf(tree, argument, hands.owner) orelse "";
 
-== a growing call on the same field, not on another list of the receiver (#273)
--            if (std.mem.eql(u8, moving.field, field)) return moving.call;
-+            if (true or std.mem.eql(u8, moving.field, field)) return moving.call;
+== a growing call on the same list, not on another of what is handed (#273)
+-        if (!moving or !std.mem.eql(u8, tree.getNodeSource(on), owner)) return false;
++        if (!moving or (false and !std.mem.eql(u8, tree.getNodeSource(on), owner))) return false;
 
-== one more method away, not two (#273)
--            const grows = try r.growsField(callee, into.field, 1) orelse return null;
-+            const grows = try r.growsField(callee, into.field, 2) orelse return null;
+== one more function away, not two, for the next turn of a `for` (#273)
+-        if (move.grows) |grows| if (watch.goal == .turn and grows.away > 1) return false;
++        if (move.grows) |grows| if (false and watch.goal == .turn and grows.away > 1) return false;
+
+== a `continue` to the `for` that captures the pointer, which captures anew (#540)
+-        if (target == watch.scope) return .{ .decided = again and watch.goal == .turn };
++        if (target == watch.scope) return .{ .decided = again };
+
+== the end of the `for` that captures the pointer (#540)
+-            .use => if (isLoop(tree, parent)) false else null,
++            .use => if (false and isLoop(tree, parent)) false else null,
 
 == a helper whose every return points into one list field (#273)
 -            const of = listFieldOf(r.t, value, self) orelse return null;
@@ -38,3 +46,115 @@ file src/grow.zig
 == a pointer set anew before it is used (#490)
 -            if (syntax.assigns(tree, next, watch.name)) return .{ .decided = false };
 +            if (false and syntax.assigns(tree, next, watch.name)) return .{ .decided = false };
+
+== a map is not followed into functions (#540)
+-        if (into.kind != .list) return null;
++        if (false and into.kind != .list) return null;
+
+== a function called through its type, on nothing (#540)
+-            if (hands.at + callee.receivers == 0) continue;
++            if (false and hands.at + callee.receivers == 0) continue;
+
+== a type's own append that moves nothing (#540)
+-        return r.movesItems(callee.function, 0);
++        return true or try r.movesItems(callee.function, 0);
+
+== a slice of the items they are is not other memory (#540)
+-        if (!syntax.sameTokens(tree, slice.ast.sliced, place)) return true;
++        if (true or !syntax.sameTokens(tree, slice.ast.sliced, place)) return true;
+
+== a call in the statement whose path leaves it (#540)
+-            if (try r.reached(call, .{ .scope = node, .goal = .rest })) return .{ call, move };
++            if (true or try r.reached(call, .{ .scope = node, .goal = .rest })) return .{ call, move };
+
+== a call two parts come before is one report (#540)
+-            const is_new = !(try r.ordered_calls.getOrPut(r.arena, call)).found_existing;
++            const is_new = true or !(try r.ordered_calls.getOrPut(r.arena, call)).found_existing;
+
+== room made for what the statement adds (#540)
+-            return if (is_new and !r.hasRoom(node, into, call, move)) r.addOrdered(call, into, move, part, parts.called(tree));
++            return if (is_new and (true or !r.hasRoom(node, into, call, move))) r.addOrdered(call, into, move, part, parts.called(tree));
+
+== room made before the pointer is taken (#540)
+-            if (!r.hasRoom(after[0], into, call, move)) try r.add(call, into, watch.name, move);
++            if (true or !r.hasRoom(after[0], into, call, move)) try r.add(call, into, watch.name, move);
+
+== a list handed on to be read, through a pointer to const (#540)
+-        if (r.t.typeOf(root, 0)) |of| if (tree.fullPtrType(of)) |pointer| return pointer.const_token == null;
++        if (r.t.typeOf(root, 0)) |of| if (tree.fullPtrType(of)) |pointer| return true or pointer.const_token == null;
+
+== a list handed on as a copy (#540)
+-        if (!by_address and (argument != list or !r.isPointer(list))) return false;
++        if (!by_address and (argument != list or (false and !r.isPointer(list)))) return false;
+
+== the address of a const (#540)
+-        return tree.tokenTag(decl.ast.mut_token) == .keyword_var;
++        return true or tree.tokenTag(decl.ast.mut_token) == .keyword_var;
+
+== what is handed on is an ArrayList (#540)
+-        if (!try r.declaredAs(list, &.{ "ArrayList", "array_list" })) return false;
++        if (false and !try r.declaredAs(list, &.{ "ArrayList", "array_list" })) return false;
+
+== a method the file declares, on a value it does not show the type of (#540)
+-            if (try r.calleeOf(call.ast.fn_expr) != null or try r.declaresFn(syntax.lastName(tree, call.ast.fn_expr) orelse "")) return null;
++            if (try r.calleeOf(call.ast.fn_expr) != null or (false and try r.declaresFn(syntax.lastName(tree, call.ast.fn_expr) orelse ""))) return null;
+
+== a function of the file's own, by another name (#540)
+-            if (try r.calleeOf(call.ast.fn_expr) != null or try r.declaresFn(syntax.lastName(tree, call.ast.fn_expr) orelse "")) return null;
++            if ((false and try r.calleeOf(call.ast.fn_expr) != null) or try r.declaresFn(syntax.lastName(tree, call.ast.fn_expr) orelse "")) return null;
+
+== a place in what an element points at (#540)
+-                return if (pointsAway(r.t, partType(r.t, of, 0) orelse return points)) null else points;
++                return if (false and pointsAway(r.t, partType(r.t, of, 0) orelse return points)) null else points;
+
+== an item of a slice the element holds (#540)
+-                return if (tree.fullArrayType(r.t.aliased(held)) != null) points else null;
++                return if (true or tree.fullArrayType(r.t.aliased(held)) != null) points else null;
+
+== an item of what the file does not show to be an array (#540)
+-                const held = partType(r.t, of, 0) orelse return null;
++                const held = partType(r.t, of, 0) orelse return points;
+
+== the list's own length, not one of its items (#540)
+-                if (itemsOf(tree, of) != null) return null;
++                if (false and itemsOf(tree, of) != null) return null;
+
+== a method handed a copy of the element (#540)
+-        return tree.fullPtrType(self.type_expr orelse return false) != null;
++        return true or tree.fullPtrType(self.type_expr orelse return false) != null;
+
+== a method handed what the element points at (#540)
+-        if (pointsAway(r.t, held)) return false;
++        if (false and pointsAway(r.t, held)) return false;
+
+== a method the file does not show, which may be handed a copy (#540)
+-        const held = partType(r.t, on, 0) orelse return changes;
++        const held = partType(r.t, on, 0) orelse return true or changes;
+
+== a `for` that captures no item (#540)
+-            if (std.mem.eql(u8, name, "_")) continue;
++            if (false and std.mem.eql(u8, name, "_")) continue;
+
+== a pointer set again before it is read, in a block of its own (#540)
+-        if (token < set_until) continue;
++        if (false and token < set_until) continue;
+
+== another branch of the `if` than the one with the call (#540)
+-            if (child != full.ast.cond_expr) return null;
++            if (false and child != full.ast.cond_expr) return null;
+
+== what an `if` does when the call failed (#540)
+-            return tree.lastToken(if (full.error_token == null) parent else full.ast.then_expr);
++            return tree.lastToken(if (true or full.error_token == null) parent else full.ast.then_expr);
+
+== another prong of the `switch` than the one with the call (#540)
+-        .@"switch", .switch_comma => if (child != tree.fullSwitch(parent).?.ast.condition) return null,
++        .@"switch", .switch_comma => if (false and child != tree.fullSwitch(parent).?.ast.condition) return null,
+
+== what a `catch` does when the call failed (#540)
+-        .@"catch", .block, .block_semicolon, .block_two, .block_two_semicolon => return null,
++        .block, .block_semicolon, .block_two, .block_two_semicolon => return null,
+
+== room made for a call that says it cannot fail (#540)
+-            if (tree.nodeTag(parent) != .@"catch" or tree.nodeTag(tree.nodeData(parent).node_and_node[1]) != .unreachable_literal) return false;
++            if (true or tree.nodeTag(parent) != .@"catch" or tree.nodeTag(tree.nodeData(parent).node_and_node[1]) != .unreachable_literal) return false;
