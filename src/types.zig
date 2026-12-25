@@ -28,11 +28,19 @@ pub const Types = struct {
     words: ?*Words = null,
     /// What the file changes, for `changes`. Null where `names` is.
     changing: ?*Changing = null,
+    /// Where the file's lines end, for `line`. Null where `names` is.
+    lines: ?*Lines = null,
 
     pub fn init(arena: Allocator, tree: *const Ast) Allocator.Error!Types {
         const parents = try arena.alloc(Node.OptionalIndex, tree.nodes.len);
         const written: Written = try .read(arena, tree, parents);
-        return .{ .tree = tree, .parents = parents, .names = try .create(arena, tree), .written = written, .words = try .create(arena, tree), .changing = try .create(arena, tree) };
+        return .{ .tree = tree, .parents = parents, .names = try .create(arena, tree), .written = written, .words = try .create(arena, tree), .changing = try .create(arena, tree), .lines = try .create(arena) };
+    }
+
+    /// The line `node` starts on, counted from 1, for a message that
+    /// names it.
+    pub fn line(t: Types, node: Node.Index) Allocator.Error!usize {
+        return t.lines.?.at(t.tree.source, t.tree.tokenStart(t.tree.firstToken(node)));
     }
 
     /// Whether `node` writes the name `name` anywhere, as a use, a
@@ -88,6 +96,19 @@ pub const Types = struct {
     /// without a walk over the rest.
     pub fn naming(t: Types, statements: []const Node.Index, name: []const u8, reach: Within.Reach) Naming {
         return .{ .t = t, .statements = statements, .mentioning = t.mentioning(statements, name), .reach = reach };
+    }
+
+    /// Whether `node` is `outer`, or under it.
+    pub fn isIn(t: Types, node: Node.Index, outer: Node.Index) bool {
+        const at = t.written.spans[@backingInt(node)].from;
+        const span = t.written.spans[@backingInt(outer)];
+        return at >= span.from and at < span.end;
+    }
+
+    /// How many nodes `node` is, those under it counted.
+    pub fn size(t: Types, node: Node.Index) usize {
+        const span = t.written.spans[@backingInt(node)];
+        return span.end - span.from;
     }
 
     /// Whether `node` is a place the statement it is in stores to.
@@ -988,6 +1009,42 @@ const Changing = struct {
     }
 };
 
+/// Where a file's lines end, gathered at the first question and found by a
+/// search. Counted from the top for each finding that names a line, 20,000
+/// of them in one file were seven times the work of reading it (#537).
+const Lines = struct {
+    arena: Allocator,
+    ends: ?[]const Ast.ByteOffset = null,
+
+    fn create(arena: Allocator) Allocator.Error!*Lines {
+        const lines = try arena.create(Lines);
+        lines.* = .{ .arena = arena };
+        return lines;
+    }
+
+    /// The line byte `offset` is on, counted from 1.
+    fn at(l: *Lines, source: []const u8, offset: Ast.ByteOffset) Allocator.Error!usize {
+        const ends = l.ends orelse try l.gather(source);
+        return std.sort.partitionPoint(Ast.ByteOffset, ends, offset, isBefore) + 1;
+    }
+
+    fn isBefore(offset: Ast.ByteOffset, end: Ast.ByteOffset) bool {
+        return end < offset;
+    }
+
+    fn gather(l: *Lines, source: []const u8) Allocator.Error![]const Ast.ByteOffset {
+        const ends = try l.arena.alloc(Ast.ByteOffset, std.mem.countScalar(u8, source, '\n'));
+        var from: usize = 0;
+        for (ends) |*end| {
+            const newline = std.mem.findScalarPos(u8, source, from, '\n').?;
+            end.* = @intCast(newline);
+            from = newline + 1;
+        }
+        l.ends = ends;
+        return ends;
+    }
+};
+
 /// Whether the builtin call `node` is `@import("std")`.
 fn importsStd(tree: *const Ast, node: Node.Index) bool {
     if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return false;
@@ -1225,6 +1282,29 @@ test "what is under a node, and the statements that mention a name, are what a w
             try expectSameWalk(arena, t, node);
             for ([_][]const u8{ "t", "tree", "n", "u", "free", "i", "none so named" }) |name| try expectSameMentions(t, node, name);
         }
+    }
+}
+
+test "the line a node is on is the one counted from the top, whatever order they are asked in (#537)" {
+    const gpa = std.testing.allocator;
+    const sources = [_][:0]const u8{
+        "\n\nconst a = 1; const b = f(\n    a,\n\n    2,\n);\n// the last\nfn f(x: u8, y: u8) u8 {\n    return x +\n        y;\n}",
+        "const only = 1;",
+        "\nconst last = 1;\n",
+    };
+    for (sources) |source| {
+        var tree = try Ast.parse(gpa, source, .{});
+        defer tree.deinit(gpa);
+        try std.testing.expectEqual(0, tree.errors.len);
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const t: Types = try .init(arena_state.allocator(), &tree);
+        // The last node first, and each of the others after one far from it.
+        for (0..tree.nodes.len) |i| for ([_]usize{ tree.nodes.len - 1 - i, i }) |at| {
+            const node: Node.Index = @fromBackingInt(@intCast(at));
+            const start = tree.tokenStart(tree.firstToken(node));
+            try std.testing.expectEqual(std.mem.countScalar(u8, source[0..start], '\n') + 1, try t.line(node));
+        };
     }
 }
 

@@ -38,6 +38,7 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
+const Calls = @import("calls.zig").Calls;
 const expect = @import("expect.zig");
 const ints = @import("ints.zig");
 const paths = @import("paths.zig");
@@ -71,7 +72,7 @@ const most_fields = 64;
 /// to bound the digits. Everything is allocated with `arena`.
 pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
     const tree = t.tree;
-    var file: File = .{ .arena = arena, .t = t };
+    var file: File = .{ .arena = arena, .t = t, .calls = .{ .arena = arena, .t = t } };
     var numbers: std.AutoHashMapUnmanaged(Node.Index, u8) = .empty;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
@@ -378,7 +379,7 @@ fn isOutside(t: Types, text: Node.Index, depth: u8) bool {
 
 /// The function `use`, a name, is a parameter of, and which: not a
 /// `comptime` one.
-fn parameterOf(t: Types, use: Node.Index) ?struct { Node.Index, usize } {
+pub fn parameterOf(t: Types, use: Node.Index) ?struct { Node.Index, usize } {
     const tree = t.tree;
     const function = t.enclosingFn(use) orelse return null;
     var buffer: [1]Node.Index = undefined;
@@ -512,8 +513,7 @@ const File = struct {
     t: Types,
     /// By the function they are in, in source order.
     lengths: ?std.AutoHashMapUnmanaged(Node.Index, std.ArrayList(Length)) = null,
-    /// By the function they call, those in tests left out.
-    calls: ?std.AutoHashMapUnmanaged(Node.Index, std.ArrayList(Call)) = null,
+    calls: Calls,
     /// By the function they are in, one more than are looked at.
     returns: std.AutoHashMapUnmanaged(Node.Index, []const Node.Index) = .empty,
     /// What the calls of a function give its parameter at the most.
@@ -528,10 +528,6 @@ const File = struct {
     /// the text is another without the zeros that one starts with, `padded`
     /// is the other one.
     const Length = struct { node: Node.Index, rel: syntax.Rel, text: Node.Index, padded: ?Node.Index, other: Node.Index };
-
-    /// A call, and how many of the function's parameters come before its
-    /// first argument: 1 for a method's receiver.
-    const Call = struct { node: Node.Index, receiver: usize };
 
     /// How many characters `text` is shown to have at `at` at the most: by
     /// what the function has compared its `.len` with, by its own bounds,
@@ -592,14 +588,12 @@ const File = struct {
     }
 
     fn longestGiven(f: *File, asked: Asked, depth: u8) Allocator.Error!?u64 {
-        if (f.calls == null) f.calls = try f.gatherCalls();
-        const calls = f.calls.?.get(asked.function) orelse return null;
+        const calls = try f.calls.of(asked.function);
+        if (calls.len == 0) return null;
         var longest: ?u64 = 0;
-        for (calls.items) |call| {
-            var buffer: [1]Node.Index = undefined;
-            const params = f.t.tree.fullCall(&buffer, call.node).?.ast.params;
-            if (asked.parameter < call.receiver or asked.parameter - call.receiver >= params.len) return null;
-            const text: Text = .{ .node = params[asked.parameter - call.receiver], .from_zero = asked.from_zero };
+        for (calls) |call| {
+            const given = call.argument(f.t.tree, asked.parameter) orelse return null;
+            const text: Text = .{ .node = given, .from_zero = asked.from_zero };
             longest = greatest(longest, try f.most(call.node, text, depth + 1));
             if (longest == null) return null;
         }
@@ -732,21 +726,6 @@ const File = struct {
         // Those at its end count, and `trimLeft` is what it was called before.
         if (!syntax.lastNameIs(tree, call.ast.fn_expr, "trimStart") and !syntax.lastNameIs(tree, call.ast.fn_expr, "trimLeft")) return null;
         return if (std.mem.eql(u8, tree.getNodeSource(call.ast.params[2]), "\"0\"")) whole else null;
-    }
-
-    fn gatherCalls(f: *File) Allocator.Error!std.AutoHashMapUnmanaged(Node.Index, std.ArrayList(Call)) {
-        const tree = f.t.tree;
-        var all: std.AutoHashMapUnmanaged(Node.Index, std.ArrayList(Call)) = .empty;
-        for (0..tree.nodes.len) |i| {
-            const node: Node.Index = @fromBackingInt(@intCast(i));
-            var buffer: [1]Node.Index = undefined;
-            const call = tree.fullCall(&buffer, node) orelse continue;
-            const function, const receiver = f.t.callee(call.ast.fn_expr) orelse continue;
-            if (f.t.inTest(node)) continue;
-            const entry = try all.getOrPutValue(f.arena, function, .empty);
-            try entry.value_ptr.append(f.arena, .{ .node = node, .receiver = receiver });
-        }
-        return all;
     }
 };
 
@@ -1115,6 +1094,16 @@ test "not by what it returns where one return, or the part read, may be of any l
         \\31:58 n = n * 10 + (c - '0') (u8, s, 3)
         \\
     );
+}
+
+test "a private function's calls hold its text, whatever a helper of the tests gives it (#537)" {
+    try expectDigits(
+        \\pub fn hours(s: []const u8) ?u8 { if (s.len != 4) return null; return number(s[0..2]); }
+        \\fn number(s: []const u8) u8 { var n: u8 = 0; for (s) |c| n = n * 10 + (c - '0'); return n; }
+        \\fn expectNumber(want: u8, s: []const u8) !void { try std.testing.expectEqual(want, number(s)); }
+        \\test number { try expectNumber(7, "07"); }
+        \\
+    , "");
 }
 
 test "a struct written out is looked through for sixty-four fields, and no more (#523)" {

@@ -605,7 +605,7 @@ fn isLen(tree: *const Ast, node: Node.Index) bool {
 /// shows: under `comptime`, in `@TypeOf`, in a type `@Int`, `@Type` or
 /// `@Vector` makes, in an array type's length, or in a container-level
 /// declaration. An overflow there is a compile error, or never happens.
-fn atComptime(t: Types, node: Node.Index) bool {
+pub fn atComptime(t: Types, node: Node.Index) bool {
     const tree = t.tree;
     const builtins = [_][]const u8{ "@TypeOf", "@Int", "@Type", "@Vector" };
     var child = node;

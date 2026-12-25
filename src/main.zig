@@ -754,6 +754,8 @@ test {
     _ = @import("untested.zig");
     _ = @import("unequal.zig");
     _ = @import("digits.zig");
+    _ = @import("backward.zig");
+    _ = @import("calls.zig");
     _ = @import("leak.zig");
     _ = @import("owner.zig");
     _ = @import("refill.zig");

@@ -14,7 +14,7 @@ const quoted = @import("quoted.zig");
 
 /// Every rule, by the one lowercase word that names it in reports and in
 /// allow comments.
-pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot, unseen, shallow, mixed, untested, unequal, digits };
+pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot, unseen, shallow, mixed, untested, unequal, digits, backward };
 
 /// Where a value made on the stack leaves the function that made it, or,
 /// for `outer_local` and `branch_local`, the turn of the loop or the
@@ -109,6 +109,7 @@ pub const Finding = struct {
         untested: Untested,
         unequal: Unequal,
         digits: Digits,
+        backward: Backward,
         allow: Allow,
     };
 
@@ -741,6 +742,22 @@ pub const Finding = struct {
         from: ?u64,
     };
 
+    pub const Backward = struct {
+        /// The range, as written: `1..s.len`.
+        range: []const u8,
+        /// Its end: `s.len`, or `n` of `const n = s.len;`.
+        end: []const u8,
+        /// The slice whose length that is: `s`.
+        slice: []const u8,
+        /// Where it starts: 1.
+        start: u64,
+        /// How long the slice may be, which is less than that: 0.
+        len: u64,
+        /// The line of the call that hands a slice that short to the loop's
+        /// function. Null for a function that the file does not call.
+        line: ?usize,
+    };
+
     pub const Unequal = struct {
         /// The function called: `expectEqual`.
         callee: []const u8,
@@ -851,6 +868,7 @@ pub const Finding = struct {
             .untested => .untested,
             .unequal => .unequal,
             .digits => .digits,
+            .backward => .backward,
             .allow => null,
         };
     }
@@ -1079,6 +1097,7 @@ fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .untested => |u| try w.print("nothing is expected when `{s}` is null: the `if` has no `else` and its body only expects, so the test passes with none of it run", .{u.optional}),
         .unequal => |u| try writeUnequal(w, u),
         .digits => |d| try writeDigits(w, d),
+        .backward => |b| try writeBackward(w, b),
         .mixed => |m| try w.print("Zig groups this as `{s}`: `&`, `^` and `|` share one precedence, left to right, where C, Rust and Python bind `&` tighter than `^` and `^` tighter than `|`, and read `{s}`", .{ m.zig, m.c }),
         .remainder => |r| try w.print("`{s}` is `@mod({s}, {s})` by hand, and its product overflows for `{s}` near its type's minimum, where `@mod` gives the answer: a panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast", .{ r.expression, r.dividend, r.divisor, r.dividend }),
         .allow => |a| switch (a) {
@@ -1140,6 +1159,16 @@ fn writeDigits(w: *Writer, d: Finding.Digits) Writer.Error!void {
     try w.print(", with nothing in the loop to bound them, and `{s}`, a `{s}`, can overflow from ", .{ d.number, d.type });
     if (d.from) |from| try w.print("{d} of them", .{from}) else try w.writeAll("enough of them");
     try w.writeAll(": a panic in Debug and ReleaseSafe, a wrong number in ReleaseFast, for whoever writes the text");
+}
+
+/// backward's message: what the range is, for how long a slice, and what
+/// each build mode does then.
+fn writeBackward(w: *Writer, b: Finding.Backward) Writer.Error!void {
+    try w.print("`{s}` is `{d}..{d}` when `{s}` ", .{ b.range, b.start, b.len, b.slice });
+    if (b.len == 0) try w.writeAll("is empty") else try w.print("holds {d}", .{b.len});
+    try w.writeAll(", and nothing before the loop rules that out");
+    if (b.line) |line| try w.print(", nor before the call on line {d}", .{line});
+    try w.print(": a panic in Debug and ReleaseSafe, and some 2^64 turns in ReleaseFast, past the end of `{s}`", .{b.slice});
 }
 
 /// unequal's message: the two arguments, and what they are taken as.
