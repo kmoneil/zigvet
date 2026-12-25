@@ -24,8 +24,13 @@
 //! test root's do (`test { _ = forum; }`, `refAllDecls(@This())`), or
 //! every file of it when none does. That finds a root the build hides, an
 //! app's root a framework's build names, which the app's files import
-//! back. A root's tests reach what they
-//! name, and a declaration reached reaches what it names, all of it: a
+//! back. Where a build script may name a root unseen, as it hands its `b`
+//! to another package's function (`framework.addApp(b, .{ ... })`) or
+//! works a path out that a file of the cycle fits, such a cycle has its
+//! root hidden whatever imports it, a module made of a part of the app for
+//! a fuzz target, say (#535): unless it is a lone file, or a root whose
+//! tests name other files is in it or above it. A root's tests reach what
+//! they name, and a declaration reached reaches what it names, all of it: a
 //! function's body, a type's members and their tests. `alias.Name`, with
 //! `alias` a constant `@import("x.zig")`, reaches `Name` in x.zig; `_ =
 //! alias;` reaches x.zig alone, its tests; and an import used as a value,
@@ -46,7 +51,8 @@
 //! test run some other way (`zig test` in a script), and a module that
 //! names itself, `@import("mylib")` inside mylib, which only the build maps
 //! to a file. Name the project's directory, build.zig with it, for the
-//! build's roots to be seen.
+//! build's roots to be seen; `_ = b.path("src/app.zig");` in it is enough to
+//! name one that is not.
 //!
 //! Reported too, in a build script, the other way round (#432): a test
 //! step whose root file holds no test.
@@ -134,6 +140,11 @@ pub const Import = struct {
 };
 
 pub const Build = struct {
+    /// As written, with braces around what the script works out (#535):
+    /// `src/{s}.zig`, which `b.fmt` fills in; `src/{}.zig` for
+    /// `"src/" ++ name ++ ".zig"`; and `{}`, any file at all, where it
+    /// hands its `b` to another package's function, which may name one as
+    /// a framework's does an app's root: `framework.addApp(b, .{ ... })`.
     paths: []const []const u8,
     dirs: []const []const u8,
     /// The root file of each `addTest` it makes, where the script writes
@@ -318,11 +329,7 @@ pub fn summarize(gpa: Allocator, arena: Allocator, path: []const u8, tree: *cons
     summary.always = always.list.items;
     summary.imports = scan.imports.items;
     summary.imports_std = scan.imports_std;
-    if (scan.build) summary.build = .{
-        .paths = scan.build_paths.items,
-        .dirs = scan.build_dirs.items,
-        .tests = try testRoots(arena, scan.scratch, tree),
-    };
+    if (scan.build) summary.build = try scan.script();
     return summary;
 }
 
@@ -336,17 +343,21 @@ const test_roots = 64;
 const Locals = struct {
     types: Types,
     /// The name of each function's `*std.Build` parameter: `b`.
-    builders: []const []const u8,
+    builders: std.StringHashMapUnmanaged(void),
 
     fn init(scratch: Allocator, tree: *const Ast) Allocator.Error!Locals {
-        var builders: std.ArrayList([]const u8) = .empty;
+        var builders: std.StringHashMapUnmanaged(void) = .empty;
         for (0..tree.nodes.len) |i| {
             const node: Node.Index = @fromBackingInt(@intCast(i));
             var buffer: [1]Node.Index = undefined;
             const proto = tree.fullFnProto(&buffer, node) orelse continue;
-            if (cached.buildParam(tree, proto)) |b| try builders.append(scratch, b);
+            if (cached.buildParam(tree, proto)) |b| try builders.put(scratch, b, {});
         }
-        return .{ .types = try .init(scratch, tree), .builders = builders.items };
+        return .{ .types = try .init(scratch, tree), .builders = builders };
+    }
+
+    fn isBuilder(locals: Locals, tree: *const Ast, node: Node.Index) bool {
+        return tree.nodeTag(node) == .identifier and locals.builders.contains(tree.tokenSlice(tree.nodeMainToken(node)));
     }
 
     /// Whether `callee` is `b.path`, `b` a `*std.Build` parameter of the
@@ -355,10 +366,48 @@ const Locals = struct {
     fn ownPath(locals: Locals, tree: *const Ast, callee: Node.Index) bool {
         if (tree.nodeTag(callee) != .field_access) return false;
         const receiver, const name = tree.nodeData(callee).node_and_token;
-        if (tree.nodeTag(receiver) != .identifier or !std.mem.eql(u8, tree.tokenSlice(name), "path")) return false;
-        const text = tree.tokenSlice(tree.nodeMainToken(receiver));
-        for (locals.builders) |b| {
-            if (std.mem.eql(u8, b, text)) return true;
+        return std.mem.eql(u8, tree.tokenSlice(name), "path") and locals.isBuilder(tree, receiver);
+    }
+
+    /// Whether the script hands a `*std.Build` parameter of its own to
+    /// another package's function.
+    fn lends(locals: Locals, tree: *const Ast) bool {
+        for (0..tree.nodes.len) |i| {
+            const node: Node.Index = @fromBackingInt(@intCast(i));
+            if (!locals.isBuilder(tree, node)) continue;
+            if (locals.elsewhere(tree, locals.handedTo(tree, node) orelse continue)) return true;
+        }
+        return false;
+    }
+
+    /// The callee of the call `value` is an argument of, or a field of one
+    /// (`.{ .owner = b }`).
+    fn handedTo(locals: Locals, tree: *const Ast, value: Node.Index) ?Node.Index {
+        var argument = value;
+        for (0..8) |_| {
+            const around = locals.types.parents[@backingInt(argument)].unwrap() orelse return null;
+            var buffer: [2]Node.Index = undefined;
+            if (tree.fullCall(buffer[0..1], around)) |call| return call.ast.fn_expr;
+            if (tree.nodeTag(around) != .address_of and tree.fullStructInit(&buffer, around) == null) return null;
+            argument = around;
+        }
+        return null;
+    }
+
+    /// Whether `function` is another package's: a field of what the script
+    /// imports by a name of its own, `@import("framework")`, through the
+    /// constants it is given to, or of what a function of it returns.
+    fn elsewhere(locals: Locals, tree: *const Ast, function: Node.Index) bool {
+        var at = function;
+        for (0..16) |_| {
+            var buffer: [1]Node.Index = undefined;
+            if (tree.fullCall(&buffer, at)) |call| {
+                at = call.ast.fn_expr;
+            } else switch (tree.nodeTag(at)) {
+                .field_access => at = tree.nodeData(at).node_and_token[0],
+                .identifier => at = locals.types.constInit(at) orelse return false,
+                else => return importsPackage(tree, at),
+            }
         }
         return false;
     }
@@ -372,14 +421,42 @@ const Locals = struct {
     }
 };
 
+/// Whether `node` is the `@import` of another package: by a name, which
+/// is not one Zig gives every file.
+fn importsPackage(tree: *const Ast, node: Node.Index) bool {
+    var buffer: [2]Node.Index = undefined;
+    const params = tree.builtinCallParams(&buffer, node) orelse return false;
+    if (params.len != 1 or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return false;
+    const name = literal(tree, params[0]) orelse return false;
+    if (std.mem.endsWith(u8, name, ".zig")) return false;
+    for ([_][]const u8{ "std", "builtin", "root" }) |own| {
+        if (std.mem.eql(u8, name, own)) return false;
+    }
+    return true;
+}
+
+/// The path the concatenation `node` works out, should it end as a `.zig`
+/// file's does, as `Build.paths` writes one: `src/{}.zig` for
+/// `"src/" ++ name ++ ".zig"`. Allocated with `arena`.
+fn joined(arena: Allocator, tree: *const Ast, node: Node.Index) Allocator.Error!?[]const u8 {
+    if (tree.nodeTag(node) != .array_cat) return null;
+    var first, const last = tree.nodeData(node).node_and_node;
+    const end = literal(tree, last) orelse return null;
+    if (!std.mem.endsWith(u8, end, ".zig")) return null;
+    for (0..8) |_| {
+        if (tree.nodeTag(first) != .array_cat) break;
+        first = tree.nodeData(first).node_and_node[0];
+    }
+    return try arena.print("{s}{{}}{s}", .{ literal(tree, first) orelse "", end });
+}
+
 /// The root file of each `addTest` the build script `tree` makes, where
 /// the script writes it out (`rootOf`), copied into `arena`. `scratch`
-/// holds the script's locals while it is read.
-fn testRoots(arena: Allocator, scratch: Allocator, tree: *const Ast) Allocator.Error![]const TestRoot {
+/// holds the script's `locals`, which are made at the first `addTest`:
+/// most files read as build scripts for their `*std.Build` parameter have
+/// none.
+fn testRoots(arena: Allocator, scratch: Allocator, tree: *const Ast, locals: *?Locals) Allocator.Error![]const TestRoot {
     var found: std.ArrayList(TestRoot) = .empty;
-    // Made at the first `addTest`: most files read as build scripts for
-    // their `*std.Build` parameter have none.
-    var locals: ?Locals = null;
     var read: usize = 0;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
@@ -389,8 +466,8 @@ fn testRoots(arena: Allocator, scratch: Allocator, tree: *const Ast) Allocator.E
         const module = fieldOf(tree, call.ast.params[0], "root_module") orelse continue;
         if (read == test_roots) break;
         read += 1;
-        if (locals == null) locals = try .init(scratch, tree);
-        const path = rootOf(tree, locals.?, module, 0) orelse continue;
+        if (locals.* == null) locals.* = try .init(scratch, tree);
+        const path = rootOf(tree, locals.*.?, module, 0) orelse continue;
         try found.append(arena, .{ .path = try arena.dupe(u8, path), .offset = tree.tokenStart(tree.firstToken(node)) });
     }
     return found.items;
@@ -488,6 +565,8 @@ const Scan = struct {
     imports: std.ArrayList(Import) = .empty,
     imported: std.StringHashMapUnmanaged(void) = .empty,
     imports_std: bool = false,
+    /// Whether it imports another module, by name.
+    imports_modules: bool = false,
     build: bool,
     build_paths: std.ArrayList([]const u8) = .empty,
     build_dirs: std.ArrayList([]const u8) = .empty,
@@ -539,6 +618,22 @@ const Scan = struct {
         for (kids.items) |kid| try scan.walk(set, kid, .whole, inner);
     }
 
+    /// What the file says as a build script, once its declarations have
+    /// been walked.
+    fn script(scan: *Scan) Allocator.Error!Build {
+        const tree = scan.tree;
+        for (0..tree.nodes.len) |i| {
+            if (try joined(scan.arena, tree, @fromBackingInt(@intCast(i)))) |path| try scan.build_paths.append(scan.arena, path);
+        }
+        var locals: ?Locals = null;
+        const tests = try testRoots(scan.arena, scan.scratch, tree, &locals);
+        if (scan.imports_modules) {
+            if (locals == null) locals = try .init(scan.scratch, tree);
+            if (locals.?.lends(tree)) try scan.build_paths.append(scan.arena, "{}");
+        }
+        return .{ .paths = scan.build_paths.items, .dirs = scan.build_dirs.items, .tests = tests };
+    }
+
     /// `node` as a chain: a name, `@import` of a `.zig` file or `@This()`
     /// of the file, and the fields after it, allocated with `scratch`.
     /// Records an `@import` it starts from. Null for anything else.
@@ -574,7 +669,10 @@ const Scan = struct {
                     break :root .std;
                 }
                 // A module, by name: its tests never run in this one.
-                if (!std.mem.endsWith(u8, written, ".zig")) return null;
+                if (!std.mem.endsWith(u8, written, ".zig")) {
+                    scan.imports_modules = true;
+                    return null;
+                }
                 const path = try std.Io.Dir.path.resolveAlloc(scan.scratch, &.{ scan.dir, written });
                 const entry = try scan.imported.getOrPut(scan.scratch, path);
                 if (!entry.found_existing) try scan.imports.append(scan.arena, .{
@@ -987,32 +1085,149 @@ const Reach = struct {
     }
 
     /// Makes roots of each import cycle, or lone file, that nothing outside
-    /// it imports and that holds no root already: of its files whose tests
-    /// name another file, as a test root's do (`test { _ = forum; }`,
+    /// it imports and that holds no root already, or whose root the build
+    /// hides (`Cycles.hidesRoot`): of its files whose tests name another
+    /// file, as a test root's do (`test { _ = forum; }`,
     /// `refAllDecls(@This())`), or of every file of it if none does.
     fn cycleRoots(r: *Reach) Allocator.Error!void {
-        const n = r.files.len;
-        const component = try sccs(r.arena, r.imports);
-        const imported = try r.arena.alloc(bool, n);
-        const rooted = try r.arena.alloc(bool, n);
-        const gathering = try r.arena.alloc(bool, n);
-        const gatherer = try r.arena.alloc(bool, n);
-        @memset(imported, false);
-        @memset(rooted, false);
-        @memset(gathering, false);
-        for (0..n) |t| {
-            if (r.root[t]) rooted[component[t]] = true;
-            for (r.importers[t].items) |f| if (component[f] != component[t]) {
-                imported[component[t]] = true;
-            };
-            gatherer[t] = try r.gathers(t);
-            if (gatherer[t]) gathering[component[t]] = true;
-        }
-        for (0..n) |f| {
-            const c = component[f];
-            if (!imported[c] and !rooted[c] and (gatherer[f] or !gathering[c])) r.root[f] = true;
+        var cycles: Cycles = try .init(r);
+        while (cycles.next()) |cycle| {
+            if (cycles.isTop(cycle) or try cycles.hidesRoot(cycle)) {
+                const gathered = cycles.holds(cycle, .gatherer);
+                for (cycle) |f| if (!gathered or cycles.gatherer[f]) {
+                    r.root[f] = true;
+                };
+            }
+            cycles.passDown(cycle);
         }
     }
+
+    /// The import cycles of the files checked, a lone file one as well,
+    /// each after every one that imports it.
+    const Cycles = struct {
+        r: *Reach,
+        /// By file: the cycle it is in, and whether its tests gather other
+        /// files.
+        component: []const usize,
+        gatherer: []const bool,
+        /// By cycle: whether a root whose tests gather imports it, however
+        /// far up, which is known when it is its turn.
+        below: []bool,
+        /// The files still to read, those of a cycle together.
+        rest: []const usize,
+        /// What the build scripts may name unseen, once a cycle has asked.
+        unseen: ?Unseen = null,
+
+        fn init(r: *Reach) Allocator.Error!Cycles {
+            const n = r.files.len;
+            const component = try sccs(r.arena, r.imports);
+            const gatherer = try r.arena.alloc(bool, n);
+            for (gatherer, 0..) |*each, f| each.* = try r.gathers(f);
+            const below = try r.arena.alloc(bool, n);
+            @memset(below, false);
+            const order = try r.arena.alloc(usize, n);
+            for (order, 0..) |*f, i| f.* = i;
+            std.mem.sortUnstable(usize, order, component, importersFirst);
+            return .{ .r = r, .component = component, .gatherer = gatherer, .below = below, .rest = order };
+        }
+
+        /// `sccs` numbers a cycle after each one it imports.
+        fn importersFirst(component: []const usize, a: usize, b: usize) bool {
+            return component[a] > component[b];
+        }
+
+        fn next(cycles: *Cycles) ?[]const usize {
+            const rest = cycles.rest;
+            if (rest.len == 0) return null;
+            const cycle = for (rest, 0..) |f, i| {
+                if (cycles.component[f] != cycles.component[rest[0]]) break rest[0..i];
+            } else rest;
+            cycles.rest = rest[cycle.len..];
+            return cycle;
+        }
+
+        /// Whether nothing outside `cycle` imports it, and it holds no root.
+        fn isTop(cycles: *const Cycles, cycle: []const usize) bool {
+            const component = cycles.component;
+            for (cycle) |t| {
+                if (cycles.r.root[t]) return false;
+                for (cycles.r.importers[t].items) |f| if (component[f] != component[t]) return false;
+            }
+            return true;
+        }
+
+        /// Whether `cycle` holds a file whose tests gather others, or a
+        /// root whose tests do.
+        fn holds(cycles: *const Cycles, cycle: []const usize, what: enum { gatherer, gathering_root }) bool {
+            for (cycle) |f| {
+                if (cycles.gatherer[f] and (what == .gatherer or cycles.r.root[f])) return true;
+            }
+            return false;
+        }
+
+        /// Whether the build may hide a root in `cycle`: an app's, which
+        /// its files import back and only its framework's build script
+        /// names. What imports the cycle, or is a root in it, is then a
+        /// part of the app given to a fuzz target or a tool as a module of
+        /// its own (#535). Not where a root is known whose tests gather
+        /// files, in the cycle or above it: that is the root to add a
+        /// forgotten file to. Nor in a lone file, which no file of the app
+        /// imports back.
+        fn hidesRoot(cycles: *Cycles, cycle: []const usize) Allocator.Error!bool {
+            if (cycle.len < 2 or cycles.below[cycles.component[cycle[0]]] or cycles.holds(cycle, .gathering_root)) return false;
+            for (cycle) |f| {
+                if (!cycles.gatherer[f]) continue;
+                if (cycles.unseen == null) cycles.unseen = try .init(cycles.r);
+                if (cycles.unseen.?.mayBe(cycles.r.files[f].path)) return true;
+            }
+            return false;
+        }
+
+        /// Tells the cycles that `cycle` imports of a root whose tests
+        /// gather, in it or above.
+        fn passDown(cycles: *Cycles, cycle: []const usize) void {
+            if (!cycles.below[cycles.component[cycle[0]]] and !cycles.holds(cycle, .gathering_root)) return;
+            for (cycle) |f| for (cycles.r.imports[f].items) |t| {
+                cycles.below[cycles.component[t]] = true;
+            };
+        }
+    };
+
+    /// The files the build may make roots of without writing their paths
+    /// out, by the build scripts given.
+    const Unseen = struct {
+        /// The directories the scripts' paths are relative to.
+        dirs: []const []const u8,
+        /// The paths they work out, from one of those.
+        worked_out: []const []const u8,
+
+        fn init(r: *Reach) Allocator.Error!Unseen {
+            var dirs: std.ArrayList([]const u8) = .empty;
+            var worked_out: std.ArrayList([]const u8) = .empty;
+            for (r.files) |file| {
+                const build = file.build orelse continue;
+                const bases = try r.basesOf(file);
+                // A build.zig below another is a package of its own.
+                const own = std.mem.eql(u8, std.Io.Dir.path.basename(file.path), "build.zig");
+                for (bases[0..if (own) 1 else bases.len]) |base| {
+                    try dirs.append(r.arena, base);
+                    for (build.paths) |path| {
+                        if (std.mem.findScalar(u8, path, '{') == null) continue;
+                        try worked_out.append(r.arena, try std.Io.Dir.path.resolveAlloc(r.arena, &.{ base, path }));
+                    }
+                }
+            }
+            return .{ .dirs = dirs.items, .worked_out = worked_out.items };
+        }
+
+        /// Whether the file at `path` may be one: it is what a script works
+        /// out, or no build script of its was given.
+        fn mayBe(unseen: Unseen, path: []const u8) bool {
+            for (unseen.worked_out) |named| if (fits(path, named)) return true;
+            for (unseen.dirs) |dir| if (within(path, dir)) return false;
+            return true;
+        }
+    };
 
     /// Whether a test of file `f` names another file, or the file's own
     /// declarations as a whole: a test root's `_ = forum;` or
@@ -1210,6 +1425,16 @@ const Reach = struct {
         return .{ .ended = .{ .place = .{ .file = place.file, .names = try std.mem.concat(r.arena, []const u8, &.{ place.names, rest }) } } };
     }
 };
+
+/// Whether `path` is one that `named`, a path with braces around what a
+/// build script works out, may turn out to be: `src/app.zig` is for
+/// `src/{s}.zig`.
+fn fits(path: []const u8, named: []const u8) bool {
+    const open = std.mem.findScalar(u8, named, '{') orelse return false;
+    const close = std.mem.findScalarLast(u8, named, '}') orelse return false;
+    if (close < open or path.len < open + named.len - (close + 1)) return false;
+    return std.mem.startsWith(u8, path, named[0..open]) and std.mem.endsWith(u8, path, named[close + 1 ..]);
+}
 
 /// Whether `path` is `dir` or inside it, both cleaned as walk cleans them.
 fn within(path: []const u8, dir: []const u8) bool {
@@ -1625,6 +1850,265 @@ test "roots: in a cycle the build hides the root of, the files whose tests name 
         \\hidden/src/live/latest.zig:3:1 1 | add `test { _ = latest; }` to hidden/src/routes.zig, and reach that file from a test too
         \\
     );
+}
+
+/// An app whose root, src/app.zig, its files import back, and a part of it
+/// that a module of its own has as its root, src/part.zig, for the tests of
+/// fuzz.zig (#535).
+const app_with_part = [_][2][:0]const u8{
+    .{
+        "src/app.zig",
+        \\pub const routes = @import("routes.zig");
+        \\pub const name = "app";
+        \\test { _ = routes; }
+        \\
+    },
+    .{
+        "src/routes.zig",
+        \\const app = @import("app.zig");
+        \\pub fn home() []const u8 { return app.name; }
+        \\pub fn count() u32 { return 1; }
+        \\test "home" { _ = home(); }
+        \\
+    },
+    .{ "src/part.zig", "pub const routes = @import(\"routes.zig\");\n" },
+    .{
+        "fuzz.zig",
+        \\const part = @import("part");
+        \\test "home, from outside" { _ = part.routes.home(); }
+        \\
+    },
+};
+
+/// Both of the app's files reported.
+const app_unrun =
+    \\src/app.zig:3:1 1 | add `_ = app;` to a test block in src/routes.zig, and reach that file from a test too
+    \\src/routes.zig:4:1 1 | add `test { _ = routes; }` to src/part.zig
+    \\
+;
+
+/// A build script that names the part's root and the fuzz target's, with
+/// `body` in it and `top` above it.
+fn appBuild(comptime top: []const u8, comptime body: []const u8) [2][:0]const u8 {
+    return .{ "build.zig", "const std = @import(\"std\");\n" ++ top ++
+        "\npub fn build(b: *std.Build) void {\n    _ = b.path(\"src/part.zig\");\n    _ = b.path(\"fuzz.zig\");\n    " ++ body ++ "\n}\n" };
+}
+
+test "not reported: an app the build hides the root of, a file of which another module's root imports (#535)" {
+    inline for (.{
+        // A path the script works out, which app.zig's fits.
+        appBuild("", "_ = b.path(b.fmt(\"src/{s}.zig\", .{\"app\"}));"),
+        appBuild("", "_ = b.path(b.fmt(\"{s}/{s}.zig\", .{ \"src\", \"app\" }));"),
+        appBuild("const name = \"app\";", "_ = b.path(\"src/\" ++ name ++ \".zig\");"),
+        appBuild("const dir = \"src\";\nconst name = \"app\";", "_ = b.path(dir ++ \"/\" ++ name ++ \".zig\");"),
+        // Another package's function handed the build.
+        appBuild("const framework = @import(\"framework\");", "_ = framework.addApp(b, .{ .name = \"app\" });"),
+        appBuild("", "_ = @import(\"framework\").build.addApp(b, .{});"),
+        appBuild("const addApp = @import(\"framework\").addApp;", "addApp(b);"),
+        appBuild("const Kit = @import(\"framework\").Kit(.{ .tests = true });", "const kit = Kit.init(.{ .owner = b });\n    _ = kit;"),
+        appBuild("", "const framework = @import(\"framework\");\n    framework.add(&.{ .b = b });"),
+    }) |script| try expectUnrun(&(app_with_part ++ .{script}), "");
+    // No build script given.
+    try expectUnrun(&app_with_part, "");
+    // One of another project's is, and it is a build helper that hands on
+    // the build.
+    try expectUnrun(&(app_with_part ++ .{.{ "example/build.zig", "const std = @import(\"std\");\npub fn build(_: *std.Build) void {}\n" }}), "");
+    try expectUnrun(&(app_with_part ++ .{
+        appBuild("const helper = @import(\"build/app.zig\");", "helper.add(b);"),
+        .{
+            "build/app.zig",
+            \\const std = @import("std");
+            \\const framework = @import("framework");
+            \\pub fn add(b: *std.Build) void { framework.addApp(b, .{}); }
+            \\
+        },
+    }), "");
+}
+
+test "an app a module's root imports, when the build hides no root (#535)" {
+    inline for (.{
+        appBuild("", ""),
+        // Paths that app.zig's does not fit.
+        appBuild("", "_ = b.path(b.fmt(\"examples/{s}.zig\", .{\"app\"}));"),
+        appBuild("", "_ = b.path(b.fmt(\"src/{s}_test.zig\", .{\"app\"}));"),
+        appBuild("", "_ = b.path(b.fmt(\"src/{s}.zon\", .{\"app\"}));"),
+        appBuild("const name = \"app\";", "_ = b.path(\"examples/\" ++ name ++ \".zig\");"),
+        // The build handed to a function of the script's own, of another of
+        // its files or of std, and only a part of it to another package's.
+        appBuild("fn addApp(b: *std.Build) void {\n    _ = b;\n}", "addApp(b);"),
+        appBuild("const helper = @import(\"helper.zig\");\nconst framework = @import(\"framework\");", "helper.addApp(b);"),
+        appBuild("const framework = @import(\"framework\");", "_ = std.Build.Step.Run.create(b, \"app\");"),
+        appBuild("const framework = @import(\"framework\");", "_ = framework.version(b.graph.host, .{ .root = b.path(\"src\") });"),
+        appBuild("const framework = @import(\"framework\");", "b.installArtifact(b.addTest(.{ .root_module = framework.module }));"),
+    }) |script| try expectUnrun(&(app_with_part ++ .{script}), app_unrun);
+    // Another project's build script hides its own roots, not these.
+    try expectUnrun(&(app_with_part ++ .{
+        appBuild("", ""),
+        .{
+            "example/build.zig",
+            \\const std = @import("std");
+            \\pub fn build(b: *std.Build) void { @import("framework").addApp(b, .{}); }
+            \\
+        },
+    }), app_unrun);
+}
+
+test "not reported: a part of a hidden app that is in its import cycle, or whose own tests reach into it (#535)" {
+    const hidden = comptime appBuild("const framework = @import(\"framework\");", "framework.addApp(b, .{});");
+    // part.zig's tests run, as fuzz.zig's do: they name a function of
+    // routes.zig that says nothing of the app.
+    const tested = "const routes = @import(\"routes.zig\");\ntest \"count\" { _ = routes.count(); }\n";
+    try expectUnrun(&.{
+        app_with_part[0],
+        .{
+            "src/routes.zig",
+            \\const app = @import("app.zig");
+            \\const forum = @import("forum.zig");
+            \\pub fn count() u32 { return 1; }
+            \\pub fn home() []const u8 { _ = forum; return app.name; }
+            \\
+        },
+        .{ "src/forum.zig", "const app = @import(\"app.zig\");\ntest \"forum\" { _ = app.name; }\n" },
+        .{ "src/part.zig", tested },
+        hidden,
+    },
+        \\src/forum.zig:2:1 1 | add `test { _ = forum; }` to src/routes.zig
+        \\
+    );
+    try expectUnrun(&.{
+        .{
+            "src/app.zig",
+            \\pub const routes = @import("routes.zig");
+            \\const forum = @import("forum.zig");
+            \\pub const part = @import("part.zig");
+            \\pub const name = "app";
+            \\test { _ = routes; _ = forum; }
+            \\
+        },
+        app_with_part[1],
+        .{ "src/forum.zig", "const app = @import(\"app.zig\");\ntest \"forum\" { _ = app.name; }\n" },
+        .{ "src/part.zig", tested },
+        hidden,
+    }, "");
+}
+
+test "a file no test reaches, in a project whose build script may hide a root (#535)" {
+    const hidden = comptime appBuild("const framework = @import(\"framework\");", "framework.addApp(b, .{});\n    _ = b.path(\"src/root.zig\");");
+    // The root is known: its tests gather others, and forgot net.zig,
+    // whose tests do as well.
+    const net = [_][2][:0]const u8{
+        .{
+            "src/net.zig",
+            \\pub const tcp = @import("tcp.zig");
+            \\test { _ = tcp; }
+            \\
+        },
+        .{
+            "src/tcp.zig",
+            \\const net = @import("net.zig");
+            \\test "tcp" { _ = net.tcp; }
+            \\
+        },
+        hidden,
+    };
+    const net_unrun =
+        \\src/net.zig:2:1 1 | add `_ = net;` to a test block in {s}
+        \\src/tcp.zig:2:1 1 | add `_ = tcp;` to a test block in src/net.zig, and reach that file from a test too
+        \\
+    ;
+    try expectUnrun(&(net ++ .{
+        .{
+            "src/root.zig",
+            \\pub const net = @import("net.zig");
+            \\pub const log = @import("log.zig");
+            \\test { _ = log; }
+            \\
+        },
+        .{ "src/log.zig", "test \"log\" {}\n" },
+    }), std.fmt.comptimePrint(net_unrun, .{"src/root.zig"}));
+    // The same through a file between them.
+    try expectUnrun(&(net ++ .{
+        .{
+            "src/root.zig",
+            \\pub const lib = @import("lib.zig");
+            \\test { _ = lib; }
+            \\
+        },
+        .{ "src/lib.zig", "pub const net = @import(\"net.zig\");\ntest \"lib\" {}\n" },
+    }), std.fmt.comptimePrint(net_unrun, .{"src/lib.zig"}));
+    // In one cycle with that root.
+    try expectUnrun(&.{
+        .{
+            "src/root.zig",
+            \\pub const net = @import("net.zig");
+            \\pub const log = @import("log.zig");
+            \\test { _ = log; }
+            \\
+        },
+        .{ "src/log.zig", "test \"log\" {}\n" },
+        .{
+            "src/net.zig",
+            \\const root = @import("root.zig");
+            \\pub const tcp = @import("tcp.zig");
+            \\test { _ = tcp; }
+            \\
+        },
+        .{ "src/tcp.zig", "test \"tcp\" {}\n" },
+        hidden,
+    },
+        \\src/net.zig:3:1 1 | add `_ = net;` to a test block in src/root.zig
+        \\src/tcp.zig:1:1 1 | add `_ = tcp;` to a test block in src/net.zig, and reach that file from a test too
+        \\
+    );
+    // A file that no other imports back, and a cycle no file of which
+    // names another in a test.
+    try expectUnrun(&.{
+        .{
+            "src/root.zig",
+            \\const storage = @import("storage.zig");
+            \\const a = @import("a.zig");
+            \\pub fn main() void { _ = storage; _ = a; }
+            \\
+        },
+        .{
+            "src/storage.zig",
+            \\const s3 = @import("s3.zig");
+            \\test { _ = s3; }
+            \\
+        },
+        .{ "src/s3.zig", "test \"s3\" {}\n" },
+        .{
+            "src/a.zig",
+            \\const b = @import("b.zig");
+            \\pub fn f() void { b.f(); }
+            \\test "a" { b.f(); }
+            \\
+        },
+        .{ "src/b.zig", "pub const a = @import(\"a.zig\");\npub fn f() void {}\n" },
+        hidden,
+    },
+        \\src/storage.zig:2:1 1 | add `test { _ = storage; }` to src/root.zig
+        \\src/s3.zig:1:1 1 | add `_ = s3;` to a test block in src/storage.zig, and reach that file from a test too
+        \\src/a.zig:3:1 1 | add `test { _ = a; }` to src/root.zig
+        \\
+    );
+    // What the hidden root itself forgot, a cycle whose tests gather too:
+    // it is imported by a root whose tests do.
+    try expectUnrun(&.{
+        .{
+            "src/app.zig",
+            \\pub const routes = @import("routes.zig");
+            \\pub const net = @import("net.zig");
+            \\pub const name = "app";
+            \\test { _ = routes; }
+            \\
+        },
+        app_with_part[1],
+        app_with_part[2],
+        net[0],
+        net[1],
+        hidden,
+    }, std.fmt.comptimePrint(net_unrun, .{"src/app.zig"}));
 }
 
 test "the standard library's own @import(\"std\") is its std.zig" {

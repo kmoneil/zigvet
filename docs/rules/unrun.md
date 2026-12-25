@@ -74,6 +74,27 @@ quotes is taken as reached, with what that file lets others name. A
 a file that cannot be read at all, any file: no test is reported unrun
 that either might run ([#467](https://github.com/kmoneil/zigvet/issues/467)).
 
+An app's files import its root back, and give away a root the build hides,
+until a part of the app is a module of its own as well, for a fuzz target
+or a tool. That module's root then imports the cycle, or is a root in it.
+The cycle is still taken to hold the app's root
+([#535](https://github.com/kmoneil/zigvet/issues/535)) where the build may
+name one of its files without writing its path out:
+
+- its script hands its `b` to another package's function, as an app's does
+  to its framework's: `framework.addApp(b, .{ ... })`;
+- its script works out a path the file fits, `b.path(b.fmt("src/{s}.zig",
+  .{name}))` or `b.path("src/" ++ name ++ ".zig")`;
+- its script is not among the files checked, as in `zigvet src`.
+
+Not where a root is known whose tests name other files, in the cycle or
+importing it, however far up: what those tests forgot is reported. Nor for
+a file on its own, or a cycle no test of which names another file.
+
+If an app's tests are reported all the same, name its root anywhere in
+`build.zig`: `_ = b.path("src/app.zig");`. It is then a root like any
+other, and a file of the app whose tests never run is still reported.
+
 A directory given is read as all there is, so its test root is taken to
 be in it. A file named by itself is not read that way: `zigvet $(git diff
 --name-only)` gives the files a change touched, and not the root that runs
@@ -140,6 +161,13 @@ root: `std/os/linux/bpf/btf.zig`, whose one test never runs, since
 bpf.zig declares `btf` and nothing the tests reach names it. Over the
 application repos and the fourteen public projects, that change reports
 nothing new.
+
+In a copy of an application on a framework, whose build script never names
+the app's root, one import in the root of a module made of a part of it had
+all 40 of the app's files with tests reported, and has none
+([#535](https://github.com/kmoneil/zigvet/issues/535)). A file added there
+that another of them imports and no test names is reported all the same.
+Over everything above, that change reports what was reported before.
 
 A test step with nothing to run is at five places over Zig 0.17.1's lib
 directory, the application repos and the fourteen public projects, all
