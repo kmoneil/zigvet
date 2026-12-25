@@ -378,6 +378,34 @@ is not reported, as the handler with the helper's line written in place
 is not: the cancel is armed again, and the task meets it at its next
 wait.
 
+Nor is a handler that lets the cancel through before it returns the value
+or the error the others get, by handing what it caught, under `try`, to a
+function the same file declares that returns a cancel
+([#536](https://github.com/kmoneil/zigvet/issues/536)):
+
+```zig
+const st = dir.statFile(io, name, .{}) catch |err| {
+    try skipOrFail(err);
+    return null;
+};
+
+/// Cancelation goes up; any other error means the entry is skipped.
+fn skipOrFail(err: anyerror) Io.Cancelable!void {
+    return switch (err) {
+        error.Canceled => error.Canceled,
+        else => {},
+    };
+}
+```
+
+The function is read for what it does with a cancel, one call deep: the
+prong it takes, the `else` one where none names it, or the branch of an
+`if` that compares the error (`if (err == error.Canceled) return err;`).
+Where that does not tell, one path that returns the error is enough.
+Reported still: the function called without `try`, or only under a
+condition; one that drops the cancel, or returns another error for it; and
+one declared in another file.
+
 ## Found in real code
 
 Over Zig 0.17.0's standard library and compiler sources and seven

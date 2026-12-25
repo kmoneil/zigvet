@@ -101,7 +101,10 @@
 //!
 //! A handler calls `recancel` when it calls it itself or calls a function
 //! of the file's own whose body does, one call deep (#313): a helper every
-//! handler in a file shares, `keepCancel(io, err)`.
+//! handler in a file shares, `keepCancel(io, err)`. And it lets the cancel
+//! through when it hands the error to a function of the file's own under
+//! `try`, before the value it returns for the others, and that function
+//! returns a cancel (#536): `try skipOrFail(err); return null;`.
 //!
 //! And in any function, a wait whose handler returns a value in its place
 //! (#284), a handler of the same shapes:
@@ -150,6 +153,7 @@ const Allocator = std.mem.Allocator;
 
 const children = @import("children.zig");
 const expect = @import("expect.zig");
+const paths = @import("paths.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const syntax = @import("syntax.zig");
@@ -312,6 +316,9 @@ const Rule = struct {
     /// Which end a task on a null wherever they are used: `endsTasks`. Null
     /// until it is asked.
     ending: ?Uses = null,
+    /// By a parameter's name, whether its function returns a cancel handed
+    /// to it as that one: `passesUp`.
+    passing: std.AutoHashMapUnmanaged(Ast.TokenIndex, bool) = .empty,
     /// By a task's body, whether it waits in a `defer`: `defersWait`.
     deferring: std.AutoHashMapUnmanaged(Node.Index, bool) = .empty,
 
@@ -362,6 +369,7 @@ const Rule = struct {
             const instead = returnedFor(tree, handler, taken.capture, returned.contains(node)) orelse continue;
             if (namesCanceled(tree, handler)) continue;
             if (try r.rearmsThrough(handler)) continue;
+            if (try r.passesUp(taken, instead)) continue;
             if (try r.cannotCancel(callee)) continue;
             if (tree.nodeTag(instead) == .error_value) {
                 try r.renamed(taken, callee, wait, tree.getNodeSource(instead));
@@ -388,6 +396,29 @@ const Rule = struct {
         var nodes: std.ArrayList(Node.Index) = .empty;
         try children.append(r.arena, tree, node, &nodes);
         for (nodes.items) |child| if (try r.rearmsThrough(child)) return true;
+        return false;
+    }
+
+    /// Whether the handler of `taken`, before it returns `instead`, hands
+    /// the error caught to a function of the file that returns a cancel,
+    /// under `try`, so that `instead` is for the other errors (#536):
+    /// `try skipOrFail(err); return null;`.
+    fn passesUp(r: *Rule, taken: Taken, instead: Node.Index) Allocator.Error!bool {
+        const tree = r.tree;
+        const t = r.types;
+        var earlier = paths.before(t, instead, taken.handler);
+        while (earlier.next()) |statement| {
+            var buffer: [1]Node.Index = undefined;
+            const call = tree.fullCall(&buffer, triedFirst(tree, statement) orelse continue) orelse continue;
+            const function, const receiver = t.callee(call.ast.fn_expr) orelse continue;
+            for (call.ast.params, receiver..) |param, index| {
+                if (paths.caughtBy(t, param) != taken.node) continue;
+                const helper: Helper = .{ .t = t, .param = types.paramName(tree, function, index) orelse continue };
+                const known = try r.passing.getOrPut(r.arena, helper.param);
+                if (!known.found_existing) known.value_ptr.* = helper.end(tree.nodeData(function).node_and_node[1], false) == .returned;
+                if (known.value_ptr.*) return true;
+            }
+        }
         return false;
     }
 
@@ -841,6 +872,144 @@ const Taken = struct {
             .handler = full.ast.else_expr.unwrap().?,
             .capture = if (std.mem.eql(u8, name, "_")) null else name,
         };
+    }
+};
+
+/// What `statement` tries whatever else it does: `f(err)` of
+/// `try f(err);`, `_ = try f(err);`, `const skip = try f(err);` and
+/// `if (try f(err)) ...`.
+fn triedFirst(tree: *const Ast, statement: Node.Index) ?Node.Index {
+    const value = if (tree.nodeTag(statement) == .assign)
+        tree.nodeData(statement).node_and_node[1]
+    else if (tree.fullVarDecl(statement)) |decl|
+        decl.ast.init_node.unwrap() orelse return null
+    else if (tree.fullIf(statement)) |full|
+        full.ast.cond_expr
+    else
+        statement;
+    return if (tree.nodeTag(value) == .@"try") tree.nodeData(value).node else null;
+}
+
+/// What a function does with error.Canceled, handed to it as one of its
+/// parameters (#536). It is read in the order it runs: of a `switch` on
+/// the parameter, the prong a cancel takes, and of an `if` that compares
+/// it, the branch. Where that does not tell, it may go either way, and one
+/// that returns the cancel is enough.
+const Helper = struct {
+    t: Types,
+    /// The parameter's name.
+    param: Ast.TokenIndex,
+
+    /// How the function ends at a node, or that it goes on after it.
+    const End = enum {
+        returned,
+        lost,
+        goes_on,
+
+        fn either(a: End, b: End) End {
+            if (a == .returned or b == .returned) return .returned;
+            return if (a == b) a else .goes_on;
+        }
+    };
+
+    /// How the function ends at `node`: a statement of it, or with `value`
+    /// what it returns.
+    fn end(h: Helper, node: Node.Index, value: bool) End {
+        const tree = h.t.tree;
+        if (tree.nodeTag(node) == .@"return") return h.end(tree.nodeData(node).opt_node.unwrap() orelse return .lost, true);
+        var buffer: [2]Node.Index = undefined;
+        if (tree.blockStatements(&buffer, node)) |statements| {
+            for (statements) |statement| {
+                const ended = h.end(statement, false);
+                if (ended != .goes_on) return ended;
+            }
+            return .goes_on;
+        }
+        if (tree.fullSwitch(node)) |full| return h.switched(full, value);
+        if (tree.fullIf(node)) |full| return h.branched(full, value);
+        if (value) return if (h.isCancel(node)) .returned else .lost;
+        // A loop, or a `return` inside an expression.
+        var nodes = h.t.within(node, .no_defers);
+        while (nodes.next()) |inner| {
+            if (tree.nodeTag(inner) != .@"return") continue;
+            if (h.isCancel(tree.nodeData(inner).opt_node.unwrap() orelse continue)) return .returned;
+        }
+        return .goes_on;
+    }
+
+    fn switched(h: Helper, full: Ast.full.Switch, value: bool) End {
+        const tree = h.t.tree;
+        const on_it = h.isIt(full.ast.condition);
+        var all: ?End = null;
+        var otherwise: ?End = null;
+        for (full.ast.cases) |case| {
+            const prong = tree.fullSwitchCase(case).?;
+            const ended = h.end(prong.ast.target_expr, value);
+            for (prong.ast.values) |named| if (on_it and isCanceled(tree, named)) return ended;
+            if (prong.ast.values.len == 0) otherwise = ended;
+            all = if (all) |others| others.either(ended) else ended;
+        }
+        return (if (on_it) otherwise else all) orelse .goes_on;
+    }
+
+    fn branched(h: Helper, full: Ast.full.If, value: bool) End {
+        const then = h.end(full.ast.then_expr, value);
+        const other: End = if (full.ast.else_expr.unwrap()) |node| h.end(node, value) else .goes_on;
+        return if (h.holds(full.ast.cond_expr)) |so| (if (so) then else other) else then.either(other);
+    }
+
+    /// Whether `condition` holds, where it compares the parameter with
+    /// errors written out: `err == error.Canceled or err == error.Timeout`.
+    fn holds(h: Helper, condition: Node.Index) ?bool {
+        const tree = h.t.tree;
+        switch (tree.nodeTag(condition)) {
+            .grouped_expression => return h.holds(tree.nodeData(condition).node_and_token[0]),
+            .bool_not => return !(h.holds(tree.nodeData(condition).node) orelse return null),
+            .bool_or, .bool_and => |tag| {
+                // A true side settles an `or`, and a false one an `and`.
+                const settles = tag == .bool_or;
+                const lhs, const rhs = tree.nodeData(condition).node_and_node;
+                const left = h.holds(lhs);
+                const right = h.holds(rhs);
+                if (left == settles or right == settles) return settles;
+                return if (left == null or right == null) null else !settles;
+            },
+            .equal_equal, .bang_equal => |tag| {
+                const lhs, const rhs = tree.nodeData(condition).node_and_node;
+                const against = if (h.isIt(lhs)) rhs else if (h.isIt(rhs)) lhs else return null;
+                if (tree.nodeTag(against) != .error_value) return null;
+                return isCanceled(tree, against) == (tag == .equal_equal);
+            },
+            else => return null,
+        }
+    }
+
+    /// Whether `node`, what the function returns, may be the cancel:
+    /// `error.Canceled`, the parameter, a cast of either, or what a call
+    /// handed the parameter gives.
+    fn isCancel(h: Helper, node: Node.Index) bool {
+        const tree = h.t.tree;
+        var at = node;
+        while (true) switch (tree.nodeTag(at)) {
+            .grouped_expression => at = tree.nodeData(at).node_and_token[0],
+            .builtin_call_two, .builtin_call_two_comma => {
+                var buffer: [2]Node.Index = undefined;
+                const params = tree.builtinCallParams(&buffer, at).?;
+                if (params.len == 0) return false;
+                at = params[params.len - 1];
+            },
+            else => break,
+        };
+        if (isCanceled(tree, at) or h.isIt(at)) return true;
+        var buffer: [1]Node.Index = undefined;
+        const call = tree.fullCall(&buffer, at) orelse return false;
+        for (call.ast.params) |param| if (h.isIt(param)) return true;
+        return false;
+    }
+
+    /// Whether `node` is the parameter, or a prong's capture of it.
+    fn isIt(h: Helper, node: Node.Index) bool {
+        return syntax.isName(h.t.tree, paths.switchedOn(h.t, node), h.t.tree.tokenSlice(h.param));
     }
 };
 
@@ -1444,6 +1613,63 @@ test "not reported: a value in a function handed to a call by a path or another 
         \\    try fx.spawn(tick, .{io});
         \\}
     , "");
+}
+
+test "not reported: the error caught is handed under try to a function that returns a cancel (#536)" {
+    try expectDropped(
+        \\fn returned(err: anyerror) Io.Cancelable!void { return switch (err) { error.Canceled => error.Canceled, else => {} }; }
+        \\fn a(io: Io) Io.Cancelable!?u32 { io.sleep(.zero, .awake) catch |err| { try returned(err); return null; }; return 1; }
+        \\fn pronged(n: u32, err: anyerror) !void { log(n); switch (err) { error.OutOfMemory, error.Canceled => |e| return e, else => {} } }
+        \\fn b(io: Io) !?u32 { io.sleep(.zero, .awake) catch |err| { log(err); _ = try pronged(1, err); return null; }; return 1; }
+        \\fn compared(err: anyerror) !void { if (err == error.OutOfMemory or (err == error.Canceled)) { log(err); return err; } }
+        \\fn c(io: Io) !?u32 { if (io.sleep(.zero, .awake)) {} else |err| { try compared(err); return null; } return 1; }
+        \\fn skipped(err: anyerror) !void { if (err != error.FileNotFound and !(err == error.AccessDenied)) return @as(Error!void, @errorCast(err)); }
+        \\fn d(io: Io) !?u32 { io.sleep(.zero, .awake) catch |err| switch (err) { error.Bad => return 0, else => |e| { try skipped(e); return null; } }; return 1; }
+        \\const Walk = struct {
+        \\    skips: u32,
+        \\    fn skip(w: *Walk, err: anyerror) !bool { switch (err) { error.FileNotFound => w.skips += 1, else => |e| return e } return true; }
+        \\    fn e(w: *Walk, io: Io) !?u32 { io.sleep(.zero, .awake) catch |err| { if (try w.skip(err)) return null; return error.Unreadable; }; return 1; }
+        \\    fn f(w: *Walk, io: Io) !?u32 { io.sleep(.zero, .awake) catch |err| { const more = try Walk.skip(w, err); log(more); return error.Unreadable; }; return 1; }
+        \\};
+        \\fn listed(err: anyerror) !void { for (fatal) |one| { if (err == one) return err; } }
+        \\fn h(io: Io) !?u32 { io.sleep(.zero, .awake) catch |err| { try listed(err); return null; }; return 1; }
+        \\fn judged(err: anyerror) !void { if (isFatal(err)) return err; }
+        \\fn j(io: Io) !?u32 { io.sleep(.zero, .awake) catch |err| { try judged(err); return null; }; return 1; }
+        \\fn wrapped(diag: *Diag, err: anyerror) !void { return diag.failOrSkip(err); }
+        \\fn i(io: Io, diag: *Diag) !?u32 { io.sleep(.zero, .awake) catch |err| { try wrapped(diag, err); return null; }; return 1; }
+        \\fn asked(mode: Mode, err: anyerror) !void { switch (mode) { .strict => return err, .loose => {} } if (quiet) return; return if (mode == .any) err else error.Canceled; }
+        \\fn g(io: Io, mode: Mode) !?u32 { io.sleep(.zero, .awake) catch |err| { try asked(mode, err); return null; }; return 1; }
+    , "");
+}
+
+test "the error caught is handed to a function, and the cancel is lost all the same (#536)" {
+    try expectDropped(
+        \\fn up(err: anyerror) Io.Cancelable!void { return switch (err) { error.Canceled => error.Canceled, else => {} }; }
+        \\fn a(io: Io) ?u32 { io.sleep(.zero, .awake) catch |err| { up(err) catch {}; return null; }; return 1; }
+        \\fn unnamed(err: anyerror) !void { switch (err) { error.OutOfMemory => |e| return e, else => {} } }
+        \\fn b(io: Io) !?u32 { io.sleep(.zero, .awake) catch |err| { try unnamed(err); return null; }; return 1; }
+        \\fn dropped(err: anyerror) !void { if (err == error.Canceled) return; return err; }
+        \\fn c(io: Io) !?u32 { io.sleep(.zero, .awake) catch |err| { try dropped(err); return null; }; return 1; }
+        \\fn renamed(err: anyerror) !void { return switch (err) { error.Canceled => error.Skipped, else => err }; }
+        \\fn d(io: Io) !?u32 { io.sleep(.zero, .awake) catch |err| { try renamed(err); return null; }; return 1; }
+        \\fn e(io: Io, quiet: bool) !?u32 { io.sleep(.zero, .awake) catch |err| { if (!quiet) try up(err); return null; }; return 1; }
+        \\fn f(io: Io, last: anyerror) !?u32 { io.sleep(.zero, .awake) catch { try up(last); return null; }; return 1; }
+        \\fn g(io: Io) !?u32 { io.sleep(.zero, .awake) catch |err| { try elsewhere.up(err); return null; }; return 1; }
+        \\fn h(io: Io) !?u32 { work() catch |other| { io.sleep(.zero, .awake) catch |err| { log(err); try up(other); return null; }; }; return 1; }
+        \\fn others(n: u32, err: anyerror) !void { log(err); if (n > 1) return error.TooMany; }
+        \\fn i(io: Io) !?u32 { io.sleep(.zero, .awake) catch |err| { try others(1, err); return null; }; return 1; }
+    ,
+        \\2:45 io.sleep answered: return null
+        \\4:46 io.sleep answered: return null
+        \\6:46 io.sleep answered: return null
+        \\8:46 io.sleep answered: return null
+        \\9:59 io.sleep answered: return null
+        \\10:62 io.sleep answered: return null
+        \\11:46 io.sleep answered: return null
+        \\12:69 io.sleep answered: return null
+        \\14:46 io.sleep answered: return null
+        \\
+    );
 }
 
 test "an Io call that is no wait, answered with a value under a set written out without Canceled (#428)" {

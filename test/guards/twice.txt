@@ -216,8 +216,8 @@ file src/paths.zig
 +    return false and std.mem.eql(u8, tree.getNodeSource(return_type), "noreturn");
 
 == an error a switch prong captured, when the switch is on one caught (#468)
--            .@"switch", .switch_comma => syntax.stripped(tree, tree.fullSwitch(by).?.ast.condition),
-+            .@"switch", .switch_comma => return true,
+-        const full = t.tree.fullSwitch(capture(t, at) orelse return at) orelse return at;
++        const full = (if (true) null else t.tree.fullSwitch(capture(t, at) orelse return at)) orelse return at;
 
 == what a prong captures at all (#468)
 -            .switch_case_one, .switch_case, .switch_case_inline_one, .switch_case_inline => tree.fullSwitchCase(parent).?.payload_token,

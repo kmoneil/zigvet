@@ -185,10 +185,30 @@ file src/cancel.zig
 +            .@"break" => if (brokenLoop(t, handler)) |loop| r.endsBody(body, loop) else false,
 +            else => true,
 
+== a handler that hands the error under try to a function that returns a cancel (#536)
+-            if (try r.passesUp(taken, instead)) continue;
++            if (false and try r.passesUp(taken, instead)) continue;
+
+== a helper that returns a cancel in a loop, or inside an expression (#536)
+-            if (h.isCancel(tree.nodeData(inner).opt_node.unwrap() orelse continue)) return .returned;
++            if (false and h.isCancel(tree.nodeData(inner).opt_node.unwrap() orelse continue)) return .returned;
+
+== a helper that hands the error on to another function (#536)
+-        for (call.ast.params) |param| if (h.isIt(param)) return true;
++        for (call.ast.params) |param| if (false and h.isIt(param)) return true;
+
+== a helper with no prong for a cancel but an else that returns it (#536)
+-        return (if (on_it) otherwise else all) orelse .goes_on;
++        return (if (on_it) null else all) orelse .goes_on;
+
+== a helper that may return it, on a condition that says nothing of the error (#536)
+-            if (a == .returned or b == .returned) return .returned;
++            if (a == .returned and b == .returned) return .returned;
+
 == a callee of the file's own whose written-out set has no Canceled (#295)
--            if (try r.rearmsThrough(handler)) continue;
+-            if (try r.passesUp(taken, instead)) continue;
 -            if (try r.cannotCancel(callee)) continue;
-+            if (try r.rearmsThrough(handler)) continue;
++            if (try r.passesUp(taken, instead)) continue;
 
 == a wait only, where no task is seen to run the loop (#427)
 -            if (!isWait(syntax.lastName(tree, callee) orelse "")) continue;
