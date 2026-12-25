@@ -178,18 +178,7 @@ const Rule = struct {
         while (up) |parent| : (up = r.types.parents[@backingInt(parent)].unwrap()) {
             switch (tree.nodeTag(parent)) {
                 .@"comptime" => return true,
-                .fn_decl => {
-                    var buffer: [1]Node.Index = undefined;
-                    const proto = tree.fullFnProto(&buffer, tree.nodeData(parent).node_and_node[0]).?;
-                    var params = proto.iterate(tree);
-                    while (params.next()) |param| {
-                        const name_token = param.name_token orelse continue;
-                        if (!std.mem.eql(u8, tree.tokenSlice(name_token), name orelse return false)) continue;
-                        const keyword = param.comptime_noalias orelse return false;
-                        return tree.tokenTag(keyword) == .keyword_comptime;
-                    }
-                    return false;
-                },
+                .fn_decl => return if (types.parameter(tree, parent, name orelse return false)) |param| param.at_comptime else false,
                 .test_decl => return false,
                 else => {},
             }

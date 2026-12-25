@@ -388,16 +388,7 @@ pub const Types = struct {
                     const container = t.containerOf(pointee(tree, of) orelse of, 0) orelse return null;
                     return t.fieldTypeOf(container, tree.tokenSlice(tree.nodeMainToken(case.ast.values[0])));
                 },
-                .fn_decl => {
-                    var buffer: [1]Node.Index = undefined;
-                    const proto = tree.fullFnProto(&buffer, tree.nodeData(parent).node_and_node[0]).?;
-                    var params = proto.iterate(tree);
-                    while (params.next()) |param| {
-                        const name_token = param.name_token orelse continue;
-                        if (std.mem.eql(u8, tree.tokenSlice(name_token), name)) return param.type_expr;
-                    }
-                    return t.containerVariable(parent, name);
-                },
+                .fn_decl => return if (parameter(tree, parent, name)) |param| param.type_expr else t.containerVariable(parent, name),
                 .test_decl => return t.containerVariable(parent, name),
                 else => {},
             }
@@ -1070,6 +1061,29 @@ pub fn fnName(tree: *const Ast, fn_decl: Node.Index) []const u8 {
     return if (proto.name_token) |token| tree.tokenSlice(token) else "";
 }
 
+/// A parameter, by its place among its function's, its receiver counted.
+pub const Parameter = struct {
+    index: usize,
+    /// Null for an `anytype` one.
+    type_expr: ?Node.Index,
+    at_comptime: bool,
+};
+
+/// The parameter `name` of `fn_decl`. Looked for among its first 255, more
+/// than anyone writes: a file made to be slow, with a function of 10,000
+/// and a use of each, took 40 G instructions.
+pub fn parameter(tree: *const Ast, fn_decl: Node.Index, name: []const u8) ?Parameter {
+    var buffer: [1]Node.Index = undefined;
+    var params = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?.iterate(tree);
+    for (0..255) |index| {
+        const param = params.next() orelse return null;
+        if (!std.mem.eql(u8, tree.tokenSlice(param.name_token orelse continue), name)) continue;
+        const marked = param.comptime_noalias;
+        return .{ .index = index, .type_expr = param.type_expr, .at_comptime = marked != null and tree.tokenTag(marked.?) == .keyword_comptime };
+    }
+    return null;
+}
+
 /// The name of `fn_decl`'s parameter at `index`, counting its receiver.
 /// Null for one with no name (`anytype` alone, `...`), or past the last.
 pub fn paramName(tree: *const Ast, fn_decl: Node.Index, index: usize) ?Ast.TokenIndex {
@@ -1118,7 +1132,7 @@ pub fn pointee(tree: *const Ast, type_expr: Node.Index) ?Node.Index {
 
 /// The declaration `name` among `container`'s members, read from the top:
 /// `Types.member` finds it by a search.
-pub fn memberDecl(tree: *const Ast, container: Node.Index, name: []const u8) ?Node.Index {
+fn memberDecl(tree: *const Ast, container: Node.Index, name: []const u8) ?Node.Index {
     var buffer: [2]Node.Index = undefined;
     for (tree.fullContainerDecl(&buffer, container).?.ast.members) |member| {
         const decl = tree.fullVarDecl(member) orelse continue;
@@ -1129,7 +1143,7 @@ pub fn memberDecl(tree: *const Ast, container: Node.Index, name: []const u8) ?No
 
 /// The function `name` among `container`'s members, read from the top:
 /// `Types.member` finds it by a search.
-pub fn memberFn(tree: *const Ast, container: Node.Index, name: []const u8) ?Node.Index {
+fn memberFn(tree: *const Ast, container: Node.Index, name: []const u8) ?Node.Index {
     var buffer: [2]Node.Index = undefined;
     for (tree.fullContainerDecl(&buffer, container).?.ast.members) |member| {
         if (tree.nodeTag(member) != .fn_decl) continue;
@@ -1151,12 +1165,6 @@ fn memberProto(tree: *const Ast, container: Node.Index, name: []const u8) ?Node.
         if (std.mem.eql(u8, tree.tokenSlice(proto.name_token orelse continue), name)) return member;
     }
     return null;
-}
-
-/// The type `container`'s field `name` is declared with, read from the
-/// top: `Types.fieldTypeOf` finds it by a search.
-pub fn fieldType(tree: *const Ast, container: Node.Index, name: []const u8) ?Node.Index {
-    return tree.fullContainerField(memberField(tree, container, name) orelse return null).?.ast.type_expr.unwrap();
 }
 
 /// The field `name` among `container`'s members.
@@ -1329,6 +1337,28 @@ test "the line a node is on is the one counted from the top, whatever order they
     }
 }
 
+test "a parameter is found by its name, among its function's first 255" {
+    const gpa = std.testing.allocator;
+    var written: std.ArrayList(u8) = .empty;
+    defer written.deinit(gpa);
+    try written.appendSlice(gpa, "fn f(self: *S, comptime n: usize, noalias v: anytype, _: u8, fn (inner: u8) void");
+    for (5..300) |i| try written.print(gpa, ", p{d}: u8", .{i});
+    try written.appendSlice(gpa, ") void {}");
+    const source = try written.toOwnedSliceSentinel(gpa, 0);
+    defer gpa.free(source);
+    var tree = try Ast.parse(gpa, source, .{});
+    defer tree.deinit(gpa);
+    try std.testing.expectEqual(0, tree.errors.len);
+    const fn_decl = tree.rootDecls()[0];
+    for ([_][]const u8{ "self", "n", "v", "p5", "p254" }, [_]usize{ 0, 1, 2, 5, 254 }) |name, index| {
+        const found = parameter(&tree, fn_decl, name).?;
+        try std.testing.expectEqual(index, found.index);
+        try std.testing.expectEqual(index == 1, found.at_comptime);
+        try std.testing.expectEqual(index == 2, found.type_expr == null);
+    }
+    for ([_][]const u8{ "inner", "S", "p255", "p299" }) |name| try std.testing.expectEqual(null, parameter(&tree, fn_decl, name));
+}
+
 /// Checks that a `Types` with its names gathered finds, for every name
 /// written in `source`, the member of each container and the local at each
 /// use that one without them finds by reading from the top. Returns how
@@ -1359,7 +1389,7 @@ fn expectSameLookups(source: [:0]const u8) !struct { members: usize, locals: usi
                 try std.testing.expectEqual(found, searched.member(node, kind, name));
                 members += @intFromBool(found != null);
             };
-            for (seen.keys()) |name| try std.testing.expectEqual(fieldType(&tree, node, name), searched.fieldTypeOf(node, name));
+            for (seen.keys()) |name| try std.testing.expectEqual(read.fieldTypeOf(node, name), searched.fieldTypeOf(node, name));
         }
         if (tree.nodeTag(node) != .identifier) continue;
         const init_node = read.localInit(node);

@@ -254,7 +254,6 @@ fn checkResets(arena: Allocator, t: types.Types, findings: *std.ArrayList(Findin
         const place = resetOf(tree, call) orelse continue;
         const resets: Resets = .{ .tree = tree, .t = t, .place = tree.getNodeSource(place) };
         const operand = resets.walked(call) orelse continue;
-        const at = report.location(tree.source, tree.tokenStart(tree.firstToken(operand)));
         try findings.append(arena, .{
             .offset = tree.tokenStart(tree.firstToken(resets.statementOf(call))),
             .hint = hint_reset,
@@ -262,7 +261,7 @@ fn checkResets(arena: Allocator, t: types.Types, findings: *std.ArrayList(Findin
                 .returned = tree.getNodeSource(operand),
                 .release = tree.getNodeSource(call),
                 .arena = resets.place,
-                .line = at.line + 1,
+                .line = try t.line(operand),
             } },
         });
     }
@@ -591,7 +590,7 @@ fn arenaField(t: types.Types, fn_decl: Node.Index) ?[]const u8 {
     var params = proto.iterate(tree);
     const self = tree.tokenSlice((params.next() orelse return null).name_token orelse return null);
     const container = t.enclosingContainer(fn_decl) orelse return null;
-    const deinit = types.memberFn(tree, container, "deinit") orelse return null;
+    const deinit = t.member(container, .function, "deinit") orelse return null;
     var nodes = t.within(tree.nodeData(fn_decl).node_and_node[1], .no_defers);
     while (nodes.next()) |node| {
         if (tree.nodeTag(node) != .@"return") continue;

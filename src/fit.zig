@@ -253,15 +253,9 @@ const Rule = struct {
                 else => null,
             },
             .identifier => {
-                const name = tree.tokenSlice(tree.nodeMainToken(node));
-                var around = r.types.enclosingContainer(node);
-                while (around) |container| : (around = r.types.enclosingContainer(container)) {
-                    const decl = types.memberDecl(tree, container, name) orelse continue;
-                    const var_decl = tree.fullVarDecl(decl).?;
-                    if (tree.tokenTag(var_decl.ast.mut_token) != .keyword_const) return null;
-                    return r.integer(var_decl.ast.init_node.unwrap() orelse return null, depth + 1);
-                }
-                return null;
+                const decl = tree.fullVarDecl(r.types.declaredVariable(node, tree.tokenSlice(tree.nodeMainToken(node))) orelse return null).?;
+                if (tree.tokenTag(decl.ast.mut_token) != .keyword_const) return null;
+                return r.integer(decl.ast.init_node.unwrap() orelse return null, depth + 1);
             },
             // The one std constant a float's buffer is often sized by, and
             // too small for an f64 printed in full.
@@ -312,17 +306,8 @@ const Rule = struct {
         }) {
             switch (tree.nodeTag(parent)) {
                 .fn_decl => {
-                    var buffer: [1]Node.Index = undefined;
-                    var params = tree.fullFnProto(&buffer, tree.nodeData(parent).node_and_node[0]).?.iterate(tree);
-                    var index: usize = 0;
-                    while (params.next()) |param| : (index += 1) {
-                        const name_token = param.name_token orelse continue;
-                        if (!std.mem.eql(u8, tree.tokenSlice(name_token), name)) continue;
-                        // `anytype`: `...` has no name.
-                        if (param.anytype_ellipsis3 == null) return null;
-                        return .{ .function = parent, .index = index };
-                    }
-                    return null;
+                    const param = types.parameter(tree, parent, name) orelse return null;
+                    return if (param.type_expr == null) .{ .function = parent, .index = param.index } else null;
                 },
                 .test_decl => return null,
                 .if_simple, .@"if" => {

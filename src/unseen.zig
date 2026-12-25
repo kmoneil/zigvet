@@ -356,14 +356,8 @@ fn parameterOf(t: Types, use: Node.Index) ?struct { function: Node.Index, index:
     var up = t.parents[@backingInt(use)].unwrap();
     while (up) |parent| : (up = t.parents[@backingInt(parent)].unwrap()) {
         if (tree.nodeTag(parent) != .fn_decl) continue;
-        var buffer: [1]Node.Index = undefined;
-        const proto = tree.fullFnProto(&buffer, tree.nodeData(parent).node_and_node[0]).?;
-        var params = proto.iterate(tree);
-        var index: usize = 0;
-        while (params.next()) |param| : (index += 1) {
-            const name_token = param.name_token orelse continue;
-            if (std.mem.eql(u8, tree.tokenSlice(name_token), name)) return .{ .function = parent, .index = index, .type_expr = param.type_expr };
-        }
+        const param = types.parameter(tree, parent, name) orelse continue;
+        return .{ .function = parent, .index = param.index, .type_expr = param.type_expr };
     }
     return null;
 }

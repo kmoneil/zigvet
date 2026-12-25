@@ -8,8 +8,8 @@ file src/unset.zig
 +        return true;
 
 == a function of the file that fills it some other way
--        if (!try callee.walk(arena, body)) return .other;
-+        _ = try callee.walk(arena, body);
+-        if (!try callee.walk(arena, tree.nodeData(fn_decl).node_and_node[1])) return .other;
++        _ = try callee.walk(arena, tree.nodeData(fn_decl).node_and_node[1]);
 
 == the whole struct assigned
 -                return if (isUndefined(tree, store.value orelse return .other)) .read else .other;
@@ -50,8 +50,8 @@ file src/unset.zig
 +            if (false and reached.top != access) try l.shared.set.put(arena, field, {});
 
 == a method the struct does not declare
--        return l.into(arena, types.memberFn(tree, l.container, field) orelse return .other, 0);
-+        return l.into(arena, types.memberFn(tree, l.container, field) orelse return .read, 0);
+-        return l.into(arena, l.t.member(l.container, .function, field) orelse return .other, 0);
++        return l.into(arena, l.t.member(l.container, .function, field) orelse return .read, 0);
 
 == a part of a field assigned
 -        .field_access, .unwrap_optional, .deref, .grouped_expression => {},

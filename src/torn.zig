@@ -59,7 +59,7 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
         const place, const rhs = tree.nodeData(node).node_and_node;
         const init = initializer(tree, rhs) orelse continue;
         const point = firstFailure(t, init) orelse continue;
-        if (!kept.callersKeep(tree, t.parents, place)) continue;
+        if (!kept.callersKeep(t, place, 0)) continue;
         if (!setFirst(t, place) or !try deinit_fields.has(arena, tree, place)) continue;
         if (inInit(tree, t.parents, node)) continue;
         if (resetOnError(t, node, tree.getNodeSource(place))) continue;

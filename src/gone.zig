@@ -161,7 +161,6 @@ const Rule = struct {
             if (r.firstUse(rest[i], release.place)) |use| break use;
         } else return;
         if (!first.read or r.holderMade(rest[0], first.at, release.place)) return;
-        const at = report.location(tree.source, tree.tokenStart(tree.firstToken(release.call)));
         try r.findings.append(r.arena, .{
             .offset = tree.tokenStart(first.at),
             .hint = "read what is needed before the release, or release it after the last read: a `defer` right after it is made keeps it there",
@@ -169,7 +168,7 @@ const Rule = struct {
                 .read = tree.getNodeSource(first.node),
                 .place = tree.getNodeSource(release.place),
                 .release = tree.getNodeSource(release.call),
-                .line = at.line + 1,
+                .line = try r.types.line(release.call),
             } },
         });
     }
@@ -413,20 +412,14 @@ fn ends(t: types.Types, node: Node.Index, place: Node.Index) bool {
 /// (`if (s.refs != 0) return;`, #487).
 fn destroyedParam(t: types.Types, fn_decl: Node.Index) ?usize {
     const tree = t.tree;
-    var buffer: [1]Node.Index = undefined;
-    const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
     var block: [2]Node.Index = undefined;
     const statements = tree.blockStatements(&block, tree.nodeData(fn_decl).node_and_node[1]) orelse return null;
     for (statements, 0..) |statement, i| {
         var s = statement;
         if (tree.nodeTag(s) == .@"defer") s = tree.nodeData(s).node;
         const name = freedName(t, s, i + 1 == statements.len) orelse continue;
-        var params = proto.iterate(tree);
-        var index: usize = 0;
-        while (params.next()) |param| : (index += 1) {
-            if (!std.mem.eql(u8, tree.tokenSlice(param.name_token orelse continue), name)) continue;
-            return if (mayReturn(t, statements[0..i])) null else index;
-        }
+        const param = types.parameter(tree, fn_decl, name) orelse continue;
+        return if (mayReturn(t, statements[0..i])) null else param.index;
     }
     return null;
 }

@@ -56,8 +56,8 @@ file src/digits.zig
 +            if (t.isLocal(n)) return isOutside(t, t.localInit(n) orelse return false, depth + 1);
 
 == a comptime parameter
--        if (param.comptime_noalias) |marker| if (tree.tokenTag(marker) == .keyword_comptime) return null;
-+        if (param.comptime_noalias) |marker| if (false and tree.tokenTag(marker) == .keyword_comptime) return null;
+-    return if (param.at_comptime) null else .{ function, param.index };
++    return .{ function, param.index };
 
 == an inline loop, which Zig runs as it compiles
 -        if (inline_token != null or step.decl.ast.mut_token > tree.firstToken(parent)) return null;

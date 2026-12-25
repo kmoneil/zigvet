@@ -32,8 +32,8 @@ file src/nameless.zig
 +                .@"comptime" => {},
 
 == a comptime parameter
--                        return tree.tokenTag(keyword) == .keyword_comptime;
-+                        return tree.tokenTag(keyword) == .keyword_comptime and false;
+-                .fn_decl => return if (types.parameter(tree, parent, name orelse return false)) |param| param.at_comptime else false,
++                .fn_decl => return if (types.parameter(tree, parent, name orelse return false)) |param| param.at_comptime and false else false,
 
 == a test around it, or before it, that lets only named values by (#472)
 -        if (r.ruledOut(value, at) or r.namedAbove(value, at) or r.atComptime(value, at)) return;

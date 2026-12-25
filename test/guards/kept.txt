@@ -4,8 +4,8 @@
 file src/kept.zig
 
 == stored where the caller keeps it, not in a local
--            if (!callersKeep(tree, r.types.parents, store.holder)) continue;
-+            if (false and !callersKeep(tree, r.types.parents, store.holder)) continue;
+-            if (!callersKeep(r.types, store.holder, 0)) continue;
++            if (false and !callersKeep(r.types, store.holder, 0)) continue;
 
 == a function that makes what it stores in
 -            if (try r.initializes(block, store.holder)) continue;
@@ -24,12 +24,12 @@ file src/kept.zig
 +            if (false and r.types.localInit(root) == null) continue;
 
 == an optional the caller keeps
--        if (!callersKeep(tree, r.types.parents, optional) or !try r.deinit_fields.has(r.arena, tree, optional)) return false;
+-        if (!callersKeep(r.types, optional, 0) or !try r.deinit_fields.has(r.arena, tree, optional)) return false;
 +        if (!try r.deinit_fields.has(r.arena, tree, optional)) return false;
 
 == an optional a deinit names
--        if (!callersKeep(tree, r.types.parents, optional) or !try r.deinit_fields.has(r.arena, tree, optional)) return false;
-+        if (!callersKeep(tree, r.types.parents, optional)) return false;
+-        if (!callersKeep(r.types, optional, 0) or !try r.deinit_fields.has(r.arena, tree, optional)) return false;
++        if (!callersKeep(r.types, optional, 0)) return false;
 
 == an optional the function set
 -        if (!r.assigned(body, holder, armed)) return false;
@@ -132,29 +132,29 @@ file src/kept.zig
 +        .identifier, .field_access, .unwrap_optional, .deref, .array_access => return if (pointer or true) n else null,
 
 == a parameter or a file's own variable, not another name
--            .fn_decl => return isParam(tree, parent, name) or containerVar(tree, parents, parent, name),
-+            .fn_decl => return isParam(tree, parent, name) or containerVar(tree, parents, parent, name) or true,
+-            .fn_decl => return types.parameter(tree, parent, name) != null or containerVar(t, parent, name),
++            .fn_decl => return types.parameter(tree, parent, name) != null or containerVar(t, parent, name) or true,
 
 == a test, which has no caller
 -            .test_decl => return false,
 +            .test_decl => return true,
 
-== the local of that name, not another
--            if (!std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token + 1), name)) continue;
-+            if (false and !std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token + 1), name)) continue;
-
 == an if's own capture, not another name
 -                const full = tree.fullIf(parent).?;
--                if (child == full.ast.then_expr and captures(tree, full.payload_token, name)) return callersKeep(tree, parents, full.ast.cond_expr);
+-                if (child == full.ast.then_expr and captures(tree, full.payload_token, name)) return callersKeep(t, full.ast.cond_expr, depth + 1);
 +                const full = tree.fullIf(parent).?;
-+                if (child == full.ast.then_expr and (captures(tree, full.payload_token, name) or true)) return callersKeep(tree, parents, full.ast.cond_expr);
++                if (child == full.ast.then_expr and (captures(tree, full.payload_token, name) or true)) return callersKeep(t, full.ast.cond_expr, depth + 1);
 
 == a while's own capture, not another name
 -                const full = tree.fullWhile(parent).?;
--                if (child == full.ast.then_expr and captures(tree, full.payload_token, name)) return callersKeep(tree, parents, full.ast.cond_expr);
+-                if (child == full.ast.then_expr and captures(tree, full.payload_token, name)) return callersKeep(t, full.ast.cond_expr, depth + 1);
 +                const full = tree.fullWhile(parent).?;
-+                if (child == full.ast.then_expr and (captures(tree, full.payload_token, name) or true)) return callersKeep(tree, parents, full.ast.cond_expr);
++                if (child == full.ast.then_expr and (captures(tree, full.payload_token, name) or true)) return callersKeep(t, full.ast.cond_expr, depth + 1);
 
 == a file's own var, not a const
--        return tree.tokenTag(tree.fullVarDecl(decl).?.ast.mut_token) == .keyword_var;
-+        return tree.tokenTag(tree.fullVarDecl(decl).?.ast.mut_token) == .keyword_var or true;
+-    return t.tree.tokenTag(t.tree.fullVarDecl(decl).?.ast.mut_token) == .keyword_var;
++    return t.tree.tokenTag(t.tree.fullVarDecl(decl).?.ast.mut_token) == .keyword_var or true;
+
+== a long chain of pointers, each made from the one before it
+-    if (depth > 8) return false;
++    if (false and depth > 8) return false;

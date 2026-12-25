@@ -218,14 +218,7 @@ fn typeParameter(t: types.Types, name: Node.Index) bool {
     const text = tree.tokenSlice(tree.nodeMainToken(name));
     var up = t.parents[@backingInt(name)].unwrap();
     while (up) |parent| : (up = t.parents[@backingInt(parent)].unwrap()) {
-        if (tree.nodeTag(parent) != .fn_decl) continue;
-        var buffer: [1]Node.Index = undefined;
-        const proto = tree.fullFnProto(&buffer, tree.nodeData(parent).node_and_node[0]).?;
-        var params = proto.iterate(tree);
-        while (params.next()) |param| {
-            const name_token = param.name_token orelse continue;
-            if (std.mem.eql(u8, tree.tokenSlice(name_token), text)) return true;
-        }
+        if (tree.nodeTag(parent) == .fn_decl and types.parameter(tree, parent, text) != null) return true;
     }
     return false;
 }

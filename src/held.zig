@@ -133,7 +133,7 @@ pub const Reader = struct {
     /// Adds to `found` what a function that gives back `inside` does of its
     /// parameter `at`, given `argument`.
     fn throughParam(r: *Reader, found: *Released, inside: Released, fn_decl: Node.Index, at: usize, argument: Node.Index) Allocator.Error!void {
-        const name = paramName(r.t.tree, fn_decl, at) orelse return;
+        const name = r.t.tree.tokenSlice(types.paramName(r.t.tree, fn_decl, at) orelse return);
         const given = place(r.t.tree, argument);
         // One that gives back more than this is taken to give back all.
         if (inside.places.count() > 64) return r.add(found, given);
@@ -212,7 +212,7 @@ pub const Reader = struct {
             return false;
         };
         const inside = try r.released(fn_decl, 1);
-        if (paramName(tree, fn_decl, to.param + offset)) |name| if (inside.holds(name)) return true;
+        if (types.paramName(tree, fn_decl, to.param + offset)) |name| if (inside.holds(tree.tokenSlice(name))) return true;
         // `bag.add(try gpa.dupe(u8, s))`, with `defer bag.deinit(gpa);`.
         if (depth > 0) return false;
         if (receiverOf(tree, to.call)) |receiver| if (try r.holds(moves, receiver)) return true;
@@ -378,17 +378,6 @@ pub fn fromStd(t: Types, node: Node.Index, depth: u8) Origin {
             else => return .no,
         }
     }
-}
-
-/// The name of the parameter `at` of `fn_decl`.
-pub fn paramName(tree: *const Ast, fn_decl: Node.Index, at: usize) ?[]const u8 {
-    var buffer: [1]Node.Index = undefined;
-    var params = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?.iterate(tree);
-    var i: usize = 0;
-    while (params.next()) |param| : (i += 1) {
-        if (i == at) return tree.tokenSlice(param.name_token orelse return null);
-    }
-    return null;
 }
 
 fn releases(tree: *const Ast, call: Ast.full.Call) bool {

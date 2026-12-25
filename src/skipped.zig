@@ -77,13 +77,12 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         if (tree.nodeTag(node) == .test_decl) try unsaid(arena, tree, node, findings, &scratch);
         if (!isSkip(tree, node)) continue;
         const armed = try printing(arena, t, node) orelse continue;
-        const at = report.location(tree.source, tree.tokenStart(tree.firstToken(armed.statement)));
         try findings.append(arena, .{
             .offset = tree.tokenStart(tree.firstToken(node)),
             .hint = hint,
             .detail = .{ .skipped = .{
                 .call = tree.getNodeSource(armed.callee),
-                .line = at.line + 1,
+                .line = try t.line(armed.statement),
                 .fails = armed.fails,
             } },
         });

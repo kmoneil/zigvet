@@ -229,7 +229,7 @@ fn isSync(t: Types, type_expr: Node.Index, depth: u8) bool {
         },
         .identifier => {
             if (among(tree.tokenSlice(tree.nodeMainToken(type_expr)), &lock_names)) return true;
-            return isSync(t, aliasOf(t, type_expr) orelse return false, depth + 1);
+            return isSync(t, t.declaredValue(type_expr) orelse return false, depth + 1);
         },
         else => return false,
     }
@@ -245,17 +245,9 @@ fn isValue(t: Types, fn_expr: Node.Index, depth: u8) bool {
             const lhs, const name = tree.nodeData(fn_expr).node_and_token;
             return std.mem.eql(u8, tree.tokenSlice(name), "Value") and syntax.lastNameIs(tree, lhs, "atomic");
         },
-        .identifier => return isValue(t, aliasOf(t, fn_expr) orelse return false, depth + 1),
+        .identifier => return isValue(t, t.declaredValue(fn_expr) orelse return false, depth + 1),
         else => return false,
     }
-}
-
-/// What the container-level declaration that `use`, an identifier, names
-/// is set to: `std.Thread.Mutex` of `const Mutex = std.Thread.Mutex;`.
-fn aliasOf(t: Types, use: Node.Index) ?Node.Index {
-    const tree = t.tree;
-    const decl = declared(t, use, tree.tokenSlice(tree.nodeMainToken(use))) orelse return null;
-    return tree.fullVarDecl(decl).?.ast.init_node.unwrap();
 }
 
 fn ungrouped(tree: *const Ast, node: Node.Index) Node.Index {
@@ -278,26 +270,16 @@ fn globalOf(t: Types, globals: []const Global, expr: Node.Index) ?*const Global 
     const tree = t.tree;
     const operand = ungrouped(tree, expr);
     const decl = switch (tree.nodeTag(operand)) {
-        .identifier => declared(t, operand, tree.tokenSlice(tree.nodeMainToken(operand))) orelse return null,
+        .identifier => t.declaredVariable(operand, tree.tokenSlice(tree.nodeMainToken(operand))) orelse return null,
         .field_access => decl: {
             const lhs, const name = tree.nodeData(operand).node_and_token;
             const container = t.containerOf(lhs, 0) orelse return null;
-            break :decl types.memberDecl(tree, container, tree.tokenSlice(name)) orelse return null;
+            break :decl t.member(container, .variable, tree.tokenSlice(name)) orelse return null;
         },
         else => return null,
     };
     for (globals) |*g| {
         if (g.decl == decl) return g;
-    }
-    return null;
-}
-
-/// The declaration `name` in the innermost container around `node` that
-/// declares it.
-fn declared(t: Types, node: Node.Index, name: []const u8) ?Node.Index {
-    var around = t.enclosingContainer(node);
-    while (around) |container| : (around = t.enclosingContainer(container)) {
-        if (types.memberDecl(t.tree, container, name)) |decl| return decl;
     }
     return null;
 }

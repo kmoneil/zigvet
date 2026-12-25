@@ -75,7 +75,7 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
                 .expression = tree.getNodeSource(node),
                 .operator = operator,
                 .condition = tree.getNodeSource(ruled.condition),
-                .line = report.location(tree.source, tree.tokenStart(tree.firstToken(ruled.statement))).line + 1,
+                .line = try t.line(ruled.statement),
                 .unreachable_if = ruled.unreachable_if,
                 .up = up,
             } },

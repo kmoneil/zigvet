@@ -673,7 +673,7 @@ const Rule = struct {
                 const lhs, const field = tree.nodeData(node).node_and_token;
                 const outer = r.placeType(lhs) orelse return null;
                 const container = r.containerOf(types.pointee(tree, outer) orelse outer) orelse return null;
-                return types.fieldType(tree, container, tree.tokenSlice(field));
+                return r.types.fieldTypeOf(container, tree.tokenSlice(field));
             },
             .deref => return types.pointee(tree, r.placeType(tree.nodeData(node).node) orelse return null),
             .array_access => return types.elementOf(tree, r.placeType(tree.nodeData(node).node_and_node[0]) orelse return null),
