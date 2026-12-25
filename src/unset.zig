@@ -478,15 +478,9 @@ const Local = struct {
     fn followInto(l: *Local, arena: Allocator, fn_decl: Node.Index, index: usize) Allocator.Error!Use {
         const tree = l.t.tree;
         if (l.depth >= 8) return .other;
-        const proto_node, const body = tree.nodeData(fn_decl).node_and_node;
-        var buffer: [1]Node.Index = undefined;
-        var params = tree.fullFnProto(&buffer, proto_node).?.iterate(tree);
-        var k: usize = 0;
-        const name_token = while (params.next()) |param| : (k += 1) {
-            if (k == index) break param.name_token orelse return .other;
-        } else return .other;
+        const name_token = types.paramName(tree, fn_decl, index) orelse return .other;
         var callee: Local = .{ .t = l.t, .name = tree.tokenSlice(name_token), .container = l.container, .shared = l.shared, .depth = l.depth + 1 };
-        if (!try callee.walk(arena, body)) return .other;
+        if (!try callee.walk(arena, tree.nodeData(fn_decl).node_and_node[1])) return .other;
         if (callee.leaves) return .leaves;
         return if (callee.assigned) .assigned else .read;
     }
@@ -573,7 +567,7 @@ const Local = struct {
     fn fieldUse(l: *Local, arena: Allocator, access: Node.Index) Allocator.Error!Use {
         const tree = l.t.tree;
         const field = tree.tokenSlice(tree.nodeData(access).node_and_token[1]);
-        const is_field = types.fieldType(tree, l.container, field) != null;
+        const is_field = l.t.fieldTypeOf(l.container, field) != null;
         const reached = reachedFrom(l.t, access);
         const user = reached.user orelse return .read;
         if (l.t.isStoredTo(reached.top)) {
@@ -594,7 +588,7 @@ const Local = struct {
         // `t.method(...)`, a function of the struct, followed into as its
         // receiver.
         if (reached.top != access) return .read;
-        return l.into(arena, types.memberFn(tree, l.container, field) orelse return .other, 0);
+        return l.into(arena, l.t.member(l.container, .function, field) orelse return .other, 0);
     }
 
     fn add(l: *const Local, arena: Allocator, findings: *std.ArrayList(Finding), name_token: Ast.TokenIndex, made: Node.Index) Allocator.Error!void {

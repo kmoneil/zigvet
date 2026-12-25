@@ -267,6 +267,10 @@ fn ownerNames(arena: Allocator, t: Types) Allocator.Error!std.StringHashMapUnman
     return names;
 }
 
+/// The names a function has for something. A set, since one written by a
+/// program may have thousands.
+const Names = std.StringHashMapUnmanaged(void);
+
 /// A function that can fail, by its body's first and last tokens, for
 /// `ownerNames`.
 const Function = struct {
@@ -277,7 +281,7 @@ const Function = struct {
     outer: ?usize = null,
     /// Its parameters and the copies of them it makes, found at the first
     /// call in it.
-    held: ?[]const []const u8 = null,
+    held: ?Names = null,
     /// The last of its tokens that makes it fail, found at the first
     /// release in it (`lastFailure`).
     fails: ?Ast.TokenIndex = null,
@@ -306,12 +310,12 @@ fn innermost(functions: []Function, token: Ast.TokenIndex) ?*Function {
 
 /// `function`'s parameters, and the locals its body makes as copies of
 /// one (`var pushed = frame;`), found from its tokens.
-fn heldTokens(arena: Allocator, tree: *const Ast, function: Function) Allocator.Error![]const []const u8 {
-    var held: std.ArrayList([]const u8) = .empty;
+fn heldTokens(arena: Allocator, tree: *const Ast, function: Function) Allocator.Error!Names {
+    var held: Names = .empty;
     var buffer: [1]Node.Index = undefined;
     const proto = tree.fullFnProto(&buffer, tree.nodeData(function.node).node_and_node[0]).?;
     var params = proto.iterate(tree);
-    while (params.next()) |param| try held.append(arena, tree.tokenSlice(param.name_token orelse continue));
+    while (params.next()) |param| try held.put(arena, tree.tokenSlice(param.name_token orelse continue), {});
     var token = function.first;
     while (token + 4 <= function.last) : (token += 1) {
         switch (tree.tokenTag(token)) {
@@ -326,9 +330,9 @@ fn heldTokens(arena: Allocator, tree: *const Ast, function: Function) Allocator.
         }
         if (tree.tokenTag(equal) != .equal or equal + 2 > function.last) continue;
         if (tree.tokenTag(equal + 1) != .identifier or tree.tokenTag(equal + 2) != .semicolon) continue;
-        if (isIn(held.items, tree.tokenSlice(equal + 1))) try held.append(arena, tree.tokenSlice(token + 1));
+        if (held.contains(tree.tokenSlice(equal + 1))) try held.put(arena, tree.tokenSlice(token + 1), {});
     }
-    return held.items;
+    return held;
 }
 
 /// The last token of `function` that makes it fail: a `try`, or the
@@ -344,7 +348,7 @@ fn lastFailure(arena: Allocator, tree: *const Ast, function: Function) Allocator
             .keyword_try => return token,
             .keyword_return => switch (tree.tokenTag(token + 1)) {
                 .keyword_error => return token,
-                .identifier => if (isIn(caught, tree.tokenSlice(token + 1))) return token,
+                .identifier => if (caught.contains(tree.tokenSlice(token + 1))) return token,
                 else => {},
             },
             else => {},
@@ -355,8 +359,8 @@ fn lastFailure(arena: Allocator, tree: *const Ast, function: Function) Allocator
 
 /// The names `function`'s errors are caught as: `name` of `catch |name|`,
 /// or of an `if`'s or a `while`'s `else |name|`.
-fn caughtTokens(arena: Allocator, tree: *const Ast, function: Function) Allocator.Error![]const []const u8 {
-    var caught: std.ArrayList([]const u8) = .empty;
+fn caughtTokens(arena: Allocator, tree: *const Ast, function: Function) Allocator.Error!Names {
+    var caught: Names = .empty;
     var token = function.first;
     while (token + 2 <= function.last) : (token += 1) {
         switch (tree.tokenTag(token)) {
@@ -364,14 +368,14 @@ fn caughtTokens(arena: Allocator, tree: *const Ast, function: Function) Allocato
             else => continue,
         }
         if (tree.tokenTag(token + 1) != .pipe) continue;
-        try caught.append(arena, tree.tokenSlice(token + 2));
+        try caught.put(arena, tree.tokenSlice(token + 2), {});
     }
-    return caught.items;
+    return caught;
 }
 
 /// Appends to `held` the locals in `nodes` made as a copy of a name it
 /// holds (`var pushed = frame;`), or of such a copy, in any order.
-fn copies(arena: Allocator, tree: *const Ast, nodes: types.Within, held: *std.ArrayList([]const u8)) Allocator.Error!void {
+fn copies(arena: Allocator, tree: *const Ast, nodes: types.Within, held: *Names) Allocator.Error!void {
     var grew = true;
     while (grew) {
         grew = false;
@@ -381,16 +385,11 @@ fn copies(arena: Allocator, tree: *const Ast, nodes: types.Within, held: *std.Ar
             const init = decl.ast.init_node.unwrap() orelse continue;
             if (tree.nodeTag(init) != .identifier) continue;
             const copy = tree.tokenSlice(decl.ast.mut_token + 1);
-            if (isIn(held.items, copy) or !isIn(held.items, tree.tokenSlice(tree.nodeMainToken(init)))) continue;
-            try held.append(arena, copy);
+            if (held.contains(copy) or !held.contains(tree.tokenSlice(tree.nodeMainToken(init)))) continue;
+            try held.put(arena, copy, {});
             grew = true;
         }
     }
-}
-
-fn isIn(names: []const []const u8, name: []const u8) bool {
-    for (names) |held| if (std.mem.eql(u8, held, name)) return true;
-    return false;
 }
 
 /// What `node` releases, if it is a call that releases one of `names` or a
@@ -399,7 +398,7 @@ fn isIn(names: []const []const u8, name: []const u8) bool {
 /// argument or one after the first, which is most often what it releases
 /// into (`releasePages(pool, pages)`). A method's receiver is not taken as
 /// released that way: `build_env.freeReports(reports)` frees `reports`.
-fn releasesAny(t: Types, node: Node.Index, names: []const []const u8) ?Node.Index {
+fn releasesAny(t: Types, node: Node.Index, names: Names) ?Node.Index {
     const tree = t.tree;
     var buffer: [1]Node.Index = undefined;
     const call = tree.fullCall(&buffer, node) orelse return null;
@@ -418,17 +417,21 @@ fn releasesAny(t: Types, node: Node.Index, names: []const []const u8) ?Node.Inde
     return if (std.mem.startsWith(u8, name, "clear")) null else released;
 }
 
-/// Whether `node` is one of `names`, or a field of one, through `&`, `.*`
-/// and parentheses.
-fn isHeld(tree: *const Ast, node: Node.Index, names: []const []const u8) bool {
+/// Whether `node` is one of `names`, or a field of one.
+fn isHeld(tree: *const Ast, node: Node.Index, names: Names) bool {
+    return names.contains(rootName(tree, node) orelse return false);
+}
+
+/// The name `node` is, or is a field of, through `&`, `.*` and
+/// parentheses.
+fn rootName(tree: *const Ast, node: Node.Index) ?[]const u8 {
     var n = node;
     while (true) switch (tree.nodeTag(n)) {
         .address_of, .deref => n = tree.nodeData(n).node,
         .grouped_expression, .field_access => n = tree.nodeData(n).node_and_token[0],
-        .identifier => break,
-        else => return false,
+        .identifier => return tree.tokenSlice(tree.nodeMainToken(n)),
+        else => return null,
     };
-    return isIn(names, tree.tokenSlice(tree.nodeMainToken(n)));
 }
 
 /// The fields from the name `node` is reached from to `node`, one
@@ -687,16 +690,16 @@ const Rule = struct {
             const statements = tree.blockStatements(&buffer, deferred) orelse (&deferred)[0..1];
             for (statements) |statement| {
                 const release, const operand = refill.releaseCall(r.types, statement) orelse continue;
-                if (!isHeld(tree, operand, &.{name}) or !r.failsAfter(node)) continue;
+                if (!std.mem.eql(u8, rootName(tree, operand) orelse continue, name) or !r.failsAfter(node)) continue;
                 try found.append(r.arena, .{ .param = index, .path = try fieldsTo(r.arena, tree, operand), .itself = try r.itself.by(release, operand, 0) });
             }
         }
-        var held: std.ArrayList([]const u8) = .empty;
-        try held.append(r.arena, name);
+        var held: Names = .empty;
+        try held.put(r.arena, name, {});
         try copies(r.arena, tree, nodes, &held);
         var releases = nodes;
         while (releases.next()) |node| {
-            const released = releasesAny(r.types, node, held.items) orelse continue;
+            const released = releasesAny(r.types, node, held) orelse continue;
             // What the release is handed: a statement after it that assigns
             // to one of them leaves it something else to free.
             var call_buffer: [1]Node.Index = undefined;

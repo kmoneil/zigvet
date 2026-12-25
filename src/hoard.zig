@@ -332,7 +332,7 @@ const Rule = struct {
                 const receiver, const field = tree.nodeData(node).node_and_token;
                 var buffer: [2]Node.Index = undefined;
                 const container = if (tree.fullContainerDecl(&buffer, receiver) != null) receiver else r.types.containerOf(receiver, 0) orelse return null;
-                return types.memberFn(tree, container, tree.tokenSlice(field));
+                return r.types.member(container, .function, tree.tokenSlice(field));
             },
             else => return null,
         }
@@ -391,12 +391,12 @@ const Rule = struct {
         const called = while (nodes.next()) |n| {
             var inner_buffer: [1]Node.Index = undefined;
             const inner = tree.fullCall(&inner_buffer, n) orelse continue;
-            if (paramIndex(tree, proto, inner.ast.fn_expr)) |at| break at;
+            if (paramIndex(tree, fn_decl, inner.ast.fn_expr)) |at| break at;
         } else return null;
         return .{
             .name = try r.arena.dupe(u8, tree.tokenSlice(proto.name_token orelse return null)),
             .target = called,
-            .context = paramIndex(tree, proto, call.ast.params[0]),
+            .context = paramIndex(tree, fn_decl, call.ast.params[0]),
         };
     }
 
@@ -494,8 +494,8 @@ const Rule = struct {
         if (known.found_existing) return known.value_ptr.*;
         // One that calls itself keeps what the rest of it does.
         known.value_ptr.* = false;
-        const name = held.paramName(r.tree, fn_decl, param) orelse return false;
-        for (try r.takersOf(fn_decl, .{ .param = name }, depth)) |taker| if (taker.kept) {
+        const name = types.paramName(r.tree, fn_decl, param) orelse return false;
+        for (try r.takersOf(fn_decl, .{ .param = r.tree.tokenSlice(name) }, depth)) |taker| if (taker.kept) {
             try r.known.put(r.arena, .{ fn_decl, param }, true);
             return true;
         };
@@ -556,13 +556,7 @@ const Rule = struct {
                 const name = tree.tokenSlice(tree.nodeMainToken(node));
                 if (ctx.param) |param| if (std.mem.eql(u8, name, param)) return true;
                 if (r.types.localInit(node)) |init| return r.unchecked(init, ctx, depth + 1);
-                var around = r.types.enclosingContainer(node);
-                while (around) |container| : (around = r.types.enclosingContainer(container)) {
-                    const decl = types.memberDecl(tree, container, name) orelse continue;
-                    const init = tree.fullVarDecl(decl).?.ast.init_node.unwrap() orelse return false;
-                    return r.unchecked(init, ctx, depth + 1);
-                }
-                return false;
+                return r.unchecked(r.types.declaredValue(node) orelse return false, ctx, depth + 1);
             },
             else => return false,
         }
@@ -631,13 +625,8 @@ const Rule = struct {
     fn global(r: *const Rule, node: Node.Index) bool {
         const tree = r.tree;
         if (tree.nodeTag(node) != .identifier) return false;
-        const name = tree.tokenSlice(tree.nodeMainToken(node));
-        var around = r.types.enclosingContainer(node);
-        while (around) |container| : (around = r.types.enclosingContainer(container)) {
-            const decl = types.memberDecl(tree, container, name) orelse continue;
-            return tree.tokenTag(tree.fullVarDecl(decl).?.ast.mut_token) == .keyword_var;
-        }
-        return false;
+        const decl = r.types.declaredVariable(node, tree.tokenSlice(tree.nodeMainToken(node))) orelse return false;
+        return tree.tokenTag(tree.fullVarDecl(decl).?.ast.mut_token) == .keyword_var;
     }
 
     /// Whether `node` is under `ancestor`.
@@ -650,18 +639,11 @@ const Rule = struct {
     }
 };
 
-/// The place of the parameter of `proto` that `node` names, when it names
-/// one.
-fn paramIndex(tree: *const Ast, proto: Ast.full.FnProto, node: Node.Index) ?usize {
+/// The place of the parameter of `fn_decl` that `node` names, when it
+/// names one.
+fn paramIndex(tree: *const Ast, fn_decl: Node.Index, node: Node.Index) ?usize {
     if (tree.nodeTag(node) != .identifier) return null;
-    const name = tree.tokenSlice(tree.nodeMainToken(node));
-    var params = proto.iterate(tree);
-    var i: usize = 0;
-    while (params.next()) |param| : (i += 1) {
-        const token = param.name_token orelse continue;
-        if (std.mem.eql(u8, tree.tokenSlice(token), name)) return i;
-    }
-    return null;
+    return (types.parameter(tree, fn_decl, tree.tokenSlice(tree.nodeMainToken(node))) orelse return null).index;
 }
 
 /// Whether `fn_expr` names `std.testing.fuzz` or `testing.fuzz`.

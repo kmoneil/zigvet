@@ -66,7 +66,7 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
         const point = failure(tree, body) orelse continue;
         const list_text = tree.getNodeSource(list);
         if (takesApart(tree, body, list_text)) continue;
-        if (!kept.callersKeep(tree, parents, list)) continue;
+        if (!kept.callersKeep(t, list, 0)) continue;
         const reset = emptiedAfter(tree, parents, loop, list_text) orelse continue;
         if (torn.resetOnError(t, loop, list_text)) continue;
         try findings.append(arena, .{

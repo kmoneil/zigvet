@@ -28,5 +28,5 @@ file src/race.zig
 +            return std.mem.eql(u8, tree.tokenSlice(name), "Value") and tree.nodeTag(lhs) != .root;
 
 == a name is the nearest container's declaration of it
--        if (types.memberDecl(t.tree, container, name)) |decl| return decl;
-+        if (types.memberDecl(t.tree, container, name)) |decl| if (t.enclosingContainer(container) == null) return decl;
+-        .identifier => t.declaredVariable(operand, tree.tokenSlice(tree.nodeMainToken(operand))) orelse return null,
++        .identifier => t.member(.root, .variable, tree.tokenSlice(tree.nodeMainToken(operand))) orelse return null,

@@ -44,8 +44,8 @@ file src/gone.zig
 +        var nodes = r.types.within(statement, .everything);
 
 == a free an earlier return can skip, as giving up a reference does (#487)
--            return if (mayReturn(t, statements[0..i])) null else index;
-+            return if (false and mayReturn(t, statements[0..i])) null else index;
+-        return if (mayReturn(t, statements[0..i])) null else param.index;
++        return if (false and mayReturn(t, statements[0..i])) null else param.index;
 
 == a store to all of it reads nothing (#490)
 -    if (readsThrough(tree, node, place) and !(syntax.covers(tree, node, place) and t.isStoredTo(node))) return .{ .at = tree.firstToken(node), .node = node, .read = true };

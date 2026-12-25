@@ -12,8 +12,8 @@ file src/torn.zig
 +            .@"catch", .@"orelse" => true,
 
 == a place the caller keeps, not a local or memory the function makes
--        if (!kept.callersKeep(tree, t.parents, place)) continue;
-+        if (false and !kept.callersKeep(tree, t.parents, place)) continue;
+-        if (!kept.callersKeep(t, place, 0)) continue;
++        if (false and !kept.callersKeep(t, place, 0)) continue;
 
 == an optional or a union, set before its fields are made
 -        if (!setFirst(t, place) or !try deinit_fields.has(arena, tree, place)) continue;

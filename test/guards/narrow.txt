@@ -70,8 +70,8 @@ file src/narrow.zig
 +    return tree.tokenTag(decl.ast.mut_token) == .keyword_const or true;
 
 == a parameter is known at compile time only when it is comptime
--            return tree.tokenTag(param.comptime_noalias orelse return false) == .keyword_comptime;
-+            return true;
+-        if (types.parameter(tree, fn_decl, name)) |param| return param.at_comptime;
++        if (types.parameter(tree, fn_decl, name)) |_| return true;
 
 == a container's variable, or one declared elsewhere, is not known at compile time
 -        if (tree.tokenTag(decl.ast.mut_token) != .keyword_const or decl.ast.init_node == .none) return false;

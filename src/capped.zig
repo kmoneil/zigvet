@@ -639,16 +639,7 @@ fn comptimeKnown(t: Types, param: Node.Index) bool {
     const name = tree.tokenSlice(tree.nodeMainToken(n));
     var up = t.parents[@backingInt(n)].unwrap();
     while (up) |parent| : (up = t.parents[@backingInt(parent)].unwrap()) {
-        if (tree.nodeTag(parent) != .fn_decl) continue;
-        var buffer: [1]Node.Index = undefined;
-        var params = tree.fullFnProto(&buffer, tree.nodeData(parent).node_and_node[0]).?.iterate(tree);
-        while (params.next()) |p| {
-            const token = p.name_token orelse continue;
-            if (std.mem.eql(u8, tree.tokenSlice(token), name)) {
-                return if (p.comptime_noalias) |marker| tree.tokenTag(marker) == .keyword_comptime else false;
-            }
-        }
-        return false;
+        if (tree.nodeTag(parent) == .fn_decl) return if (types.parameter(tree, parent, name)) |p| p.at_comptime else false;
     }
     return false;
 }

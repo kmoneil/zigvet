@@ -237,7 +237,7 @@ const Rule = struct {
         var nodes = r.types.naming(tree.blockStatements(&buffer, block) orelse &.{}, freed.root, .no_defers);
         while (nodes.next()) |node| {
             const store = r.storeOf(node, freed) orelse continue;
-            if (!callersKeep(tree, r.types.parents, store.holder)) continue;
+            if (!callersKeep(r.types, store.holder, 0)) continue;
             if (try r.initializes(block, store.holder)) continue;
             try found.append(r.arena, .{ .store = store });
         }
@@ -253,7 +253,7 @@ const Rule = struct {
     fn unwrapped(r: *Rule, errdefer_node: Node.Index, operand: Node.Index) Allocator.Error!bool {
         const tree = r.tree;
         const optional = r.optionalOf(operand) orelse return false;
-        if (!callersKeep(tree, r.types.parents, optional) or !try r.deinit_fields.has(r.arena, tree, optional)) return false;
+        if (!callersKeep(r.types, optional, 0) or !try r.deinit_fields.has(r.arena, tree, optional)) return false;
         const holder = tree.getNodeSource(optional);
         const armed = tree.nodeMainToken(errdefer_node);
         const body = r.types.bodyAround(errdefer_node) orelse return false;
@@ -671,40 +671,36 @@ fn pointerFrom(tree: *const Ast, init: Node.Index) ?Node.Index {
 /// reached through a parameter, a local pointer made from one
 /// (`const self: *T = @ptrCast(@alignCast(ctx));`), what an `if` or
 /// `while` captures from one (`if (req.head_out) |out| out.* = ...`), or a
-/// container-level `var`. `parents` gives every node's parent.
-pub fn callersKeep(tree: *const Ast, parents: []const Node.OptionalIndex, place: Node.Index) bool {
+/// container-level `var`.
+pub fn callersKeep(t: types.Types, place: Node.Index, depth: u8) bool {
+    const tree = t.tree;
+    if (depth > 8) return false;
     const root = rootOf(tree, place) orelse return false;
     const name = tree.tokenSlice(tree.nodeMainToken(root));
     var child = root;
-    var up = parents[@backingInt(root)].unwrap();
+    var up = t.parents[@backingInt(root)].unwrap();
     while (up) |parent| : ({
         child = parent;
-        up = parents[@backingInt(parent)].unwrap();
+        up = t.parents[@backingInt(parent)].unwrap();
     }) {
         switch (tree.nodeTag(parent)) {
-            .fn_decl => return isParam(tree, parent, name) or containerVar(tree, parents, parent, name),
+            .fn_decl => return types.parameter(tree, parent, name) != null or containerVar(t, parent, name),
             .test_decl => return false,
             .if_simple, .@"if" => {
                 const full = tree.fullIf(parent).?;
-                if (child == full.ast.then_expr and captures(tree, full.payload_token, name)) return callersKeep(tree, parents, full.ast.cond_expr);
-                continue;
+                if (child == full.ast.then_expr and captures(tree, full.payload_token, name)) return callersKeep(t, full.ast.cond_expr, depth + 1);
             },
             .while_simple, .while_cont, .@"while" => {
                 const full = tree.fullWhile(parent).?;
-                if (child == full.ast.then_expr and captures(tree, full.payload_token, name)) return callersKeep(tree, parents, full.ast.cond_expr);
-                continue;
+                if (child == full.ast.then_expr and captures(tree, full.payload_token, name)) return callersKeep(t, full.ast.cond_expr, depth + 1);
+            },
+            // A local declared before it, in a block around it.
+            .block, .block_semicolon, .block_two, .block_two_semicolon => {
+                const decl = t.localBefore(parent, child, name) orelse continue;
+                const init = decl.ast.init_node.unwrap() orelse return false;
+                return callersKeep(t, pointerFrom(tree, init) orelse return false, depth + 1);
             },
             else => {},
-        }
-        // A local declared before it, in a block around it.
-        var buffer: [2]Node.Index = undefined;
-        const statements = tree.blockStatements(&buffer, parent) orelse continue;
-        for (statements) |statement| {
-            if (statement == child) break;
-            const decl = tree.fullVarDecl(statement) orelse continue;
-            if (!std.mem.eql(u8, tree.tokenSlice(decl.ast.mut_token + 1), name)) continue;
-            const init = decl.ast.init_node.unwrap() orelse return false;
-            return callersKeep(tree, parents, pointerFrom(tree, init) orelse return false);
         }
     }
     return false;
@@ -718,26 +714,9 @@ fn captures(tree: *const Ast, payload: ?Ast.TokenIndex, name: []const u8) bool {
 }
 
 /// Whether `name` is a `var` declared in a container around `fn_decl`.
-fn containerVar(tree: *const Ast, parents: []const Node.OptionalIndex, fn_decl: Node.Index, name: []const u8) bool {
-    var up = parents[@backingInt(fn_decl)].unwrap();
-    while (up) |parent| : (up = parents[@backingInt(parent)].unwrap()) {
-        var buffer: [2]Node.Index = undefined;
-        if (tree.fullContainerDecl(&buffer, parent) == null) continue;
-        const decl = types.memberDecl(tree, parent, name) orelse continue;
-        return tree.tokenTag(tree.fullVarDecl(decl).?.ast.mut_token) == .keyword_var;
-    }
-    return false;
-}
-
-fn isParam(tree: *const Ast, fn_decl: Node.Index, name: []const u8) bool {
-    var buffer: [1]Node.Index = undefined;
-    const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
-    var params = proto.iterate(tree);
-    while (params.next()) |param| {
-        const token = param.name_token orelse continue;
-        if (std.mem.eql(u8, tree.tokenSlice(token), name)) return true;
-    }
-    return false;
+fn containerVar(t: types.Types, fn_decl: Node.Index, name: []const u8) bool {
+    const decl = t.declaredVariable(fn_decl, name) orelse return false;
+    return t.tree.tokenTag(t.tree.fullVarDecl(decl).?.ast.mut_token) == .keyword_var;
 }
 
 /// Runs the rule over `source` and compares one line per finding,
@@ -910,6 +889,16 @@ test "not reported: a local, a value made from it, undone, or a failure off the 
         \\test "kept" { const c = try gpa.create(Conn); errdefer gpa.destroy(c); try shared.append(gpa, c); try more(); }
         \\fn shadowed(self: *Pool, items: []*Entry) !void { for (items) |entry| self.kept.appendAssumeCapacity(entry); const entry = try self.gpa.create(Entry); errdefer self.gpa.destroy(entry); try more(); return; }
     , "");
+}
+
+test "a pointer is followed through the eight locals it is made from, one after another, and no further" {
+    try expectKept(
+        \\fn eight(gpa: Allocator, a: *T) !void { const b = &a.t; const c = &b.t; const d = &c.t; const e = &d.t; const f = &e.t; const g = &f.t; const h = &g.t; const i = &h.t; const s = try gpa.dupe(u8, "s"); errdefer gpa.free(s); i.s = s; try more(); }
+        \\fn nine(gpa: Allocator, a: *T) !void { const b = &a.t; const c = &b.t; const d = &c.t; const e = &d.t; const f = &e.t; const g = &f.t; const h = &g.t; const i = &h.t; const j = &i.t; const s = try gpa.dupe(u8, "s"); errdefer gpa.free(s); j.s = s; try more(); }
+    ,
+        \\1:202 s i.s <- more fails
+        \\
+    );
 }
 
 test "a local emptied after the store leaves the errdefer freeing that, one emptied after the failure does not (#86)" {

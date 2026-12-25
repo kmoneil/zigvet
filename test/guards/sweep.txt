@@ -16,8 +16,8 @@ file src/sweep.zig
 +        if (tree.getNodeSource(receiver).len > 0 or list.len > 0) return true;
 
 == a list the caller keeps, not a local
--        if (!kept.callersKeep(tree, parents, list)) continue;
-+        if (false and !kept.callersKeep(tree, parents, list)) continue;
+-        if (!kept.callersKeep(t, list, 0)) continue;
++        if (false and !kept.callersKeep(t, list, 0)) continue;
 
 == emptied by an errdefer
 -        if (torn.resetOnError(t, loop, list_text)) continue;

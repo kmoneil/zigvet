@@ -363,13 +363,7 @@ fn comptimeParameter(t: Types, use: Node.Index) ?bool {
     const name = tree.tokenSlice(tree.nodeMainToken(use));
     var function = t.enclosingFn(use);
     while (function) |fn_decl| : (function = t.enclosingFn(fn_decl)) {
-        var buffer: [1]Node.Index = undefined;
-        const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
-        var params = proto.iterate(tree);
-        while (params.next()) |param| {
-            if (!std.mem.eql(u8, tree.tokenSlice(param.name_token orelse continue), name)) continue;
-            return tree.tokenTag(param.comptime_noalias orelse return false) == .keyword_comptime;
-        }
+        if (types.parameter(tree, fn_decl, name)) |param| return param.at_comptime;
     }
     return null;
 }

@@ -181,7 +181,7 @@ const Ranges = struct {
     fn ofPlace(r: Ranges, place: Node.Index, depth: u8) Allocator.Error!?Range {
         const t = r.t;
         const tree = t.tree;
-        if (isParameter(tree, r.function, wrap.rootName(tree, place) orelse return null)) {
+        if (types.parameter(tree, r.function, wrap.rootName(tree, place) orelse return null) != null) {
             const declared = ints.declaredType(t, place, 0) orelse return null;
             return if (ints.isSignedInt(tree, declared)) .{ .type = declared } else null;
         }
@@ -291,7 +291,7 @@ const Tests = struct {
             },
             .identifier => {
                 if (t.isLocal(n)) return isFixed(t, function, t.localConst(n) orelse return false, depth + 1);
-                return !isParameter(tree, function, tree.tokenSlice(tree.nodeMainToken(n)));
+                return types.parameter(tree, function, tree.tokenSlice(tree.nodeMainToken(n))) == null;
             },
             .call_one, .call_one_comma => {
                 var buffer: [1]Node.Index = undefined;
@@ -343,17 +343,6 @@ fn quotientOf(t: Types, q: Node.Index, d: Node.Index, a: Node.Index) ?Quotient {
     if (!syntax.sameTokens(tree, ints.unparen(tree, params[0]), a)) return null;
     if (!syntax.sameTokens(tree, ints.unparen(tree, params[1]), ints.unparen(tree, d))) return null;
     return .{ .call = call, .divisor = params[1], .local = local };
-}
-
-/// Whether `name` is a parameter of `function`.
-fn isParameter(tree: *const Ast, function: Node.Index, name: []const u8) bool {
-    var buffer: [1]Node.Index = undefined;
-    const proto = tree.fullFnProto(&buffer, tree.nodeData(function).node_and_node[0]).?;
-    var params = proto.iterate(tree);
-    while (params.next()) |param| {
-        if (std.mem.eql(u8, tree.tokenSlice(param.name_token orelse continue), name)) return true;
-    }
-    return false;
 }
 
 /// Runs the rule over `source` and compares one line per finding,

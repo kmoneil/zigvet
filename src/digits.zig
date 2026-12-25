@@ -382,16 +382,8 @@ fn isOutside(t: Types, text: Node.Index, depth: u8) bool {
 pub fn parameterOf(t: Types, use: Node.Index) ?struct { Node.Index, usize } {
     const tree = t.tree;
     const function = t.enclosingFn(use) orelse return null;
-    var buffer: [1]Node.Index = undefined;
-    var params = tree.fullFnProto(&buffer, function).?.iterate(tree);
-    var index: usize = 0;
-    while (params.next()) |param| : (index += 1) {
-        const token = param.name_token orelse continue;
-        if (!std.mem.eql(u8, tree.tokenSlice(token), tree.tokenSlice(tree.nodeMainToken(use)))) continue;
-        if (param.comptime_noalias) |marker| if (tree.tokenTag(marker) == .keyword_comptime) return null;
-        return .{ function, index };
-    }
-    return null;
+    const param = types.parameter(tree, function, tree.tokenSlice(tree.nodeMainToken(use))) orelse return null;
+    return if (param.at_comptime) null else .{ function, param.index };
 }
 
 /// Whether something in `loop` bounds the digits, or may: a comparison of

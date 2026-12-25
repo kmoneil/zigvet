@@ -160,7 +160,7 @@ const Rule = struct {
             if (syntax.isName(tree, param, name)) break i;
         } else return null;
         const fn_decl, const offset = r.types.callee(call.ast.fn_expr) orelse return null;
-        const param = paramName(tree, fn_decl, argument + offset) orelse return null;
+        const param = tree.tokenSlice(types.paramName(tree, fn_decl, argument + offset) orelse return null);
         const fields = try r.storedIn(fn_decl, param);
         if (fields.len == 0) return null;
         const callee = tree.getNodeSource(call.ast.fn_expr);
@@ -218,7 +218,7 @@ const Rule = struct {
             else for (call.ast.params, 0..) |param, i| {
                 if (syntax.isName(tree, param, handover.made)) break i + offset;
             } else continue;
-            const param = paramName(tree, fn_decl, index) orelse continue;
+            const param = tree.tokenSlice(types.paramName(tree, fn_decl, index) orelse continue);
             if (r.freesField(fn_decl, param, handover.fields)) return tree.getNodeSource(call.ast.fn_expr);
         }
         return null;
@@ -252,18 +252,6 @@ const Rule = struct {
         return null;
     }
 };
-
-/// The name of `fn_decl`'s parameter at `index`.
-fn paramName(tree: *const Ast, fn_decl: Node.Index, index: usize) ?[]const u8 {
-    var buffer: [1]Node.Index = undefined;
-    const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
-    var params = proto.iterate(tree);
-    var i: usize = 0;
-    while (params.next()) |param| : (i += 1) {
-        if (i == index) return tree.tokenSlice(param.name_token orelse return null);
-    }
-    return null;
-}
 
 /// Runs the rule over `source` and compares one line per finding,
 /// `line:col name callee release <- what fails`, in source order.

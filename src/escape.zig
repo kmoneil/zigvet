@@ -95,8 +95,6 @@ const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const Types = types.Types;
 const elementOf = types.elementOf;
-const fieldType = types.fieldType;
-const memberFn = types.memberFn;
 const payload = types.payload;
 const pointee = types.pointee;
 
@@ -1299,7 +1297,7 @@ const Rule = struct {
                 const lhs, const field = tree.nodeData(node).node_and_token;
                 const outer = r.typeOf(lhs, depth + 1) orelse return null;
                 const container = r.types.containerOf(pointee(tree, outer) orelse outer, 0) orelse return null;
-                return r.types.aliased(fieldType(tree, container, tree.tokenSlice(field)) orelse return null);
+                return r.types.aliased(r.types.fieldTypeOf(container, tree.tokenSlice(field)) orelse return null);
             },
             else => return null,
         }
@@ -1335,7 +1333,7 @@ const Rule = struct {
                 const outer = r.place(lhs, depth + 1) orelse return null;
                 if (outer.storage != .value) return null;
                 const container = r.types.containerOf(outer.type_expr.unwrap() orelse return null, 0) orelse return null;
-                const field_type = r.types.aliased(fieldType(tree, container, tree.tokenSlice(field)) orelse return null);
+                const field_type = r.types.aliased(r.types.fieldTypeOf(container, tree.tokenSlice(field)) orelse return null);
                 return .{
                     .binding = outer.binding,
                     .root = outer.root,
@@ -1864,7 +1862,7 @@ const Rule = struct {
                 const p = r.place(receiver, 0) orelse {
                     // `Id.slice(&id)`, through the type's namespace.
                     const container = r.types.containerOf(receiver, 0) orelse return null;
-                    const fn_decl = memberFn(tree, container, name) orelse return null;
+                    const fn_decl = r.types.member(container, .function, name) orelse return null;
                     if (try r.viewOf(fn_decl)) |view| if (view < arguments.len) {
                         if (try r.viewedSource(fn_decl, view, arguments[view], depth)) |source| return source;
                     };
@@ -1877,7 +1875,7 @@ const Rule = struct {
                     .array, .unknown => return null,
                 };
                 const container = r.types.containerOf(value_type, 0) orelse return null;
-                const fn_decl = memberFn(tree, container, name) orelse return null;
+                const fn_decl = r.types.member(container, .function, name) orelse return null;
                 const viewed: ?Source = if (try r.viewOf(fn_decl)) |view| viewed: {
                     if (view > 0) break :viewed if (view - 1 < arguments.len) try r.viewedSource(fn_decl, view, arguments[view - 1], depth) else null;
                     // A pointer field points where nothing here shows.
@@ -2145,7 +2143,10 @@ const Rule = struct {
                 const lhs, const field = tree.nodeData(sliced).node_and_token;
                 const param, const pointed = pointerParam(tree, proto, lhs) orelse return null;
                 const container = r.types.containerOf(pointed, 0) orelse return null;
-                return if (fieldIsArray(tree, container, tree.tokenSlice(field))) param else null;
+                return switch (tree.nodeTag(r.types.fieldTypeOf(container, tree.tokenSlice(field)) orelse return null)) {
+                    .array_type, .array_type_sentinel => param,
+                    else => null,
+                };
             },
             else => return null,
         }
@@ -3350,15 +3351,6 @@ fn fieldAssigned(tree: *const Ast, node: Node.Index, locals: []const []const u8)
 fn isOneOf(name: []const u8, names: []const []const u8) bool {
     for (names) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
-}
-
-/// Whether `container` has a field `name` declared as an array.
-fn fieldIsArray(tree: *const Ast, container: Node.Index, name: []const u8) bool {
-    const type_expr = fieldType(tree, container, name) orelse return false;
-    return switch (tree.nodeTag(type_expr)) {
-        .array_type, .array_type_sentinel => true,
-        else => false,
-    };
 }
 
 /// The name at the root of a place, `self` of `self.items[i].*`, or of a
