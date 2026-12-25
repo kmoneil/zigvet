@@ -61,17 +61,25 @@ pub const Before = struct {
 /// union, when `use` is in that `else`, or a prong's of a `switch` on such
 /// a name (`else => |e| return e`, #468).
 fn isCaught(t: Types, use: Node.Index) bool {
-    const tree = t.tree;
-    // Each prong's name leads to the name its `switch` is on, further out.
-    var caught = use;
-    while (true) {
-        if (tree.nodeTag(caught) != .identifier) return false;
-        const by = capture(t, caught) orelse return false;
-        caught = switch (tree.nodeTag(by)) {
-            .@"switch", .switch_comma => syntax.stripped(tree, tree.fullSwitch(by).?.ast.condition),
-            else => return true,
-        };
+    return caughtBy(t, use) != null;
+}
+
+/// The `catch`, `if` or `while` that caught the error `use` names.
+pub fn caughtBy(t: Types, use: Node.Index) ?Node.Index {
+    const name = switchedOn(t, use);
+    return if (t.tree.nodeTag(name) == .identifier) capture(t, name) else null;
+}
+
+/// What `use` stands for outside the `switch` prongs that capture it, each
+/// further out: `err` for the `e` of `switch (err) { else => |e| return e }`.
+/// Itself for a name no prong captures.
+pub fn switchedOn(t: Types, use: Node.Index) Node.Index {
+    var at = use;
+    while (t.tree.nodeTag(at) == .identifier) {
+        const full = t.tree.fullSwitch(capture(t, at) orelse return at) orelse return at;
+        at = syntax.stripped(t.tree, full.ast.condition);
     }
+    return at;
 }
 
 /// What captures the error that `use`, a name, stands for: a `catch`, an

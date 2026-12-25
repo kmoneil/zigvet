@@ -499,7 +499,7 @@ const Itself = struct {
     fn frees(i: *Itself, function: Node.Index, index: usize, depth: u8) Allocator.Error!bool {
         const tree = i.t.tree;
         if (depth == deepest) return false;
-        const token = paramToken(tree, function, index) orelse return false;
+        const token = types.paramName(tree, function, index) orelse return false;
         const known = try i.known.getOrPut(i.arena, token);
         if (known.found_existing) return known.value_ptr.*;
         // Until it is read: one that calls itself frees nothing by that.
@@ -514,14 +514,6 @@ const Itself = struct {
             return true;
         }
         return false;
-    }
-
-    /// The name of `function`'s parameter at `index`.
-    fn paramToken(tree: *const Ast, function: Node.Index, index: usize) ?Ast.TokenIndex {
-        var buffer: [1]Node.Index = undefined;
-        var params = tree.fullFnProto(&buffer, tree.nodeData(function).node_and_node[0]).?.iterate(tree);
-        for (0..index) |_| _ = params.next() orelse return null;
-        return (params.next() orelse return null).name_token;
     }
 
     /// Where the call `node` is given `name`: as an argument, or as what

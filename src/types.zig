@@ -1004,6 +1004,15 @@ pub fn fnName(tree: *const Ast, fn_decl: Node.Index) []const u8 {
     return if (proto.name_token) |token| tree.tokenSlice(token) else "";
 }
 
+/// The name of `fn_decl`'s parameter at `index`, counting its receiver.
+/// Null for one with no name (`anytype` alone, `...`), or past the last.
+pub fn paramName(tree: *const Ast, fn_decl: Node.Index, index: usize) ?Ast.TokenIndex {
+    var buffer: [1]Node.Index = undefined;
+    var params = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?.iterate(tree);
+    for (0..index) |_| _ = params.next() orelse return null;
+    return (params.next() orelse return null).name_token;
+}
+
 /// The type `fn_decl` is declared to return, without the error set of an
 /// error union: `Store` of `!Store` and of `Allocator.Error!Store`.
 pub fn returned(tree: *const Ast, fn_decl: Node.Index) ?Node.Index {
