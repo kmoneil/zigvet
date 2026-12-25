@@ -56,6 +56,7 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
+const children = @import("children.zig");
 const expect = @import("expect.zig");
 const refill = @import("refill.zig");
 const paths = @import("paths.zig");
@@ -155,13 +156,11 @@ const Rule = struct {
     /// comes first.
     fn after(r: *Rule, release: Release, rest: []const Node.Index) Allocator.Error!void {
         const tree = r.tree;
-        // Nothing after the last statement that names it can read it, and
-        // most are never named again.
-        const last = r.types.mentioning(rest, syntax.lastName(tree, release.place) orelse return).last() orelse return;
-        const first = for (rest[0 .. last + 1]) |statement| {
-            if (r.firstUse(statement, release.place)) |use| break use;
+        var naming = r.leastNamed(rest, release.place);
+        const first = while (naming.next()) |i| {
+            if (r.firstUse(rest[i], release.place)) |use| break use;
         } else return;
-        if (!first.read) return;
+        if (!first.read or r.holderMade(rest[0], first.at, release.place)) return;
         const at = report.location(tree.source, tree.tokenStart(tree.firstToken(release.call)));
         try r.findings.append(r.arena, .{
             .offset = tree.tokenStart(first.at),
@@ -175,13 +174,46 @@ const Rule = struct {
         });
     }
 
+    /// The statements of `rest` that write one of `place`'s names, the one
+    /// the fewest do: a use of `self.list` writes both. Most releases have
+    /// none after them, and a function may make thousands (#530).
+    fn leastNamed(r: *const Rule, rest: []const Node.Index, place: Node.Index) types.Mentioning {
+        const tree = r.tree;
+        var token = tree.lastToken(place);
+        var least = r.types.mentioning(rest, tree.tokenSlice(token));
+        while (least.words.len > 0 and token > tree.firstToken(place)) {
+            token -= 2;
+            const other = r.types.mentioning(rest, tree.tokenSlice(token));
+            if (other.words.len < least.words.len) least = other;
+        }
+        return least;
+    }
+
+    /// Whether what holds `place`, `self` of `self.list`, is given
+    /// something new or has its address taken from `first`, the statement
+    /// after the release, to the token `read`: in a statement that need
+    /// not write all of `place`'s names.
+    fn holderMade(r: *const Rule, first: Node.Index, read: Ast.TokenIndex, place: Node.Index) bool {
+        const tree = r.tree;
+        if (tree.nodeTag(place) == .identifier) return false;
+        for (r.types.changes(tree.firstToken(first), read)) |node| {
+            // A store comes after its value is read.
+            if (tree.nodeTag(node) != .address_of and tree.lastToken(node) >= read) continue;
+            if (ends(r.types, node, place) and runsHere(r.types, node, first)) return true;
+        }
+        return false;
+    }
+
     /// What `statement` first does with `place`, in source order: reads
     /// through it, stores to it whole or takes its address, or releases it
     /// again. Not in a `defer`, a nested function or a type.
     fn firstUse(r: *Rule, statement: Node.Index, place: Node.Index) ?Use {
+        const tree = r.tree;
         var first: ?Use = null;
         var nodes = r.types.within(statement, .no_defers);
         while (nodes.next()) |node| {
+            // They come in the order they start in, so no other is earlier.
+            if (first) |use| if (tree.firstToken(node) > use.at) break;
             const use = useOf(r.types, node, place) orelse continue;
             if (first == null or use.at < first.?.at) first = use;
         }
@@ -341,6 +373,19 @@ fn readsThrough(tree: *const Ast, node: Node.Index, place: Node.Index) bool {
         .array_access => same(tree, tree.nodeData(node).node_and_node[0], place),
         else => false,
     };
+}
+
+/// Whether `node`, in the block of `statement`, runs where it is written:
+/// it is in no `defer`, function or type there.
+fn runsHere(t: types.Types, node: Node.Index, statement: Node.Index) bool {
+    const block = t.parents[@backingInt(statement)];
+    var up = t.parents[@backingInt(node)];
+    while (up.unwrap()) |parent| : (up = t.parents[@backingInt(parent)]) {
+        if (up == block) return true;
+        const tag = t.tree.nodeTag(parent);
+        if (children.isNested(tag) or tag == .@"defer" or tag == .@"errdefer") return false;
+    }
+    return true;
 }
 
 /// Whether `node` gives `place` something new, a store to all of it or
@@ -537,6 +582,39 @@ test "not reported: given something new, its address taken, a defer, a branch, t
         \\const Holder = struct { gpa: Allocator, list: std.ArrayList(u8) };
         \\fn nested(self: *Holder) void { self.list.deinit(self.gpa); const S = struct { fn f(self: *Holder) usize { return self.list.items.len; } }; _ = S; }
     , "");
+}
+
+test "what holds the place made again in a statement that does not name the place (#530)" {
+    try expectGone(
+        \\fn stored(self: *Self) void { self.list.deinit(self.gpa); self.* = .{}; _ = self.list.items; }
+        \\fn taken(self: *Self) void { self.list.deinit(self.gpa); init(&self); _ = self.list.items; }
+        \\fn part(self: *Self) void { self.gpa.destroy(self.pool.page); self.pool = try .init(self.gpa); _ = self.pool.page.id; }
+        \\fn paired(self: *Self) void { self.gpa.destroy(self.page); self.n, self.* = pair(); _ = self.page.id; }
+        \\fn branch(self: *Self, full: bool) void { self.gpa.destroy(self.page); if (full) { self.* = .{}; } _ = self.page.id; }
+        \\const Self = struct { gpa: Allocator, list: std.ArrayList(u8), page: *Page, pool: Pool, n: u8 };
+    , "");
+    try expectGone(
+        \\fn other(self: *Self) void { self.gpa.destroy(self.page); self.pool = .{}; _ = self.page.id; }
+        \\fn past(self: *Self) void { self.gpa.destroy(self.page); _ = self.page.id; self.* = .{}; }
+        \\fn value(self: *Self) void { self.gpa.destroy(self.page); self.* = .{ .n = self.page.id }; }
+        \\fn deferred(self: *Self) void { self.gpa.destroy(self.page); defer self.* = .{}; _ = self.page.id; }
+        \\fn failed(self: *Self) void { self.gpa.destroy(self.page); errdefer self.* = .{}; _ = self.page.id; }
+        \\fn held(self: *Self) void { self.gpa.destroy(self.page); const S = struct { fn f(self: *Self) void { self.* = .{}; } }; _ = self.page.id; _ = S; }
+        \\fn added(self: *Self) void { self.gpa.destroy(self.page); self.n += 1; _ = self.page.id; }
+        \\fn before(self: *Self) void { self.* = .{}; self.gpa.destroy(self.page); _ = self.page.id; }
+        \\fn first(self: *Self) void { self.gpa.destroy(self.page); { log(self.page.id); self.* = .{}; } }
+    ,
+        \\1:80 self.page.id after self.gpa.destroy(self.page) (line 1)
+        \\2:62 self.page.id after self.gpa.destroy(self.page) (line 2)
+        \\3:76 self.page.id after self.gpa.destroy(self.page) (line 3)
+        \\4:86 self.page.id after self.gpa.destroy(self.page) (line 4)
+        \\5:87 self.page.id after self.gpa.destroy(self.page) (line 5)
+        \\6:125 self.page.id after self.gpa.destroy(self.page) (line 6)
+        \\7:76 self.page.id after self.gpa.destroy(self.page) (line 7)
+        \\8:78 self.page.id after self.gpa.destroy(self.page) (line 8)
+        \\9:65 self.page.id after self.gpa.destroy(self.page) (line 9)
+        \\
+    );
 }
 
 test "std's containers by the names Zig 0.17 gives them, in their namespace (#300)" {
