@@ -93,12 +93,16 @@ either: after a release in a loop's body, the way on is what comes after
 the loop. A defer that is not a call, such as `defer if (open)
 close(fd);`, is not read.
 
+Each place is reported once, however many above it defer the same call
+([#526](https://github.com/kmoneil/zigvet/issues/526)).
+
 Under either, not reported: one before a statement, on its way out of the
 block, that assigns to what the call is handed or is called on, to what
 holds that or to a part of it, so that the deferred call releases
 something else (for `self.gpa.free(c)`, a store to `c`, `self.gpa` or
 `self`, not to `self.state`,
-[#474](https://github.com/kmoneil/zigvet/issues/474)); a call safe to run
+[#474](https://github.com/kmoneil/zigvet/issues/474)), as a store in a
+later `defer` does, which runs first; a call safe to run
 twice (`shrinkRetainingCapacity`, a restore); a function of the file that
 stores to what it frees, one of its body's statements, or of each block
 in it that releases (`if (c.fd) |fd| { fd.close(io); c.fd = null; }`,

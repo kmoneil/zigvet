@@ -148,7 +148,7 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         try calls.append(arena, node);
     }
     if (calls.items.len == 0) return;
-    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .types = t };
+    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .types = t, .ahead = .{ .arena = arena, .t = t } };
     for (calls.items) |node| {
         const operand = operandOf(tree, node).?;
         var buffer: [1]Node.Index = undefined;
@@ -259,8 +259,8 @@ fn ownerNames(arena: Allocator, t: Types) Allocator.Error!std.StringHashMapUnman
         if (function.taken) continue;
         if (function.held == null) function.held = try heldTokens(arena, tree, function.*);
         if (releasesAny(t, node, function.held.?) == null) continue;
-        if (function.caught == null) function.caught = try caughtTokens(arena, tree, function.*);
-        if (!failsLater(tree, tree.lastToken(node), function.*)) continue;
+        if (function.fails == null) function.fails = try lastFailure(arena, tree, function.*);
+        if (function.fails.? <= tree.lastToken(node)) continue;
         function.taken = true;
         try names.put(arena, types.fnName(tree, function.node), {});
     }
@@ -278,9 +278,9 @@ const Function = struct {
     /// Its parameters and the copies of them it makes, found at the first
     /// call in it.
     held: ?[]const []const u8 = null,
-    /// The names its errors are caught as (`catch |err|`,
-    /// `else |err|`), found at the first release in it.
-    caught: ?[]const []const u8 = null,
+    /// The last of its tokens that makes it fail, found at the first
+    /// release in it (`lastFailure`).
+    fails: ?Ast.TokenIndex = null,
     /// Whether it is known to free one of them and then fail.
     taken: bool = false,
 
@@ -331,22 +331,26 @@ fn heldTokens(arena: Allocator, tree: *const Ast, function: Function) Allocator.
     return held.items;
 }
 
-/// Whether a token of `function` after `from` makes it fail: `try`,
-/// `return error.X`, or a `return` of a name a `catch` in it captures.
-fn failsLater(tree: *const Ast, from: Ast.TokenIndex, function: Function) bool {
-    var token = from + 1;
-    while (token < function.last) : (token += 1) {
+/// The last token of `function` that makes it fail: a `try`, or the
+/// `return` of `return error.X` or of a name a `catch` in it captures. The
+/// first of its body when none does. A release fails later when it is
+/// before that one, which each of thousands asks (#526).
+fn lastFailure(arena: Allocator, tree: *const Ast, function: Function) Allocator.Error!Ast.TokenIndex {
+    const caught = try caughtTokens(arena, tree, function);
+    var token = function.last;
+    while (token > function.first) {
+        token -= 1;
         switch (tree.tokenTag(token)) {
-            .keyword_try => return true,
+            .keyword_try => return token,
             .keyword_return => switch (tree.tokenTag(token + 1)) {
-                .keyword_error => return true,
-                .identifier => if (isIn(function.caught.?, tree.tokenSlice(token + 1))) return true,
+                .keyword_error => return token,
+                .identifier => if (isIn(caught, tree.tokenSlice(token + 1))) return token,
                 else => {},
             },
             else => {},
         }
     }
-    return false;
+    return function.first;
 }
 
 /// The names `function`'s errors are caught as: `name` of `catch |name|`,
@@ -461,6 +465,7 @@ const Rule = struct {
     tree: *const Ast,
     findings: *std.ArrayList(Finding),
     types: Types,
+    ahead: twice.Ahead,
     /// What each function frees when it fails, found once per function.
     taken: std.AutoHashMapUnmanaged(Node.Index, []const Taken) = .empty,
 
@@ -617,7 +622,7 @@ const Rule = struct {
             var handed: std.ArrayList(Node.Index) = .empty;
             try handed.appendSlice(r.arena, release.ast.params);
             if (tree.nodeTag(release.ast.fn_expr) == .field_access) try handed.append(r.arena, tree.nodeData(release.ast.fn_expr).node_and_token[0]);
-            if (twice.failsAfter(r.types, node, body, handed.items) == null) continue;
+            if (try r.ahead.failsAfter(node, body, handed.items) == null) continue;
             try found.append(r.arena, .{ .param = index, .path = try fieldsTo(r.arena, tree, released) });
         }
     }

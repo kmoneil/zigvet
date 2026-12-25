@@ -57,11 +57,15 @@
 //! the file declared `noreturn`), since no defer runs then; nor after a
 //! `continue` of a labeled `switch`, whose way on the rule does not follow.
 //!
+//! Each place is reported once, however many above it defer the same call
+//! (#526).
+//!
 //! Under either, not reported: one before a statement, on its way out of
 //! the block, that assigns to what the call is handed or is called on, to
 //! what holds it or to a part of it (`self` or `self.gpa` for
 //! `self.gpa.free(c)`, not `self.state`, #474), so that the deferred call
-//! releases something else; a call safe to run
+//! releases something else, as one in a later `defer` does, which runs
+//! first; a call safe to run
 //! twice (`shrinkRetainingCapacity`, a restore); a function of the file
 //! that stores to what it frees, one of its body's statements, or of each
 //! block in it that releases (#473), assigning anything but `undefined`
@@ -91,6 +95,7 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
+const children = @import("children.zig");
 const expect = @import("expect.zig");
 const grow = @import("grow.zig");
 const kept = @import("kept.zig");
@@ -110,6 +115,7 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
     const tree = t.tree;
     const parents = t.parents;
     var clearing: Clearing = .{};
+    var written: Written = .{ .arena = arena, .t = t, .ahead = .{ .arena = arena, .t = t } };
     for (tree.nodes.items(.tag), 0..) |tag, i| {
         const plain = switch (tag) {
             .@"errdefer" => false,
@@ -141,10 +147,11 @@ pub fn check(arena: Allocator, t: types.Types, findings: *std.ArrayList(Finding)
             .plain = plain,
             .node = defer_node,
             .call = deferred,
+            .name = syntax.lastName(tree, call.ast.fn_expr).?,
             .block = parents[@backingInt(defer_node)].unwrap() orelse continue,
             .handed = handed.items,
         };
-        try release.byHand(findings);
+        try release.byHand(&written, findings);
     }
 }
 
@@ -161,6 +168,8 @@ const Deferred = struct {
     node: Node.Index,
     /// The call it runs.
     call: Node.Index,
+    /// The name that releases: `free` of `gpa.free(x)`.
+    name: []const u8,
     /// The block it is a statement of.
     block: Node.Index,
     /// What the call is handed.
@@ -168,51 +177,100 @@ const Deferred = struct {
 
     /// Appends a finding for the same call written as a statement after
     /// it in its block, where the deferred one then runs as well: the
-    /// first such for an errdefer, each for a defer.
-    fn byHand(d: Deferred, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+    /// first such for an errdefer, each for a defer. One statement is
+    /// reported once, however many deferred above it run the same.
+    fn byHand(d: Deferred, written: *Written, findings: *std.ArrayList(Finding)) Allocator.Error!void {
         const tree = d.t.tree;
-        const parents = d.t.parents;
-        var buffer: [2]Node.Index = undefined;
-        const statements = tree.blockStatements(&buffer, d.block) orelse return;
-        const after = statements[(std.mem.findScalar(Node.Index, statements, d.node) orelse return) + 1 ..];
-        var nodes = d.t.naming(after, d.leastNamed(after) orelse return, .no_defers);
-        while (nodes.next()) |node| {
-            if (tree.nodeTag(node) != tree.nodeTag(d.call) or !sameTokens(tree, node, d.call)) continue;
-            if (!isStatement(tree, parents, node)) continue;
-            if (onlyWhenEmpty(tree, parents, node, d.block, d.handed)) continue;
-            const fails = try d.runsToo(node) orelse continue;
-            try findings.append(d.arena, .{
-                .offset = tree.tokenStart(tree.firstToken(node)),
+        const hands = try written.of(d) orelse return;
+        while (hands.done < hands.nodes.items.len) : (hands.done += 1) {
+            const hand = hands.nodes.items[hands.done];
+            if (tree.nodeMainToken(hand) < tree.nodeMainToken(d.node)) continue;
+            const point = try d.runsToo(&written.ahead, hand) orelse continue;
+            if (!(try written.reported.getOrPut(d.arena, hand)).found_existing) try findings.append(d.arena, .{
+                .offset = tree.tokenStart(tree.firstToken(hand)),
                 .hint = if (d.plain) defer_hint else errdefer_hint,
-                .detail = .{ .twice = .{ .call = tree.getNodeSource(node), .fails = fails } },
+                .detail = .{ .twice = .{
+                    .call = tree.getNodeSource(hand),
+                    .fails = if (d.plain) "" else try what(d.arena, d.t, point),
+                } },
             });
-            if (!d.plain) break;
+            // The next errdefer may be above this one too.
+            if (!d.plain) return;
         }
     }
 
-    /// Of the names in the call, the one that `statements` mention least.
-    fn leastNamed(d: Deferred, statements: []const Node.Index) ?[]const u8 {
-        const tree = d.t.tree;
-        var least: ?[]const u8 = null;
-        var fewest: usize = std.math.maxInt(usize);
-        for (tree.firstToken(d.call)..tree.lastToken(d.call) + 1) |i| {
-            if (tree.tokenTag(@intCast(i)) != .identifier) continue;
-            const name = tree.tokenSlice(@intCast(i));
-            const count = d.t.mentioning(statements, name).words.len;
-            if (count >= fewest) continue;
-            least = name;
-            fewest = count;
+    /// What has the deferred call run as well as `statement`, the same
+    /// call by hand: what fails after it, for an errdefer; `statement`
+    /// itself, for a defer, which needs no failure. Null when it does not
+    /// run. It is the same for every one deferred above it in the block.
+    fn runsToo(d: Deferred, ahead: *Ahead, statement: Node.Index) Allocator.Error!?Node.Index {
+        if (onlyWhenEmpty(d.t.tree, d.t.parents, statement, d.block, d.handed)) return null;
+        if (!d.plain) return ahead.failsAfter(statement, d.block, d.handed);
+        return if (try ahead.leftReleased(statement, d.block, d.handed)) statement else null;
+    }
+};
+
+/// The releases written by hand in the blocks that defer some. A block may
+/// defer thousands and write as many by hand (#526), so it is read once for
+/// each name that releases, and each place asked about once for all that
+/// defer the call.
+const Written = struct {
+    arena: Allocator,
+    t: types.Types,
+    /// By the block, and whether a `defer` of it asks or an `errdefer`.
+    blocks: std.AutoHashMapUnmanaged(struct { Node.Index, bool }, Block) = .empty,
+    /// Those reported. A block inside another holds what that one does.
+    reported: std.AutoHashMapUnmanaged(Node.Index, void) = .empty,
+    ahead: Ahead,
+
+    const Block = struct {
+        /// The names it was read for: `free`.
+        names: std.StringHashMapUnmanaged(void) = .empty,
+        calls: std.HashMapUnmanaged(Node.Index, Hands, Spelled, std.hash_map.default_max_load_percentage) = .empty,
+    };
+
+    /// The places one call is written by hand in a block, in source order,
+    /// and how many of them those deferred so far have settled: one deferred
+    /// further down has nothing to add.
+    const Hands = struct { nodes: std.ArrayList(Node.Index) = .empty, done: usize = 0 };
+
+    /// Calls by their tokens, however they are spaced.
+    const Spelled = struct {
+        tree: *const Ast,
+
+        pub fn hash(s: Spelled, call: Node.Index) u64 {
+            var hasher: std.hash.Wyhash = .init(0);
+            for (s.tree.firstToken(call)..s.tree.lastToken(call) + 1) |token| hasher.update(s.tree.tokenSlice(@intCast(token)));
+            return hasher.final();
         }
-        return least;
+
+        pub fn eql(s: Spelled, a: Node.Index, b: Node.Index) bool {
+            return sameTokens(s.tree, a, b);
+        }
+    };
+
+    /// Those of the call that `d` defers, in its block after the first
+    /// that defers one of its name.
+    fn of(w: *Written, d: Deferred) Allocator.Error!?*Hands {
+        const block = (try w.blocks.getOrPutValue(w.arena, .{ d.block, d.plain }, .{})).value_ptr;
+        if (!(try block.names.getOrPut(w.arena, d.name)).found_existing) try w.read(block, d);
+        return block.calls.getPtrContext(d.call, .{ .tree = w.t.tree });
     }
 
-    /// Whether the deferred call runs as well as `statement`, the same
-    /// call by hand: for an errdefer, what fails after it, as the message
-    /// says it; for a defer, which needs no failure, nothing.
-    fn runsToo(d: Deferred, statement: Node.Index) Allocator.Error!?[]const u8 {
-        if (d.plain) return if (leftReleased(d.t, statement, d.block, d.handed)) "" else null;
-        const point = failsAfter(d.t, statement, d.block, d.handed) orelse return null;
-        return try what(d.arena, d.t, point);
+    fn read(w: *Written, block: *Block, first: Deferred) Allocator.Error!void {
+        const tree = w.t.tree;
+        var buffer: [2]Node.Index = undefined;
+        const statements = tree.blockStatements(&buffer, first.block) orelse return;
+        const at = std.mem.findScalar(Node.Index, statements, first.node) orelse return;
+        var nodes = w.t.naming(statements[at + 1 ..], first.name, .no_defers);
+        while (nodes.next()) |node| {
+            var call_buffer: [1]Node.Index = undefined;
+            const call = tree.fullCall(&call_buffer, node) orelse continue;
+            if (!syntax.lastNameIs(tree, call.ast.fn_expr, first.name) or !isStatement(tree, w.t.parents, node)) continue;
+            const same = try block.calls.getOrPutContext(w.arena, node, .{ .tree = tree });
+            if (!same.found_existing) same.value_ptr.* = .{};
+            try same.value_ptr.nodes.append(w.arena, node);
+        }
     }
 };
 
@@ -596,142 +654,218 @@ fn isStatement(tree: *const Ast, parents: []const Node.OptionalIndex, node: Node
     };
 }
 
-/// The first thing after `statement`, on its path, before `block` ends,
-/// that makes the function fail. Null if the path leaves another way
-/// first, or a statement between assigns to one of `handed`, the names the
-/// call is handed.
-pub fn failsAfter(t: types.Types, statement: Node.Index, block: Node.Index, handed: []const Node.Index) ?Node.Index {
-    const tree = t.tree;
-    var child = statement;
-    var up = t.parents[@backingInt(statement)].unwrap();
-    while (up) |parent| : ({
-        child = parent;
-        up = t.parents[@backingInt(parent)].unwrap();
-    }) {
-        switch (tree.nodeTag(parent)) {
-            .fn_decl, .test_decl => return null,
-            else => {},
-        }
-        var buffer: [2]Node.Index = undefined;
-        const statements = tree.blockStatements(&buffer, parent) orelse continue;
-        const at = std.mem.findScalar(Node.Index, statements, child) orelse return null;
-        for (statements[at + 1 ..]) |next| {
-            switch (tree.nodeTag(next)) {
-                .@"defer", .@"errdefer" => continue,
-                else => {},
-            }
-            if (reassigns(t, next, handed)) return null;
-            if (failing(t, next)) |point| return point;
-            if (paths.ends(t, next)) return null;
-        }
-        if (parent == block) return null;
-    }
-    return null;
-}
-
-/// Whether `node` assigns to what one of `handed` is, holds or is a part
-/// of.
-fn reassigns(t: types.Types, node: Node.Index, handed: []const Node.Index) bool {
-    const tree = t.tree;
-    var nodes = t.within(node, .no_defers);
-    while (nodes.next()) |n| {
-        var stores = syntax.stores(tree, n);
-        while (stores.next()) |store| if (isHanded(tree, store.place, handed)) return true;
-    }
-    return false;
-}
-
-/// Whether `node` takes the address of what one of `handed` is, holds or
-/// is a part of (`r.get(&c)`), through which what was released can be made
-/// again.
-fn takesAddress(t: types.Types, node: Node.Index, handed: []const Node.Index) bool {
-    const tree = t.tree;
-    var nodes = t.within(node, .no_defers);
-    while (nodes.next()) |n| {
-        if (tree.nodeTag(n) != .address_of) continue;
-        if (isHanded(tree, tree.nodeData(n).node, handed)) return true;
-    }
-    return false;
-}
-
-/// Whether `place` is one of `handed`, holds it or is a part of it:
-/// `state.rows` for `&state`, `self` for `self.gpa`. Not another field of
-/// what holds it: `self.state` for `self.gpa` (#474).
-fn isHanded(tree: *const Ast, place: Node.Index, handed: []const Node.Index) bool {
-    for (handed) |argument| {
-        const of = if (tree.nodeTag(argument) == .address_of) tree.nodeData(argument).node else argument;
-        if (kept.rootOf(tree, of) != null and syntax.overlaps(tree, place, of)) return true;
-    }
-    return false;
-}
-
-/// Whether, after `statement`, a release written by hand, `block` is left
-/// with what it released still in the names it was `handed`, so that a
-/// defer of `block` releases it again: the way from `statement` reaches
-/// the end of `block`, a `return`, or a `break` or `continue` that leaves
-/// `block`, before a statement that assigns to one of those names or
-/// takes its address, and before one that never returns, where no defer
-/// runs. A `break` or `continue` that stays inside `block` goes on after
-/// the loop or block it leaves; one whose target the syntax does not
-/// show, a `continue` of a labeled `switch`, is taken to be safe.
-fn leftReleased(t: types.Types, statement: Node.Index, block: Node.Index, handed: []const Node.Index) bool {
-    const tree = t.tree;
-    // The loop or block a jump on the way leaves: what is between is not
-    // on the way.
-    var jump: ?Node.Index = null;
-    var child = statement;
-    var up = t.parents[@backingInt(statement)].unwrap();
-    while (up) |parent| : ({
-        child = parent;
-        up = t.parents[@backingInt(parent)].unwrap();
-    }) {
-        if (jump) |target| {
-            if (parent == block) return true;
-            if (parent == target) jump = null;
-            continue;
-        }
-        var buffer: [2]Node.Index = undefined;
-        const statements = tree.blockStatements(&buffer, parent) orelse continue;
-        const at = std.mem.findScalar(Node.Index, statements, child) orelse return false;
-        switch (following(t, statements[at + 1 ..], handed)) {
-            .spared => return false,
-            .leaves => return true,
-            .jumps => |target| jump = target,
-            .goes_on => {},
-        }
-        if (parent == block) return true;
-    }
-    return false;
-}
-
 /// What the statements after a release by hand come to first.
 const Following = union(enum) {
-    /// What was released is made again, or nothing runs after: the defer
-    /// releases something else, or does not run.
+    /// What was released is made again, or the way leaves where nothing
+    /// deferred runs: the deferred call releases something else, or does
+    /// not run.
     spared,
     /// A `return`: every defer runs.
     leaves,
     /// A `break` or `continue`, out of this loop or block.
     jumps: Node.Index,
+    /// What makes the function fail: every errdefer runs.
+    fails: Node.Index,
     /// The end of the statements.
     goes_on,
 };
 
-/// What `statements`, those after a release by hand in a block on its way
-/// out, come to first, for the names the release was `handed`.
-fn following(t: types.Types, statements: []const Node.Index, handed: []const Node.Index) Following {
-    const tree = t.tree;
-    for (statements) |statement| {
-        if (reassigns(t, statement, handed)) return .spared;
-        if (takesAddress(t, statement, handed)) return .spared;
-        if (paths.neverReturns(t, statement)) return .spared;
-        switch (tree.nodeTag(statement)) {
-            .@"return" => return .leaves,
-            .@"break", .@"continue" => return if (grow.jumpTarget(tree, t.parents, statement)) |target| .{ .jumps = target } else .spared,
-            else => {},
+/// What is ahead of a release, on its way out of the blocks around it. A
+/// function may release thousands of things, each with all of the rest
+/// ahead of it, so where a block's statements stop is read once for them
+/// all, and what they assign to is looked up (#526).
+pub const Ahead = struct {
+    arena: Allocator,
+    t: types.Types,
+    /// For each statement of a block, where those from it on stop, by the
+    /// block and whether it is for a defer.
+    stops: std.AutoHashMapUnmanaged(struct { Node.Index, bool }, []const Stop) = .empty,
+    /// What the file assigns to or takes the address of, in source order,
+    /// by the name it starts with. Null until the first question.
+    changed: ?std.StringHashMapUnmanaged(std.ArrayList(Change)) = null,
+
+    /// The first statement that nothing after runs, and what it comes to:
+    /// the last one there is, when each goes on to the next.
+    const Stop = struct { statement: Node.Index, comes: Following };
+
+    /// The place `node` assigns to or takes the address of.
+    const Change = struct { node: Node.Index, place: Node.Index };
+
+    /// The first thing after `statement`, on its path, before `block` ends,
+    /// that makes the function fail. Null if the path leaves another way
+    /// first, or a statement between assigns to one of `handed`, the names
+    /// the call is handed.
+    pub fn failsAfter(a: *Ahead, statement: Node.Index, block: Node.Index, handed: []const Node.Index) Allocator.Error!?Node.Index {
+        const tree = a.t.tree;
+        var child = statement;
+        var up = a.t.parents[@backingInt(statement)].unwrap();
+        while (up) |parent| : ({
+            child = parent;
+            up = a.t.parents[@backingInt(parent)].unwrap();
+        }) {
+            switch (tree.nodeTag(parent)) {
+                .fn_decl, .test_decl => return null,
+                else => {},
+            }
+            var buffer: [2]Node.Index = undefined;
+            const statements = tree.blockStatements(&buffer, parent) orelse continue;
+            const at = std.mem.findScalar(Node.Index, statements, child) orelse return null;
+            switch (try a.following(parent, statements, at + 1, handed, false)) {
+                .fails => |point| return point,
+                .goes_on => if (parent == block) return null,
+                else => return null,
+            }
         }
+        return null;
     }
-    return .goes_on;
+
+    /// Whether, after `statement`, a release written by hand, `block` is
+    /// left with what it released still in the names it was `handed`, so
+    /// that a defer of `block` releases it again: the way from `statement`
+    /// reaches the end of `block`, a `return`, or a `break` or `continue`
+    /// that leaves `block`, before a statement that assigns to one of those
+    /// names or takes its address, and before one that never returns, where
+    /// no defer runs. A `break` or `continue` that stays inside `block` goes
+    /// on after the loop or block it leaves; one whose target the syntax
+    /// does not show, a `continue` of a labeled `switch`, is taken to be
+    /// safe.
+    fn leftReleased(a: *Ahead, statement: Node.Index, block: Node.Index, handed: []const Node.Index) Allocator.Error!bool {
+        const tree = a.t.tree;
+        // The loop or block a jump on the way leaves: what is between is not
+        // on the way.
+        var jump: ?Node.Index = null;
+        var child = statement;
+        var up = a.t.parents[@backingInt(statement)].unwrap();
+        while (up) |parent| : ({
+            child = parent;
+            up = a.t.parents[@backingInt(parent)].unwrap();
+        }) {
+            if (jump) |target| {
+                if (parent == block) return true;
+                if (parent == target) jump = null;
+                continue;
+            }
+            var buffer: [2]Node.Index = undefined;
+            const statements = tree.blockStatements(&buffer, parent) orelse continue;
+            const at = std.mem.findScalar(Node.Index, statements, child) orelse return false;
+            switch (try a.following(parent, statements, at + 1, handed, true)) {
+                .leaves => return true,
+                .jumps => |target| jump = target,
+                .goes_on => {},
+                .spared, .fails => return false,
+            }
+            if (parent == block) return true;
+        }
+        return false;
+    }
+
+    /// What `statements`, those of `block`, come to first from the one at
+    /// `from` on, for the names a release before it was `handed`: for a
+    /// defer when `plain`, or else for an errdefer.
+    fn following(a: *Ahead, block: Node.Index, statements: []const Node.Index, from: usize, handed: []const Node.Index, plain: bool) Allocator.Error!Following {
+        if (from == statements.len) return .goes_on;
+        const stop = (try a.stopsOf(block, statements, plain))[from];
+        return if (try a.remade(block, statements[from], stop.statement, handed, plain)) .spared else stop.comes;
+    }
+
+    /// Whether what runs from `first` to `last`, statements of `block`, may
+    /// give one of `handed` something else to release: assigns to what it
+    /// is, holds or is a part of, or for a defer (`plain`), takes the
+    /// address of that (`r.get(&c)`), through which it can be made again.
+    /// `state.rows` is a part of `&state`, and `self` holds `self.gpa`;
+    /// `self.state`, another field of what holds it, is neither (#474).
+    fn remade(a: *Ahead, block: Node.Index, first: Node.Index, last: Node.Index, handed: []const Node.Index, plain: bool) Allocator.Error!bool {
+        const tree = a.t.tree;
+        for (handed) |argument| {
+            const of = if (tree.nodeTag(argument) == .address_of) tree.nodeData(argument).node else argument;
+            const root = kept.rootOf(tree, of) orelse continue;
+            const changes = try a.changesOf(tree.tokenSlice(tree.nodeMainToken(root)));
+            const from = std.sort.partitionPoint(Change, changes, .{ tree, tree.firstToken(first) }, isBefore);
+            for (changes[from..]) |change| {
+                if (tree.nodeMainToken(change.node) > tree.lastToken(last)) break;
+                if (!plain and tree.nodeTag(change.node) == .address_of) continue;
+                if (syntax.overlaps(tree, change.place, of) and runsBefore(a.t, change.node, block, plain)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn isBefore(at: struct { *const Ast, Ast.TokenIndex }, change: Change) bool {
+        return at[0].nodeMainToken(change.node) < at[1];
+    }
+
+    /// The changes of a place that starts with the name `name`.
+    fn changesOf(a: *Ahead, name: []const u8) Allocator.Error![]const Change {
+        const tree = a.t.tree;
+        if (a.changed == null) {
+            a.changed = .empty;
+            for (a.t.changes(0, @intCast(tree.tokens.len))) |node| {
+                if (tree.nodeTag(node) == .address_of) try a.addChange(node, tree.nodeData(node).node);
+                var stores = syntax.stores(tree, node);
+                while (stores.next()) |store| try a.addChange(node, store.place);
+            }
+        }
+        return if (a.changed.?.get(name)) |of_name| of_name.items else &.{};
+    }
+
+    fn addChange(a: *Ahead, node: Node.Index, place: Node.Index) Allocator.Error!void {
+        const tree = a.t.tree;
+        var token = tree.firstToken(place);
+        while (tree.tokenTag(token) == .l_paren) token += 1;
+        // One that starts with no name is no place a name leads to.
+        if (tree.tokenTag(token) != .identifier) return;
+        const of_name = try a.changed.?.getOrPutValue(a.arena, tree.tokenSlice(token), .empty);
+        try of_name.value_ptr.append(a.arena, .{ .node = node, .place = place });
+    }
+
+    fn stopsOf(a: *Ahead, block: Node.Index, statements: []const Node.Index, plain: bool) Allocator.Error![]const Stop {
+        const known = try a.stops.getOrPut(a.arena, .{ block, plain });
+        if (known.found_existing) return known.value_ptr.*;
+        const stops = try a.arena.alloc(Stop, statements.len);
+        known.value_ptr.* = stops;
+        var stop: Stop = .{ .statement = statements[statements.len - 1], .comes = .goes_on };
+        var i = statements.len;
+        while (i > 0) {
+            i -= 1;
+            if (if (plain) leaving(a.t, statements[i]) else refusing(a.t, statements[i])) |comes| stop = .{ .statement = statements[i], .comes = comes };
+            stops[i] = stop;
+        }
+        return stops;
+    }
+};
+
+/// What `statement` comes to for a defer, where nothing after it runs.
+fn leaving(t: types.Types, statement: Node.Index) ?Following {
+    if (paths.neverReturns(t, statement)) return .spared;
+    return switch (t.tree.nodeTag(statement)) {
+        .@"return" => .leaves,
+        .@"break", .@"continue" => if (grow.jumpTarget(t.tree, t.parents, statement)) |target| .{ .jumps = target } else .spared,
+        else => null,
+    };
+}
+
+/// What `statement` comes to for an errdefer, where the function fails in
+/// it or nothing after it runs.
+fn refusing(t: types.Types, statement: Node.Index) ?Following {
+    switch (t.tree.nodeTag(statement)) {
+        .@"defer", .@"errdefer" => return null,
+        else => {},
+    }
+    if (failing(t, statement)) |point| return .{ .fails = point };
+    return if (paths.ends(t, statement)) .spared else null;
+}
+
+/// Whether `node`, in `block`, runs before what is deferred above it: not
+/// what a function or a type there holds, nor for a defer (`plain`), an
+/// errdefer, which may not run. One deferred later runs first.
+fn runsBefore(t: types.Types, node: Node.Index, block: Node.Index, plain: bool) bool {
+    var up = t.parents[@backingInt(node)].unwrap();
+    while (up) |parent| : (up = t.parents[@backingInt(parent)].unwrap()) {
+        if (parent == block) return true;
+        const tag = t.tree.nodeTag(parent);
+        if (children.isNested(tag) or plain and tag == .@"errdefer") return false;
+    }
+    return true;
 }
 
 /// The first node of `statement` that makes the function fail: a `try`, a
@@ -976,6 +1110,60 @@ test "not reported: a defer's release whose name is then made again, or that no 
         \\fn flagged(fd: i32) void { var open = true; defer if (open) close(fd); listen(fd); close(fd); open = false; }
         \\fn machine(gpa: Allocator, start: State) !void { const b = try gpa.alloc(u8, 4); defer gpa.free(b); sw: switch (start) { .a => { gpa.free(b); continue :sw .b; }, .b => {} } }
         \\fn several(gpa: Allocator) !void { const a = try gpa.alloc(u8, 4); const b = try gpa.alloc(u8, 4); defer { gpa.free(a); gpa.free(b); } gpa.free(a); }
+    , "");
+}
+
+test "a release by hand is reported once, however many above it defer the same (#526)" {
+    try expectTwice(
+        \\fn two(gpa: Allocator, x: []u8) void { defer gpa.free(x); defer gpa.free( x ); gpa.free(x); }
+        \\fn both(gpa: Allocator, x: []u8) !void { errdefer gpa.free(x); defer gpa.free(x); gpa.free(x); try use(); }
+        \\fn inner(gpa: Allocator, x: []u8) void { defer gpa.free(x); { defer gpa.free(x); gpa.free(x); } }
+        \\fn each(gpa: Allocator, x: []u8) void { defer gpa.free(x); gpa.free(x); defer gpa.free(x); gpa.free(x); }
+        \\fn paths(gpa: Allocator, x: []u8, a: bool) !void { errdefer gpa.free(x); if (a) { gpa.free(x); return error.A; } errdefer gpa.free(x); gpa.free(x); try use(); gpa.free(x); return error.B; }
+        \\fn kind(gpa: Allocator, x: []u8) !void { errdefer gpa.free(x); defer gpa.free(x); gpa.free(x); }
+        \\fn kinds(gpa: Allocator, x: []u8, y: []u8) !void { errdefer gpa.free(y); defer gpa.free(x); gpa.free(y); gpa.free(x); try use(); }
+        \\fn names(gpa: Allocator, x: *T, y: *T) void { defer gpa.free(x); defer x.deinit(gpa); defer gpa.free(y); y.deinit(gpa); gpa.free(y); x.deinit(gpa); gpa.free(x); }
+    ,
+        \\1:80 gpa.free(x) <- defer
+        \\2:83 gpa.free(x) <- use fails
+        \\3:82 gpa.free(x) <- defer
+        \\4:60 gpa.free(x) <- defer
+        \\4:92 gpa.free(x) <- defer
+        \\5:83 gpa.free(x) <- it returns error.A
+        \\5:136 gpa.free(x) <- use fails
+        \\6:83 gpa.free(x) <- defer
+        \\7:93 gpa.free(y) <- use fails
+        \\7:106 gpa.free(x) <- defer
+        \\8:121 gpa.free(y) <- defer
+        \\8:134 x.deinit(gpa) <- defer
+        \\8:149 gpa.free(x) <- defer
+        \\
+    );
+}
+
+test "what makes a name again is between its release and the way out (#526)" {
+    try expectTwice(
+        \\fn before(gpa: Allocator) !void { var x = try make(); defer gpa.free(x); x = try make(); gpa.free(x); try use(); }
+        \\fn past(gpa: Allocator, a: bool) !void { var x = try make(); defer gpa.free(x); if (a) { gpa.free(x); return; } x = try make(); }
+        \\fn held(gpa: Allocator) void { defer gpa.free(x); gpa.free(x); const S = struct { fn set() void { x = make(); } }; _ = S; }
+        \\fn only_failed(gpa: Allocator) !void { var x = try make(); defer gpa.free(x); gpa.free(x); errdefer x = &.{}; try use(); }
+        \\fn filled(gpa: Allocator) !void { var x = try make(); errdefer gpa.free(x); gpa.free(x); try fill(&x); }
+        \\fn later(gpa: Allocator) !void { var x = try make(); errdefer gpa.free(x); gpa.free(x); try use(); x = try make(); }
+    ,
+        \\1:90 gpa.free(x) <- defer
+        \\2:90 gpa.free(x) <- defer
+        \\3:51 gpa.free(x) <- defer
+        \\4:79 gpa.free(x) <- defer
+        \\5:77 gpa.free(x) <- fill fails
+        \\6:76 gpa.free(x) <- use fails
+        \\
+    );
+    try expectTwice(
+        \\fn deferred(gpa: Allocator) !void { var x = try make(); defer gpa.free(x); gpa.free(x); defer x = &.{}; try use(); }
+        \\fn failed(gpa: Allocator) !void { var x = try make(); errdefer gpa.free(x); gpa.free(x); errdefer x = &.{}; try use(); }
+        \\fn pair(gpa: Allocator) !void { var x = try make(); var n: u8 = 0; defer gpa.free(x); gpa.free(x); n, x = both(); }
+        \\fn grouped(gpa: Allocator) !void { var x = try make(); defer gpa.free((x)); gpa.free((x)); (x) = try make(); }
+        \\fn through(gpa: Allocator, x: *List) void { defer x.deinit(gpa); x.deinit(gpa); x.slot(0).* = 1; }
     , "");
 }
 

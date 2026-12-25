@@ -52,40 +52,100 @@ file src/twice.zig
 +        const made = init;
 
 == a free of a slice known to be empty
--            if (onlyWhenEmpty(tree, parents, node, d.block, d.handed)) continue;
-+            if (false and onlyWhenEmpty(tree, parents, node, d.block, d.handed)) continue;
+-        if (onlyWhenEmpty(d.t.tree, d.t.parents, statement, d.block, d.handed)) return null;
++        if (false and onlyWhenEmpty(d.t.tree, d.t.parents, statement, d.block, d.handed)) return null;
 
 == a statement of a block, not a switch prong
--            if (!isStatement(tree, parents, node)) continue;
-+            if (false and !isStatement(tree, parents, node)) continue;
+-            if (!syntax.lastNameIs(tree, call.ast.fn_expr, first.name) or !isStatement(tree, w.t.parents, node)) continue;
++            if (!syntax.lastNameIs(tree, call.ast.fn_expr, first.name)) continue;
+
+== under an errdefer, the first that fails
+-            if (!d.plain) return;
++            if (false and !d.plain) return;
 
 == under an errdefer, a name assigned again before the failure
--            if (reassigns(t, next, handed)) return null;
-+            if (false and reassigns(t, next, handed)) return null;
+-        return if (try a.remade(block, statements[from], stop.statement, handed, plain)) .spared else stop.comes;
++        return if (plain and try a.remade(block, statements[from], stop.statement, handed, plain)) .spared else stop.comes;
 
 == under an errdefer, a path that leaves without failing
--            if (paths.ends(t, next)) return null;
-+            if (false and paths.ends(t, next)) return null;
+-    return if (paths.ends(t, statement)) .spared else null;
++    return if (false and paths.ends(t, statement)) .spared else null;
+
+== under an errdefer, a name whose address is taken before the failure
+-                if (!plain and tree.nodeTag(change.node) == .address_of) continue;
++                if (false and !plain and tree.nodeTag(change.node) == .address_of) continue;
 
 == under a defer, a name assigned again on the way out
--        if (reassigns(t, statement, handed)) return .spared;
-+        if (false and reassigns(t, statement, handed)) return .spared;
+-        return if (try a.remade(block, statements[from], stop.statement, handed, plain)) .spared else stop.comes;
++        return if (!plain and try a.remade(block, statements[from], stop.statement, handed, plain)) .spared else stop.comes;
 
 == under a defer, a name whose address is taken on the way out
--        if (takesAddress(t, statement, handed)) return .spared;
-+        if (false and takesAddress(t, statement, handed)) return .spared;
+-                if (!plain and tree.nodeTag(change.node) == .address_of) continue;
++                if (tree.nodeTag(change.node) == .address_of) continue;
 
 == a name the release is handed by address
--        const of = if (tree.nodeTag(argument) == .address_of) tree.nodeData(argument).node else argument;
-+        const of = argument;
+-            const of = if (tree.nodeTag(argument) == .address_of) tree.nodeData(argument).node else argument;
+-            const root = kept.rootOf(tree, of) orelse continue;
++            const of = argument;
++            const root = kept.rootOf(tree, of) orelse continue;
 
 == under a defer, a statement that never returns
--        if (paths.neverReturns(t, statement)) return .spared;
-+        if (false and paths.neverReturns(t, statement)) return .spared;
+-    if (paths.neverReturns(t, statement)) return .spared;
++    if (false and paths.neverReturns(t, statement)) return .spared;
 
 == a continue of a labeled switch, not followed
--            .@"break", .@"continue" => return if (grow.jumpTarget(tree, t.parents, statement)) |target| .{ .jumps = target } else .spared,
-+            .@"break", .@"continue" => return if (grow.jumpTarget(tree, t.parents, statement)) |target| .{ .jumps = target } else .goes_on,
+-        .@"break", .@"continue" => if (grow.jumpTarget(t.tree, t.parents, statement)) |target| .{ .jumps = target } else .spared,
++        .@"break", .@"continue" => if (grow.jumpTarget(t.tree, t.parents, statement)) |target| .{ .jumps = target } else .goes_on,
+
+== a release by hand reported once, whatever is deferred above it (#526)
+-            if (!(try written.reported.getOrPut(d.arena, hand)).found_existing) try findings.append(d.arena, .{
++            _ = try written.reported.getOrPut(d.arena, hand);
++            try findings.append(d.arena, .{
+
+== a release by hand before the one deferred (#526)
+-            if (tree.nodeMainToken(hand) < tree.nodeMainToken(d.node)) continue;
++            if (false and tree.nodeMainToken(hand) < tree.nodeMainToken(d.node)) continue;
+
+== each name that releases in a block, not the first (#526)
+-        if (!(try block.names.getOrPut(w.arena, d.name)).found_existing) try w.read(block, d);
++        if (block.names.count() == 0) try w.read(block, d);
++        try block.names.put(w.arena, d.name, {});
+
+== the releases of a block, apart for a defer and an errdefer (#526)
+-        const block = (try w.blocks.getOrPutValue(w.arena, .{ d.block, d.plain }, .{})).value_ptr;
++        const block = (try w.blocks.getOrPutValue(w.arena, .{ d.block, true }, .{})).value_ptr;
+
+== where a block's statements stop, apart for a defer and an errdefer (#526)
+-        const known = try a.stops.getOrPut(a.arena, .{ block, plain });
++        const known = try a.stops.getOrPut(a.arena, .{ block, true });
+
+== a name assigned before the release (#526)
+-            for (changes[from..]) |change| {
++            for (changes[from - from ..]) |change| {
+
+== a name assigned past the way out (#526)
+-                if (tree.nodeMainToken(change.node) > tree.lastToken(last)) break;
++                if (false and tree.nodeMainToken(change.node) > tree.lastToken(last)) break;
+
+== a name assigned in a function or a type (#526)
+-        if (children.isNested(tag) or plain and tag == .@"errdefer") return false;
++        if (plain and tag == .@"errdefer") return false;
+
+== a name assigned in an errdefer, which may not run (#526)
+-        if (children.isNested(tag) or plain and tag == .@"errdefer") return false;
++        if (children.isNested(tag) or (false and plain)) return false;
+
+== a name assigned in a later defer, which runs first (#526)
+-        if (children.isNested(tag) or plain and tag == .@"errdefer") return false;
++        if (children.isNested(tag) or tag == .@"defer" or plain and tag == .@"errdefer") return false;
+
+== each place of a destructuring assignment (#526)
+-                while (stores.next()) |store| try a.addChange(node, store.place);
++                if (stores.next()) |store| try a.addChange(node, store.place);
+
+== a place in parentheses (#526)
+-        while (tree.tokenTag(token) == .l_paren) token += 1;
++        while (false and tree.tokenTag(token) == .l_paren) token += 1;
 
 # The receiver lookup twice shares with owner, in src/types.zig since #224.
 file src/types.zig
@@ -133,8 +193,8 @@ file src/twice.zig
 +        if (!syntax.isName(tree, root, "_")) return true;
 
 == only what the release goes through, not another field (#474)
--        if (kept.rootOf(tree, of) != null and syntax.overlaps(tree, place, of)) return true;
-+        if (kept.rootOf(tree, of)) |root| if (syntax.isName(tree, kept.rootOf(tree, place) orelse continue, tree.tokenSlice(tree.nodeMainToken(root)))) return true;
+-                if (syntax.overlaps(tree, change.place, of) and runsBefore(a.t, change.node, block, plain)) return true;
++                if (runsBefore(a.t, change.node, block, plain)) return true;
 
 # How a path ends, which twice shares with the other rules (#468, #475).
 file src/paths.zig
