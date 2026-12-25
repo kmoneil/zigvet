@@ -4,8 +4,8 @@
 file src/unrun.zig
 
 == a cycle with no file whose tests name another is all roots
--            if (!imported[c] and !rooted[c] and (gatherer[f] or !gathering[c])) r.root[f] = true;
-+            if (!imported[c] and !rooted[c] and gatherer[f]) r.root[f] = true;
+-                for (cycle) |f| if (!gathered or cycles.gatherer[f]) {
++                for (cycle) |f| if ((false and !gathered) or cycles.gatherer[f]) {
 
 == refAllDecls(@This()) in a test names the file's declarations as a whole
 -            if (c.root == .self and c.fields.len == 0 and c.use != .plain) return true;
@@ -76,8 +76,8 @@ file src/unrun.zig
 +    if (false and !std.mem.eql(u8, callee, "createModule") and !std.mem.eql(u8, callee, "addModule")) return null;
 
 == a path in a dependency is not a file of the build's
--            if (std.mem.eql(u8, b, text)) return true;
-+            if (std.mem.eql(u8, b, text) or true) return true;
+-        return std.mem.eql(u8, tree.tokenSlice(name), "path") and locals.isBuilder(tree, receiver);
++        return std.mem.eql(u8, tree.tokenSlice(name), "path") and (true or locals.isBuilder(tree, receiver));
 
 # A file that could not be parsed (#467).
 
@@ -106,3 +106,74 @@ file src/unrun.zig
 == one set to itself stands for nothing
 -                .asking => .{ .ended = null },
 +                .asking => .{ .at = .{ .file = at.file, .rest = at.rest[1..] } },
+
+# An app whose root the build hides, a file of which another module's root
+# imports (#535).
+
+== a cycle whose root the build may hide is roots, whoever imports it
+-            if (cycles.isTop(cycle) or try cycles.hidesRoot(cycle)) {
++            if (cycles.isTop(cycle) or (false and try cycles.hidesRoot(cycle))) {
+
+== a path the script works out names any file it fits
+-            for (unseen.worked_out) |named| if (fits(path, named)) return true;
++            for (unseen.worked_out) |named| if (false and fits(path, named)) return true;
+
+== but no other
+-            for (unseen.worked_out) |named| if (fits(path, named)) return true;
++            for (unseen.worked_out) |named| if (true or fits(path, named)) return true;
+
+== a file no build script given may name has its root hidden
+-            for (unseen.dirs) |dir| if (within(path, dir)) return false;
++            for (unseen.dirs) |dir| if (true or within(path, dir)) return false;
+
+== a path joined with ++ is one worked out
+-            if (try joined(scan.arena, tree, @fromBackingInt(@intCast(i)))) |path| try scan.build_paths.append(scan.arena, path);
++            if (try joined(scan.arena, tree, @fromBackingInt(@intCast(i)))) |path| if (false) try scan.build_paths.append(scan.arena, path);
+
+== from its first part to its last
+-    return try arena.print("{s}{{}}{s}", .{ literal(tree, first) orelse "", end });
++    return try arena.print("{s}{{}}{s}", .{ if (false) literal(tree, first) orelse "" else "", end });
+
+== a script that hands its build to another package may have any file named
+-            if (locals.?.lends(tree)) try scan.build_paths.append(scan.arena, "{}");
++            if (false and locals.?.lends(tree)) try scan.build_paths.append(scan.arena, "{}");
+
+== as a field of an argument too
+-            if (tree.nodeTag(around) != .address_of and tree.fullStructInit(&buffer, around) == null) return null;
++            if (true or tree.nodeTag(around) != .address_of and tree.fullStructInit(&buffer, around) == null) return null;
+
+== a function given a name of its own
+-                .identifier => at = locals.types.constInit(at) orelse return false,
++                .identifier => at = (if (true) null else locals.types.constInit(at)) orelse return false,
+
+== a type that a function of the package makes
+-            if (tree.fullCall(&buffer, at)) |call| {
++            if (if (true) null else tree.fullCall(&buffer, at)) |call| {
+
+== not to a function of its own, of its files or of std
+-    if (std.mem.endsWith(u8, name, ".zig")) return false;
++    if (false and std.mem.endsWith(u8, name, ".zig")) return false;
+
+== std, which every file has
+-        if (std.mem.eql(u8, name, own)) return false;
++        if (false and std.mem.eql(u8, name, own)) return false;
+
+== a root whose tests gather imports the cycle: a forgotten file is its own
+-            if (cycle.len < 2 or cycles.below[cycles.component[cycle[0]]] or cycles.holds(cycle, .gathering_root)) return false;
++            if (cycle.len < 2 or (false and cycles.below[cycles.component[cycle[0]]]) or cycles.holds(cycle, .gathering_root)) return false;
+
+== or is in it
+-            if (cycle.len < 2 or cycles.below[cycles.component[cycle[0]]] or cycles.holds(cycle, .gathering_root)) return false;
++            if (cycle.len < 2 or cycles.below[cycles.component[cycle[0]]] or (false and cycles.holds(cycle, .gathering_root))) return false;
+
+== a lone file is not an app whose files import its root back
+-            if (cycle.len < 2 or cycles.below[cycles.component[cycle[0]]] or cycles.holds(cycle, .gathering_root)) return false;
++            if (cycles.below[cycles.component[cycle[0]]] or cycles.holds(cycle, .gathering_root)) return false;
+
+== nor is a cycle no test of which names another file
+-                if (!cycles.gatherer[f]) continue;
++                if (false and !cycles.gatherer[f]) continue;
+
+== a build.zig below another is a package of its own
+-                for (bases[0..if (own) 1 else bases.len]) |base| {
++                for (bases[0..if (own) bases.len else bases.len]) |base| {
