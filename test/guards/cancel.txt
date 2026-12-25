@@ -104,28 +104,48 @@ file src/cancel.zig
 +        .identifier => for ([_][]const u8{ "true", "false", "null", "err" }) |word| {
 
 == not in a function passed by name, a task's or a callback (#284)
--        if (proto.name_token) |token| if (handed.contains(tree.tokenSlice(token))) return;
-+        if (proto.name_token) |token| if (false and handed.contains(tree.tokenSlice(token))) return;
+-        if (try r.isHanded(function)) return;
++        if (false and try r.isHanded(function)) return;
+
+== handed by a path the file does not show the function of, any of the name (#534)
+-        else if (t.tree.nodeTag(use) == .field_access)
++        else if (false and t.tree.nodeTag(use) == .field_access)
+
+== handed by another name, a const given the function (#534)
+-            at = t.constInit(at) orelse return null;
++            at = (if (true) null else t.constInit(at)) orelse return null;
+
+== handed by a path through a type parameter, which is no value (#534)
+-    if (t.typeOf(root, 0)) |of| return !syntax.isName(tree, of, "type");
++    if (t.typeOf(root, 0)) |of| return true or !syntax.isName(tree, of, "type");
 
 == a null alone ends a task's loop, not another value (#287)
--        if (std.mem.eql(u8, answer, "null") and try r.endsTasks(proto, handed)) return;
-+        if (try r.endsTasks(proto, handed)) return;
+-        if (std.mem.eql(u8, answer, "null") and try r.endsTasks(function)) return;
++        if (try r.endsTasks(function)) return;
+
+== another function of the name, used elsewhere (#534)
+-        const all = if (t.callee(use)) |found|
++        const all = if (if (true) null else t.callee(use)) |found|
+
+== a local of the name (#534)
+-        else if (t.tree.nodeTag(use) == .field_access)
++        else if (true)
 
 == a function neither pub nor export, whose callers are all in the file (#287)
 -        if (proto.visib_token != null or proto.extern_export_inline_token != null) return false;
-+        if (false) return false;
++        if (false and (proto.visib_token != null or proto.extern_export_inline_token != null)) return false;
 
 == a name used for calls alone, not taken as a value (#287)
 -        if ((tree.fullCall(&call_buffer, call) orelse return false).ast.fn_expr != ref) return false;
 +        if ((tree.fullCall(&call_buffer, call) orelse return true).ast.fn_expr != ref) return false;
 
 == one call at least (#287)
--        return called;
-+        return true;
+-        return (itself orelse true) and (named orelse true) and (itself != null or named != null);
++        return (itself orelse true) and (named orelse true);
 
 == a call in a task's own function (#287)
--        if (!handed.contains(tree.tokenSlice(proto.name_token orelse return false))) return false;
-+        _ = handed.contains(tree.tokenSlice(proto.name_token orelse return false));
+-        if (!try r.isHanded(task)) return false;
++        if (false and !try r.isHanded(task)) return false;
 
 == a task with no wait in a defer (#287)
 -        if (try r.defersWait(body)) return false;
