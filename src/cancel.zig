@@ -117,7 +117,8 @@
 //! name); a handler that names error.Canceled or calls `recancel`; and a
 //! function passed by name to a call (`io.concurrent(poll, ...)`,
 //! `fx.spawn(poll, ...)`), whose result is how a task answers its cancel,
-//! or a callback's caller's to read.
+//! or a callback's caller's to read. It is the function that is passed,
+//! and not another of its name, or a field (#534).
 //!
 //! Any other Io call so answered (#428) is reported under the same set
 //! written out as one renamed (#271): `exists` answers "no such key" to a
@@ -162,24 +163,14 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
     var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .types = t };
 
     // Where tasks start: every function handed to `async` or `concurrent`.
-    // And every name handed to any call, which may be a function something
-    // else starts or calls back (`fx.spawn(poll, ...)`).
     var started: std.ArrayList(Node.Index) = .empty;
-    var handed: std.StringHashMapUnmanaged(void) = .empty;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         var buffer: [1]Node.Index = undefined;
         const call = tree.fullCall(&buffer, node) orelse continue;
-        const method = syntax.lastName(tree, call.ast.fn_expr) orelse continue;
-        const starts = tree.nodeTag(call.ast.fn_expr) == .field_access and
-            (std.mem.eql(u8, method, "async") or std.mem.eql(u8, method, "concurrent"));
-        for (call.ast.params) |param| {
-            const name = syntax.lastName(tree, param) orelse continue;
-            try handed.put(arena, name, {});
-            if (starts) try started.append(arena, param);
-        }
+        if (startsTask(tree, call.ast.fn_expr)) try started.appendSlice(arena, call.ast.params);
     }
-    try rule.mapped(&handed);
+    try rule.mapped();
     try rule.waitsDropped();
     if (started.items.len == 0) return;
 
@@ -215,9 +206,78 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
     }
 }
 
+/// Whether `fn_expr` is an Io's `async` or `concurrent`, which runs what it
+/// is handed as a task.
+fn startsTask(tree: *const Ast, fn_expr: Node.Index) bool {
+    if (tree.nodeTag(fn_expr) != .field_access) return false;
+    return syntax.lastNameIs(tree, fn_expr, "async") or syntax.lastNameIs(tree, fn_expr, "concurrent");
+}
+
 fn isLoop(tag: Node.Tag) bool {
     return switch (tag) {
         .while_simple, .while_cont, .@"while", .for_simple, .@"for" => true,
+        else => false,
+    };
+}
+
+/// What the file's uses of its functions show of each: by the function,
+/// or by its name for a path that does not show whose it is.
+const Uses = struct {
+    functions: std.AutoHashMapUnmanaged(Node.Index, bool) = .empty,
+    names: std.StringHashMapUnmanaged(bool) = .empty,
+
+    /// Adds `use`, a name or a path that may be a function's, and whether
+    /// it is so. A name alone is a function's only when one around it is
+    /// declared by it, and else a local's, of whatever value.
+    fn add(u: *Uses, arena: Allocator, t: Types, use: Node.Index, so: bool) Allocator.Error!void {
+        const all = if (t.callee(use)) |found|
+            (try u.functions.getOrPutValue(arena, found[0], true)).value_ptr
+        else if (t.tree.nodeTag(use) == .field_access)
+            (try u.names.getOrPutValue(arena, syntax.lastName(t.tree, use).?, true)).value_ptr
+        else
+            return;
+        all.* = all.* and so;
+    }
+
+    /// Whether `function` is used, and so in every use that may be of it.
+    fn of(u: Uses, tree: *const Ast, function: Node.Index) bool {
+        const itself = u.functions.get(function);
+        const named = u.names.get(types.fnName(tree, function));
+        return (itself orelse true) and (named orelse true) and (itself != null or named != null);
+    }
+};
+
+/// What of `argument`, one of a call's, may name a function: itself, or
+/// what the `const` it names is given (`const poll = Worker.poll;`). Null
+/// for a value, or a field of one: `stat.size` is no function named `size`.
+fn asFunction(t: Types, argument: Node.Index) ?Node.Index {
+    const tree = t.tree;
+    var at = argument;
+    for (0..8) |_| switch (tree.nodeTag(at)) {
+        .identifier => {
+            if (t.callee(at) != null) return at;
+            at = t.constInit(at) orelse return null;
+        },
+        .field_access => return if (isValue(t, tree.nodeData(at).node_and_token[0])) null else at,
+        else => return null,
+    };
+    return null;
+}
+
+/// Whether `node`, which a name is reached through, is a value, and not a
+/// type or a namespace, as the file shows it: it starts at a name the file
+/// writes a type for, a `var`, or a local that a `try`, a `catch` or an
+/// `orelse` gives.
+fn isValue(t: Types, node: Node.Index) bool {
+    const tree = t.tree;
+    var root = node;
+    while (tree.nodeTag(root) == .field_access) root = tree.nodeData(root).node_and_token[0];
+    if (tree.nodeTag(root) != .identifier) return false;
+    if (t.typeOf(root, 0)) |of| return !syntax.isName(tree, of, "type");
+    const decl = t.localDecl(root, tree.tokenSlice(tree.nodeMainToken(root))) orelse return false;
+    if (tree.tokenTag(decl.ast.mut_token) == .keyword_var) return true;
+    return switch (tree.nodeTag(decl.ast.init_node.unwrap() orelse return true)) {
+        .@"try", .@"catch", .@"orelse" => true,
         else => false,
     };
 }
@@ -247,8 +307,11 @@ const Rule = struct {
     /// Each catch `waitsDropped` reported, which a task's walk may come to
     /// again and is to report once.
     waited: std.AutoHashMapUnmanaged(Node.Index, void) = .empty,
-    /// By a function's name, where it is declared: `endsTasks`.
-    ending: std.AutoHashMapUnmanaged(Ast.TokenIndex, bool) = .empty,
+    /// The functions handed to a call: `isHanded`. Null until it is asked.
+    handed: ?Uses = null,
+    /// Which end a task on a null wherever they are used: `endsTasks`. Null
+    /// until it is asked.
+    ending: ?Uses = null,
     /// By a task's body, whether it waits in a `defer`: `defersWait`.
     deferring: std.AutoHashMapUnmanaged(Node.Index, bool) = .empty,
 
@@ -279,11 +342,11 @@ const Rule = struct {
     /// of whatever the call returned: a wait in any function, and any other
     /// Io call in a function whose error set is written out (`Promise`,
     /// #271, #524). And one whose handler returns a value in its
-    /// place, in a function `handed` does not name: a wait (#284), and any
-    /// other Io call under the same written-out set (#428). The handler is
-    /// a `catch`'s, or the `else |err|` branch of an `if` on the call. A
-    /// `defer` cannot return, so none of these is in one.
-    fn mapped(r: *Rule, handed: *const std.StringHashMapUnmanaged(void)) Allocator.Error!void {
+    /// place, in a function no call is handed (`isHanded`): a wait (#284),
+    /// and any other Io call under the same written-out set (#428). The
+    /// handler is a `catch`'s, or the `else |err|` branch of an `if` on the
+    /// call. A `defer` cannot return, so none of these is in one.
+    fn mapped(r: *Rule) Allocator.Error!void {
         const tree = r.tree;
         const returned = try returnedCatches(r.arena, tree);
         for (0..tree.nodes.len) |i| {
@@ -303,7 +366,7 @@ const Rule = struct {
             if (tree.nodeTag(instead) == .error_value) {
                 try r.renamed(taken, callee, wait, tree.getNodeSource(instead));
             } else if (isAnswer(tree, instead)) {
-                try r.answered(taken, handed, callee, wait, tree.getNodeSource(instead));
+                try r.answered(taken, callee, wait, tree.getNodeSource(instead));
             }
         }
     }
@@ -434,20 +497,17 @@ const Rule = struct {
     /// Any other Io call (#428) in a function whose error set is written
     /// out, as for one renamed (#271): `exists` answers "no such key" to a
     /// canceled task, from a signature that says which errors it has. Not
-    /// in a function `handed` names, one
-    /// passed by name to a call (`io.concurrent(poll, ...)`,
-    /// `fx.spawn(poll, ...)`): a task's result is how it answers its
-    /// cancel, and a callback's is its caller's to read.
-    fn answered(r: *Rule, taken: Taken, handed: *const std.StringHashMapUnmanaged(void), callee: Node.Index, wait: bool, answer: []const u8) Allocator.Error!void {
+    /// in a function passed by name to a call (`isHanded`): a task's result
+    /// is how it answers its cancel, and a callback's is its caller's to
+    /// read.
+    fn answered(r: *Rule, taken: Taken, callee: Node.Index, wait: bool, answer: []const u8) Allocator.Error!void {
         const tree = r.tree;
         const t = r.types;
         const function = t.enclosingFn(taken.node) orelse return;
         const promise = Promise.of(t, function);
         if (!wait and promise == null) return;
-        var buffer: [1]Node.Index = undefined;
-        const proto = tree.fullFnProto(&buffer, tree.nodeData(function).node_and_node[0]).?;
-        if (proto.name_token) |token| if (handed.contains(tree.tokenSlice(token))) return;
-        if (std.mem.eql(u8, answer, "null") and try r.endsTasks(proto, handed)) return;
+        if (try r.isHanded(function)) return;
+        if (std.mem.eql(u8, answer, "null") and try r.endsTasks(function)) return;
         try r.findings.append(r.arena, .{
             .offset = tree.tokenStart(taken.at),
             .hint = if (types.canFail(tree, function))
@@ -474,48 +534,61 @@ const Rule = struct {
         });
     }
 
-    /// Whether every call of the function `proto` declares, which answers a
-    /// cancel with `null`, ends a task on that null (#287): the null is how
-    /// the cancel reaches the task, and the task's return is its answer.
-    /// The calls are known only for a function neither `pub` nor `export`,
-    /// whose name is used for nothing but calls, and there must be one.
-    fn endsTasks(r: *Rule, proto: Ast.full.FnProto, handed: *const std.StringHashMapUnmanaged(void)) Allocator.Error!bool {
-        const tree = r.tree;
-        if (proto.visib_token != null or proto.extern_export_inline_token != null) return false;
-        const token = proto.name_token orelse return false;
-        const known = try r.ending.getOrPut(r.arena, token);
-        if (!known.found_existing) known.value_ptr.* = try r.calledAsTasksOnly(tree.tokenSlice(token), handed);
-        return known.value_ptr.*;
-    }
-
-    fn calledAsTasksOnly(r: *Rule, name: []const u8, handed: *const std.StringHashMapUnmanaged(void)) Allocator.Error!bool {
-        const tree = r.tree;
-        var called = false;
-        for (0..tree.nodes.len) |i| {
-            const node: Node.Index = @fromBackingInt(@intCast(i));
-            if (!std.mem.eql(u8, syntax.lastName(tree, node) orelse continue, name)) continue;
-            if (!try r.endsTask(node, handed)) return false;
-            called = true;
+    /// Whether `function` is handed to a call, as a task or a callback is
+    /// (`io.concurrent(poll, ...)`, `fx.spawn(poll, ...)`): the function
+    /// itself, and not another thing with its name, such as a test's helper
+    /// or a field (#534). Of one the file does not show, `Queue(u8).run`,
+    /// any function so named may be it.
+    fn isHanded(r: *Rule, function: Node.Index) Allocator.Error!bool {
+        if (r.handed == null) {
+            r.handed = .{};
+            for (0..r.tree.nodes.len) |i| {
+                var buffer: [1]Node.Index = undefined;
+                const call = r.tree.fullCall(&buffer, @fromBackingInt(@intCast(i))) orelse continue;
+                for (call.ast.params) |param| {
+                    try r.handed.?.add(r.arena, r.types, asFunction(r.types, param) orelse continue, true);
+                }
+            }
         }
-        return called;
+        return r.handed.?.of(r.tree, function);
     }
 
-    /// Whether `ref`, a function's name, is called in a function `handed`
-    /// names (a task's own), where a null result ends it: as the condition
+    /// Whether every call of `function`, which answers a cancel with
+    /// `null`, ends a task on that null (#287): the null is how the cancel
+    /// reaches the task, and the task's return is its answer. The calls are
+    /// known only for a function neither `pub` nor `export`, used for
+    /// nothing but calls, and there must be one.
+    fn endsTasks(r: *Rule, function: Node.Index) Allocator.Error!bool {
+        const tree = r.tree;
+        var buffer: [1]Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, tree.nodeData(function).node_and_node[0]).?;
+        if (proto.visib_token != null or proto.extern_export_inline_token != null) return false;
+        if (r.ending == null) {
+            try r.nameFunctions();
+            r.ending = .{};
+            for (0..tree.nodes.len) |i| {
+                const node: Node.Index = @fromBackingInt(@intCast(i));
+                if (!r.functions.contains(syntax.lastName(tree, node) orelse continue)) continue;
+                try r.ending.?.add(r.arena, r.types, node, try r.endsTask(node));
+            }
+        }
+        return r.ending.?.of(tree, function);
+    }
+
+    /// Whether `ref`, a function's name, is called in a function handed to
+    /// a call (a task's own), where a null result ends it: as the condition
     /// of a `while (ref()) |x|` that ends the task, or as
     /// `ref() orelse return`, or `orelse break` out of such a loop. Not in
     /// a task that waits in a `defer`, which would wait with the cancel
     /// spent.
-    fn endsTask(r: *Rule, ref: Node.Index, handed: *const std.StringHashMapUnmanaged(void)) Allocator.Error!bool {
+    fn endsTask(r: *Rule, ref: Node.Index) Allocator.Error!bool {
         const tree = r.tree;
         const t = r.types;
         const call = t.parents[@backingInt(ref)].unwrap() orelse return false;
         var call_buffer: [1]Node.Index = undefined;
         if ((tree.fullCall(&call_buffer, call) orelse return false).ast.fn_expr != ref) return false;
         const task = t.enclosingFn(call) orelse return false;
-        var proto_buffer: [1]Node.Index = undefined;
-        const proto = tree.fullFnProto(&proto_buffer, tree.nodeData(task).node_and_node[0]).?;
-        if (!handed.contains(tree.tokenSlice(proto.name_token orelse return false))) return false;
+        if (!try r.isHanded(task)) return false;
         const body = tree.nodeData(task).node_and_node[1];
         if (try r.defersWait(body)) return false;
         const use = t.parents[@backingInt(call)].unwrap() orelse return false;
@@ -657,6 +730,7 @@ const Rule = struct {
     /// Notes the file's functions by name.
     fn nameFunctions(r: *Rule) Allocator.Error!void {
         const tree = r.tree;
+        if (r.functions.count() > 0) return;
         for (tree.nodes.items(.tag), 0..) |tag, i| {
             if (tag != .fn_decl) continue;
             const node: Node.Index = @fromBackingInt(@intCast(i));
@@ -1317,6 +1391,61 @@ test "not reported: a value in a task's own function or a callback, re-armed or 
     , "");
 }
 
+test "a wait answered in a function whose name something else is handed by (#534)" {
+    try expectDropped(
+        \\fn size(io: Io) ?u64 { io.sleep(.fromSeconds(1), .awake) catch return 0; return 1; }
+        \\test "size" { const run = struct { fn size(gpa: Allocator) !void { gpa.free(try gpa.alloc(u8, 1)); } }; try std.testing.checkAllAllocationFailures(std.testing.allocator, run.size, .{}); }
+        \\const Dir = struct {
+        \\    count: u32,
+        \\    fn bytes(d: *Dir, io: Io) ?u64 { d.mutex.lock(io) catch return 0; return 1; }
+        \\    fn width(d: *Dir, io: Io) ?u64 { d.mutex.lock(io) catch return 0; return 1; }
+        \\    fn depth(d: *Dir, io: Io) ?u64 { d.mutex.lock(io) catch return 0; return 1; }
+        \\    fn total(d: *Dir, io: Io) ?u64 { d.mutex.lock(io) catch return 0; return 1; }
+        \\    fn level(d: *Dir, io: Io) ?u64 { d.mutex.lock(io) catch return 0; return 1; }
+        \\};
+        \\fn grow(file: File, io: Io, buf: *Buf, stat: Stat) !void {
+        \\    const at = try file.stat(io);
+        \\    try buf.resize(at.bytes);
+        \\    try buf.resize(stat.width);
+        \\    const depth = at.depth;
+        \\    try buf.resize(depth);
+        \\    var last = file.kept();
+        \\    last = at;
+        \\    try buf.resize(last.total);
+        \\    const kept = file.stat(io) catch return;
+        \\    try buf.resize(kept.of.level);
+        \\}
+    ,
+        \\1:58 io.sleep answered: return 0
+        \\5:55 d.mutex.lock answered: return 0
+        \\6:55 d.mutex.lock answered: return 0
+        \\7:55 d.mutex.lock answered: return 0
+        \\8:55 d.mutex.lock answered: return 0
+        \\9:55 d.mutex.lock answered: return 0
+        \\
+    );
+}
+
+test "not reported: a value in a function handed to a call by a path or another name (#534)" {
+    try expectDropped(
+        \\fn Queue(comptime T: type) type { return struct { fn run(q: *T, io: Io) bool { io.sleep(.fromSeconds(1), .awake) catch return false; return q.more; } }; }
+        \\const Server = struct { const Worker = struct { fn work(w: *Worker, io: Io) bool { w.mutex.lock(io) catch return false; return w.more; } }; };
+        \\const Bee = struct { fn buzz(b: *Bee, io: Io) bool { b.mutex.lock(io) catch return false; return b.more; } };
+        \\const Fly = struct { fn poll(f: *Fly, io: Io) bool { f.mutex.lock(io) catch return false; return f.more; } fn land(f: *Fly, io: Io) bool { f.mutex.lock(io) catch return false; return f.more; } };
+        \\const landing = Fly.land;
+        \\fn start(io: Io, fx: *Fx, comptime T: type) !void {
+        \\    _ = try io.concurrent(Queue(u8).run, .{ q, io });
+        \\    try fx.spawn(Server.Worker.work, .{ w, io });
+        \\    try fx.spawn(T.buzz, .{ b, io });
+        \\    const task = Fly.poll;
+        \\    try fx.spawn(task, .{ f, io });
+        \\    try fx.spawn(landing, .{ f, io });
+        \\    const tick = struct { fn tick(i: Io) bool { i.sleep(.fromSeconds(1), .awake) catch return false; return true; } }.tick;
+        \\    try fx.spawn(tick, .{io});
+        \\}
+    , "");
+}
+
 test "an Io call that is no wait, answered with a value under a set written out without Canceled (#428)" {
     try expectDropped(
         \\const std = @import("std");
@@ -1462,6 +1591,16 @@ test "not reported: a null every caller ends its task on (#287)" {
         \\fn broke(q: *Q) usize { var n: usize = 0; outer: while (true) { const item = c(q) orelse break; n += item; } return n; }
         \\fn d(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch { q.misses += 1; return null; }; return q.item; }
         \\fn spawned(q: *Q) void { while (d(q)) |item| { use(item); } }
+    , "");
+}
+
+test "not reported: such a null, where another function or a local has the name (#534)" {
+    try expectDropped(
+        \\fn start(io: Io, q: *Q) !void { _ = try io.concurrent(run, .{q}); }
+        \\const Q = struct { fn job(q: *Q) ?u32 { q.wake.wait(q.io, &q.mutex) catch return null; return q.item; } };
+        \\const List = struct { fn job(l: *List) ?u32 { return l.first; } };
+        \\fn run(q: *Q) void { while (true) { const job = q.job() orelse return; use(job); } }
+        \\fn first(l: *List) ?u32 { return l.job(); }
     , "");
 }
 

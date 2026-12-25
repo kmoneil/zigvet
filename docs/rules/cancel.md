@@ -314,7 +314,7 @@ by name to a call (a task), as the condition of a `while` loop with no
 `else` that is the task's last statement or is followed by a `return`
 alone, or as `q.next() orelse return`, or `orelse break` out of such a
 loop. The function is neither `pub` nor `export`, so its calls are all in
-the file, and the file uses its name for nothing but them. Reported still
+the file, and the file uses it for nothing but them. Reported still
 when a caller goes on after the null: the loop inside another,
 `orelse continue`, or a wait after the loop, in its `return` or in a
 `defer`.
@@ -335,7 +335,11 @@ waits: `catch return error.Canceled`; a handler that names
 struct built for the caller); and one that returns a value written out in
 a function passed by name to a call (`io.concurrent(poll, ...)`,
 `fx.spawn(poll, ...)`), whose result is how a task answers its cancel, or
-a callback's caller's to read. Of other `Io` calls (a read, an open, a connect), one in a
+a callback's caller's to read. It is the function that is passed, and not
+another thing of its name, such as a field (`grow(stat.size)`) or a test's
+helper ([#534](https://github.com/kmoneil/zigvet/issues/534)): only a path
+the file does not show the function of, `Queue(u8).run`, counts for every
+function so named. Of other `Io` calls (a read, an open, a connect), one in a
 function whose error set is inferred (`!T`), declared in another file, or
 a merge with such a part (`error{Bad} || Io.File.OpenError`) and none that
 names `error.Canceled`, any of which may hold it; one in a test; and
