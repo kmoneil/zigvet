@@ -216,6 +216,7 @@ pub fn operate(tag: Node.Tag, x: u64, y: u64) ?u64 {
         .add => std.math.add(u64, x, y) catch null,
         .sub => std.math.sub(u64, x, y) catch null,
         .mul => std.math.mul(u64, x, y) catch null,
+        .mod => if (y == 0) null else x % y,
         .div => std.math.divTrunc(u64, x, y) catch null,
         .shl => std.math.shlExact(u64, x, std.math.cast(u6, y) orelse return null) catch null,
         .shr => x >> (std.math.cast(u6, y) orelse return null),

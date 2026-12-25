@@ -108,6 +108,7 @@ tested: the first trips its rule, and the fix reports nothing.
 - parsed: an `i64` from `parseInt` in a plain `-` or `+` with nothing
   bounding it first, which overflows for a value the text's writer picks.
 - digits: `n = n * 10 + (c - '0')` over text of any length.
+- backward: `for (1..s.len)` where `s` may be empty: `1..0` panics.
 - capped: arithmetic on `@min(x, N)` past the narrow type it gives
   (`u4` for 11).
 - moot: `x -| 1` after `assert(x != 0)`, which wraps in ReleaseFast.
@@ -1370,6 +1371,41 @@ pub fn width(text: []const u8) usize {
         n = n *| 10 +| (c - '0');
     }
     return @min(n, 64);
+}
+```
+
+### backward
+
+`for (1..s.len)` where `s` may be empty. It reads as if that were no
+turns, as `for (s)` is, and a test with one item passes, since `1..1` is
+empty. But a range has as many turns as its end less its start, and `1..0`
+is `0 - 1`: a panic in Debug and ReleaseSafe, and in ReleaseFast some 2^64
+turns, past the end of `s`. `2..s.len` does the same for one item.
+Reported where `s` comes from outside the function (a parameter, a field
+of one) and nothing before the loop rules out one that short. A function
+the file calls is judged by those calls.
+
+```zig
+pub fn changes(s: []const u8) usize {
+    var n: usize = 0;
+    for (1..s.len) |i| {
+        if (s[i] != s[i - 1]) n += 1;
+    }
+    return n;
+}
+```
+
+Leave before the loop, as here, or end the range at `@max(1, s.len)`.
+Where `s` is never empty, say so: `std.debug.assert(s.len > 0);`.
+
+```zig
+pub fn changes(s: []const u8) usize {
+    if (s.len == 0) return 0;
+    var n: usize = 0;
+    for (1..s.len) |i| {
+        if (s[i] != s[i - 1]) n += 1;
+    }
+    return n;
 }
 ```
 

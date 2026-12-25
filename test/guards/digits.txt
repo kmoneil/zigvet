@@ -155,10 +155,6 @@ file src/digits.zig
 -        if (tree.fullFnProto(&buffer, asked.function).?.visib_token != null) return null;
 +        if (false and tree.fullFnProto(&buffer, asked.function).?.visib_token != null) return null;
 
-== a call in a test says nothing of the rest
--            if (f.t.inTest(node)) continue;
-+            if (false and f.t.inTest(node)) continue;
-
 == every call, not one of them
 -            longest = greatest(longest, try f.most(call.node, text, depth + 1));
 +            longest = greatest(longest, try f.most(call.node, text, depth + 1) orelse 0);
@@ -174,10 +170,6 @@ file src/digits.zig
 == an end that is so many past the start
 -                return syntax.width(tree, slice) orelse if (endsPast(t, slice)) 0 else null;
 +                return syntax.width(tree, slice);
-
-== a method's receiver is not one of the call's arguments
--            const text: Text = .{ .node = params[asked.parameter - call.receiver], .from_zero = asked.from_zero };
-+            const text: Text = .{ .node = params[@min(asked.parameter, params.len - 1)], .from_zero = asked.from_zero };
 
 == numbers past the first eight of one loop, each a walk of it
 -        if (seen.value_ptr.* == most_numbers) continue;
@@ -242,3 +234,17 @@ file src/digits.zig
 == what stands in for nothing, where it leaves (#523)
 -                if (paths.leaves(t, other)) return f.most(at, text.in(value), depth + 1);
 +                if (false and paths.leaves(t, other)) return f.most(at, text.in(value), depth + 1);
+
+file src/calls.zig
+
+== a call in a test says nothing of the rest
+-            if (c.t.inTest(node)) continue;
++            if (false and c.t.inTest(node)) continue;
+
+== nor one in what only tests call
+-            if (!used.contains(m.by)) continue;
++            if (false and !used.contains(m.by)) continue;
+
+== a method's receiver is not one of the call's arguments
+-        return params[index - call.receiver];
++        return params[@min(index, params.len - 1)];

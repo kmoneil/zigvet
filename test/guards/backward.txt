@@ -1,0 +1,246 @@
+# backward's guards (#537): each what keeps a report out, and the edit that
+# takes it away. Run with scripts/guardcheck.sh; with any one of them
+# gone, a test must fail.
+file src/backward.zig
+
+== one finding for a loop with several ranges
+-        if (range.loop.toOptional() == reported) continue;
++        if (false and range.loop.toOptional() == reported) continue;
+
+== a range from 0
+-        if (start == 0) return null;
++        if (false and start == 0) return null;
+
+== a loop run at comptime
+-        if (full.inline_token != null or atComptime(t, node)) return null;
++        if (full.inline_token != null or (false and atComptime(t, node))) return null;
+
+== a loop unrolled
+-        if (full.inline_token != null or atComptime(t, node)) return null;
++        if ((false and full.inline_token != null) or atComptime(t, node)) return null;
+
+== a command's own name, the first of its arguments
+-        if (!is_command) if (try f.reaches(range.loop, range.slice, 0, 0)) |short| return short;
++        if (!is_command or true) if (try f.reaches(range.loop, range.slice, 0, 0)) |short| return short;
+
+== a function that makes a type
+-        if (types.returned(tree, function)) |of| if (syntax.isName(tree, of, "type")) return null;
++        if (types.returned(tree, function)) |of| if (false and syntax.isName(tree, of, "type")) return null;
+
+== calls followed no further than eight
+-        if (depth > deepest or asked.value_ptr.* == most_asked) return null;
++        if (asked.value_ptr.* == most_asked) return null;
+
+== more loops in one function than are asked about
+-        if (depth > deepest or asked.value_ptr.* == most_asked) return null;
++        if (depth > deepest) return null;
+
+== what is before the loop
+-        if (!try supposed.isPossible()) return null;
++        if (false and !try supposed.isPossible()) return null;
+
+== a function that the file calls, by those calls
+-            .long => null,
++            .long => if (calls.isPublic(f.t, function)) .{ .len = len, .call = .none } else null,
+
+== a function that is not pub, and not called
+-            .uncalled => if (calls.isPublic(f.t, function)) .{ .len = len, .call = .none } else null,
++            .uncalled => .{ .len = len, .call = .none },
+
+== more calls of a function than are looked at
+-        if (made.len > most_calls) return .long;
++        if (false and made.len > most_calls) return .long;
+
+== a call in the function itself says nothing
+-            if (f.t.isIn(call.node, handed.function)) continue;
++            if (false and f.t.isIn(call.node, handed.function)) continue;
+
+== a slice, not an array
+-        if (!isSlice(t, s.slice) or !isOutside(t, s.slice, 0)) return null;
++        if (!isOutside(t, s.slice, 0)) return null;
+
+== a slice from outside the function
+-        if (!isSlice(t, s.slice) or !isOutside(t, s.slice, 0)) return null;
++        if (!isSlice(t, s.slice)) return null;
+
+== more names than are looked for
+-            if (i == most_names) return false;
++            if (false and i == most_names) return false;
+
+== more to read than is read
+-        return s.left > 0;
++        return true;
+
+== an index past that length
+-                if (try s.isCutShort(place, false)) return true;
++                if (false and try s.isCutShort(place, false)) return true;
+
+== what holds the slice, which may be changed
+-            } else if (s.isHolder(place)) return true,
++            } else if (false and s.isHolder(place)) return true,
+
+== a method of what holds the slice
+-        return syntax.covers(tree, tree.nodeData(place).node_and_token[0], s.slice);
++        return false;
+
+== an index into what is made from the slice
+-            .made => if (try s.isCutShort(place, true)) return true,
++            .made => if (false and try s.isCutShort(place, true)) return true,
+
+== an index whose value is not shown
+-                break :needed (s.value(index, 0) orelse std.math.maxInt(u64)) +| 1;
++                break :needed (s.value(index, 0) orelse 0) +| 1 -| 1;
+
+== a slice whose end is not shown
+-                break :needed s.value(full.ast.end.unwrap() orelse full.ast.start, 0) orelse std.math.maxInt(u64);
++                break :needed s.value(full.ast.end.unwrap() orelse full.ast.start, 0) orelse 0;
+
+== arithmetic or a range that stops the program
+-            .sub, .div, .mod, .for_range => return if (s.isStopped(parent) and try s.isRun(parent)) .otherwise else .so_far,
++            .sub, .div, .mod, .for_range => return .so_far,
+
+== the slice's address given to what may set it
+-            .address_of => return if (s.isSame(child)) .otherwise else .so_far,
++            .address_of => return if (s.isSame(child) and false) .otherwise else .so_far,
+
+== an error of what is asked, that leaves
+-            .@"try", .@"catch", .@"orelse" => return if (asking.* and s.isLeftBy(parent, child)) .otherwise else .so_far,
++            .@"try", .@"catch", .@"orelse" => return if (false and s.isLeftBy(parent, child)) .otherwise else .so_far,
+
+== a test that leaves
+-        if (try s.isLeftFor(node, child)) return .otherwise;
++        if (false and try s.isLeftFor(node, child)) return .otherwise;
+
+== what the slice decided, asked later
+-        for (changes) |change| try s.lookForStored(change, .told);
++        for (changes) |change| if (false) try s.lookForStored(change, .told);
+
+== a branch that leaves
+-                if (s.leaves(full.ast.then_expr) and !try s.isAllowed(condition, false)) return true;
++                if (false and !try s.isAllowed(condition, false)) return true;
+
+== an else that leaves
+-                return s.leaves(full.ast.else_expr.unwrap() orelse return false) and !try s.isAllowed(condition, true);
++                return false and !try s.isAllowed(condition, true);
+
+== a while that leaves
+-            .while_simple, .while_cont, .@"while" => return s.leaves(tree.fullWhile(node).?.ast.then_expr) and !try s.isAllowed(condition, false),
++            .while_simple, .while_cont, .@"while" => return false,
+
+== a switch on the length with a case that leaves
+-                for (tree.fullSwitch(node).?.ast.cases) |case| if (s.leaves(tree.fullSwitchCase(case).?.ast.target_expr)) return true;
++                for (tree.fullSwitch(node).?.ast.cases) |case| if (false and s.leaves(tree.fullSwitchCase(case).?.ast.target_expr)) return true;
+
+== an assert of the length
+-            return if (try s.isAllowed(child, true)) .nothing else .otherwise;
++            return if (true or try s.isAllowed(child, true)) .nothing else .otherwise;
+
+== the greatest of the slice, which is of some
+-        if (s.len == 0 and stopsOnNone(name)) return if (try s.isRun(node)) .otherwise else .nothing;
++        if (false and stopsOnNone(name)) return if (try s.isRun(node)) .otherwise else .nothing;
+
+== what a call of it gives, asked of
+-        asking.* = !takesAnyLength(name);
++        asking.* = false;
+
+== a var, which may be cut short since
+-        const is_same = tree.tokenTag(decl.ast.mut_token) == .keyword_const and s.isAsLong(init);
++        const is_same = s.isAsLong(init);
+
+== another slice stored where it is
+-            if (child == target) return if (syntax.covers(tree, target, s.slice)) .otherwise else .nothing;
++            if (child == target) return .nothing;
+
+== a var it is stored to
+-        try s.lookForStored(node, .made);
++        if (false) try s.lookForStored(node, .made);
+
+== a var that several values are stored to
+-                } else if (wrap.rootName(tree, variable)) |root| try s.look(root, from, is);
++                } else if (wrap.rootName(tree, variable)) |root| if (false) try s.look(root, from, is);
+
+== the loop after an and
+-            .bool_and => return !try s.isAllowed(child, true),
++            .bool_and => return false and !try s.isAllowed(child, true),
+
+== the loop after an or
+-            .bool_or => return !try s.isAllowed(child, false),
++            .bool_or => return false and !try s.isAllowed(child, false),
+
+== the loop in an if
+-            .if_simple, .@"if" => return goesBy(tree, parent, child) and !try s.isAllowed(child, s.t.isIn(s.at, tree.fullIf(parent).?.ast.then_expr)),
++            .if_simple, .@"if" => return false and !try s.isAllowed(child, s.t.isIn(s.at, tree.fullIf(parent).?.ast.then_expr)),
+
+== the loop in an if's else
+-            .if_simple, .@"if" => return goesBy(tree, parent, child) and !try s.isAllowed(child, s.t.isIn(s.at, tree.fullIf(parent).?.ast.then_expr)),
++            .if_simple, .@"if" => return goesBy(tree, parent, child) and !try s.isAllowed(child, true),
+
+== the loop in a while
+-                return goesBy(tree, parent, child) and !try s.isAllowed(child, !is_after);
++                return false and !try s.isAllowed(child, !is_after);
+
+== the loop in a for
+-            .for_simple, .@"for" => return (s.turns(child) orelse 0) == 0,
++            .for_simple, .@"for" => return false and (s.turns(child) orelse 0) == 0,
+
+== the loop in a switch on the length
+-            .@"switch", .switch_comma => return goesBy(tree, parent, child),
++            .@"switch", .switch_comma => return false and goesBy(tree, parent, child),
+
+== the loop where what is asked failed
+-            .@"catch", .@"orelse" => return asking,
++            .@"catch", .@"orelse" => return false and asking,
+
+== a break or a continue of what the loop is in
+-            .@"break", .@"continue" => return s.t.isIn(s.at, jumpTarget(tree, s.t.parents, last) orelse return true),
++            .@"break", .@"continue" => return false and s.t.isIn(s.at, jumpTarget(tree, s.t.parents, last) orelse return true),
+
+== an if that leaves both ways
+-                return s.leaves(full.ast.then_expr) and s.leaves(full.ast.else_expr.unwrap() orelse return false);
++                return false and s.leaves(full.ast.else_expr.unwrap() orelse return false);
+
+== a switch whose every case leaves
+-                return cases.len > 0;
++                return false;
+
+== a condition that asks and is not read
+-        return if (s.isTold(n)) .unclear else .either;
++        return if (false and s.isTold(n)) .unclear else .either;
+
+== a comparison that is not read
+-        return if (s.isTold(lhs) or s.isTold(rhs)) .unclear else .either;
++        return if (false and s.isTold(rhs)) .unclear else .either;
+
+== the length of a field, which its type may know
+-        if (t.tree.nodeTag(slice) != .identifier or t.tree.nodeTag(source) == .field_access or !isOutside(t, slice, 0)) return false;
++        if (t.tree.nodeTag(slice) != .identifier or (false and t.tree.nodeTag(source) == .field_access) or !isOutside(t, slice, 0)) return false;
+
+== the length of what the function made
+-        if (t.tree.nodeTag(slice) != .identifier or t.tree.nodeTag(source) == .field_access or !isOutside(t, slice, 0)) return false;
++        if (t.tree.nodeTag(slice) != .identifier or t.tree.nodeTag(source) == .field_access) return false;
+
+== the length taken from by a number that is not shown
+-        return (b orelse std.math.maxInt(u64)) > s.value(lhs, 0) orelse return false;
++        return (b orelse 0) > s.value(lhs, 0) orelse return false;
+
+== the length divided by
+-        if (tree.nodeTag(node) != .sub) return b == 0;
++        if (tree.nodeTag(node) != .sub) return false;
+
+== a slice from a place on, which is not all of it
+-            if (tree.nodeTag(n) == .slice_open and ints.constant(t, other, 0) != 0) return null;
++            if (false and ints.constant(t, other, 0) != 0) return null;
+
+file src/calls.zig
+
+== a call in a test says nothing of the rest
+-            if (c.t.inTest(node)) continue;
++            if (false and c.t.inTest(node)) continue;
+
+== nor one in what only tests call
+-            if (!used.contains(m.by)) continue;
++            if (false and !used.contains(m.by)) continue;
+
+== a type or a function around it that is not pub
+-        if (marker == null) return false;
++        if (marker == null and node == function) return false;
