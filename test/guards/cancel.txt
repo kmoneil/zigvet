@@ -71,8 +71,8 @@ file src/cancel.zig
 +            const instead = returnedFor(tree, handler, taken.capture, returned.contains(node) or true) orelse continue;
 
 == a handler that names error.Canceled or calls recancel
--            if (namesCanceled(tree, handler)) continue;
-+            if (false and namesCanceled(tree, handler)) continue;
+-            if (namesCanceled(r.types, handler)) continue;
++            if (false and namesCanceled(r.types, handler)) continue;
 
 == a return of an error written out, not of a value or the error caught
 -            if (tree.nodeTag(instead) == .error_value) {
@@ -252,8 +252,8 @@ file src/cancel.zig
 +                if (true) try r.left(node, leaves, try at.hint(r.arena));
 
 == a helper only one whose body calls recancel (#313)
--                if (callsRecancel(tree, tree.nodeData(fn_decl).node_and_node[1])) return true;
-+                if (true or callsRecancel(tree, tree.nodeData(fn_decl).node_and_node[1])) return true;
+-                if (r.types.mentions(tree.nodeData(fn_decl).node_and_node[1], "recancel")) return true;
++                if (true or r.types.mentions(tree.nodeData(fn_decl).node_and_node[1], "recancel")) return true;
 
 == a task is looked up by its path (#482)
 -        if (r.types.callee(node)) |found| return found[0];

@@ -367,7 +367,7 @@ const Rule = struct {
             // `concurrent` fails only for want of a thread.
             if (!wait and std.mem.eql(u8, name, "concurrent")) continue;
             const instead = returnedFor(tree, handler, taken.capture, returned.contains(node)) orelse continue;
-            if (namesCanceled(tree, handler)) continue;
+            if (namesCanceled(r.types, handler)) continue;
             if (try r.rearmsThrough(handler)) continue;
             if (try r.passesUp(taken, instead)) continue;
             if (try r.cannotCancel(callee)) continue;
@@ -390,7 +390,7 @@ const Rule = struct {
         if (tree.fullCall(&buffer, node)) |call| {
             if (r.types.callee(call.ast.fn_expr)) |found| {
                 const fn_decl, _ = found;
-                if (callsRecancel(tree, tree.nodeData(fn_decl).node_and_node[1])) return true;
+                if (r.types.mentions(tree.nodeData(fn_decl).node_and_node[1], "recancel")) return true;
             }
         }
         var nodes: std.ArrayList(Node.Index) = .empty;
@@ -1262,12 +1262,8 @@ fn brokenLoop(t: Types, node: Node.Index) ?Node.Index {
 
 /// Whether `handler` names error.Canceled or calls `recancel`: it has
 /// thought of the cancel, whatever it then does.
-fn namesCanceled(tree: *const Ast, handler: Node.Index) bool {
-    for (tree.firstToken(handler)..tree.lastToken(handler) + 1) |token| {
-        const text = tree.tokenSlice(@intCast(token));
-        if (std.mem.eql(u8, text, "Canceled") or std.mem.eql(u8, text, "recancel")) return true;
-    }
-    return false;
+fn namesCanceled(t: Types, handler: Node.Index) bool {
+    return t.mentions(handler, "Canceled") or t.mentions(handler, "recancel");
 }
 
 /// Whether `node` holds the name `recancel`: `io.recancel()`.
