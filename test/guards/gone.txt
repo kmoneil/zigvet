@@ -50,3 +50,15 @@ file src/gone.zig
 == a store to all of it reads nothing (#490)
 -    if (readsThrough(tree, node, place) and !(syntax.covers(tree, node, place) and t.isStoredTo(node))) return .{ .at = tree.firstToken(node), .node = node, .read = true };
 +    if (readsThrough(tree, node, place)) return .{ .at = tree.firstToken(node), .node = node, .read = true };
+
+== what holds the place made again in a statement that does not name the place (#530)
+-        if (!first.read or r.holderMade(rest[0], first.at, release.place)) return;
++        if (!first.read) return;
+
+== a store to what holds the place, whose value is read first (#530)
+-            if (tree.nodeTag(node) != .address_of and tree.lastToken(node) >= read) continue;
++            if (false and tree.nodeTag(node) != .address_of and tree.lastToken(node) >= read) continue;
+
+== a store to what holds the place, in a defer or a function there (#530)
+-            if (ends(r.types, node, place) and runsHere(r.types, node, first)) return true;
++            if (ends(r.types, node, place)) return true;
