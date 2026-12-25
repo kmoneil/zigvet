@@ -148,7 +148,7 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         try calls.append(arena, node);
     }
     if (calls.items.len == 0) return;
-    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .types = t, .ahead = .{ .arena = arena, .t = t } };
+    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .types = t, .ahead = .{ .arena = arena, .t = t }, .itself = .{ .arena = arena, .t = t } };
     for (calls.items) |node| {
         const operand = operandOf(tree, node).?;
         var buffer: [1]Node.Index = undefined;
@@ -458,6 +458,93 @@ const Path = []const []const u8;
 const Taken = struct {
     param: usize,
     path: Path,
+    /// Whether that is freed itself, its memory, and not only what it
+    /// holds: `Itself`.
+    itself: bool,
+};
+
+/// Which releases free what they are given itself, its memory, and not
+/// only what it holds: `gpa.destroy(p)` does, and `p.deinit()` where the
+/// file's own `deinit` ends in one (`gpa.destroy(self)`). A struct set up
+/// in place is freed in two: what it holds by the `errdefer m.deinit()` of
+/// its `init`, and its memory by the caller that made it (#538).
+const Itself = struct {
+    arena: Allocator,
+    t: Types,
+    /// By the name of a function's parameter, whether the function frees
+    /// that one itself. Each is read once.
+    known: std.AutoHashMapUnmanaged(Ast.TokenIndex, bool) = .empty,
+
+    /// How many functions deep the call that frees it is looked for.
+    const deepest = 8;
+
+    /// Whether the release `call` frees `operand`, which it is called on
+    /// or handed, itself. One of another file is taken to free only what
+    /// it holds when called on it, as std's `deinit`s do, and when handed
+    /// it to do as its name says.
+    fn by(i: *Itself, call: Node.Index, operand: Node.Index, depth: u8) Allocator.Error!bool {
+        const tree = i.t.tree;
+        // `gpa.free(p.*)` frees what `p` points at.
+        if (tree.nodeTag(operand) == .deref) return false;
+        var buffer: [1]Node.Index = undefined;
+        const full = tree.fullCall(&buffer, call).?;
+        const at = std.mem.findScalar(Node.Index, full.ast.params, operand);
+        if (at != null) if (refill.releaseCall(i.t, call)) |found| if (found[1] == operand) return true;
+        const function, const receiver = i.t.callee(full.ast.fn_expr) orelse return depth == 0 and at != null and freesByName(tree, full.ast.fn_expr);
+        return i.frees(function, if (at) |index| index + receiver else 0, depth);
+    }
+
+    /// Whether `function` frees its parameter at `index` itself, by a call
+    /// on it or one handed it.
+    fn frees(i: *Itself, function: Node.Index, index: usize, depth: u8) Allocator.Error!bool {
+        const tree = i.t.tree;
+        if (depth == deepest) return false;
+        const token = paramToken(tree, function, index) orelse return false;
+        const known = try i.known.getOrPut(i.arena, token);
+        if (known.found_existing) return known.value_ptr.*;
+        // Until it is read: one that calls itself frees nothing by that.
+        known.value_ptr.* = false;
+        const name = tree.tokenSlice(token);
+        var block: [2]Node.Index = undefined;
+        const statements = tree.blockStatements(&block, tree.nodeData(function).node_and_node[1]) orelse return false;
+        var nodes = i.t.naming(statements, name, .and_defers);
+        while (nodes.next()) |node| {
+            if (!try i.by(node, givenTo(tree, node, name) orelse continue, depth + 1)) continue;
+            try i.known.put(i.arena, token, true);
+            return true;
+        }
+        return false;
+    }
+
+    /// The name of `function`'s parameter at `index`.
+    fn paramToken(tree: *const Ast, function: Node.Index, index: usize) ?Ast.TokenIndex {
+        var buffer: [1]Node.Index = undefined;
+        var params = tree.fullFnProto(&buffer, tree.nodeData(function).node_and_node[0]).?.iterate(tree);
+        for (0..index) |_| _ = params.next() orelse return null;
+        return (params.next() orelse return null).name_token;
+    }
+
+    /// Where the call `node` is given `name`: as an argument, or as what
+    /// it is called on.
+    fn givenTo(tree: *const Ast, node: Node.Index, name: []const u8) ?Node.Index {
+        var buffer: [1]Node.Index = undefined;
+        const call = tree.fullCall(&buffer, node) orelse return null;
+        for (call.ast.params) |param| if (syntax.isName(tree, param, name)) return param;
+        if (tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
+        const on = tree.nodeData(call.ast.fn_expr).node_and_token[0];
+        return if (syntax.isName(tree, on, name)) on else null;
+    }
+
+    /// Whether the name of a release says it frees what it is handed: a
+    /// `free`, a `destroy` or a `release` of some kind, and not a `deinit`
+    /// or a `close`.
+    fn freesByName(tree: *const Ast, fn_expr: Node.Index) bool {
+        const name = syntax.lastName(tree, fn_expr) orelse return false;
+        for ([_][]const u8{ "free", "destroy", "release" }) |word| {
+            if (std.ascii.findIgnoreCase(name, word) != null) return true;
+        }
+        return false;
+    }
 };
 
 const Rule = struct {
@@ -466,6 +553,7 @@ const Rule = struct {
     findings: *std.ArrayList(Finding),
     types: Types,
     ahead: twice.Ahead,
+    itself: Itself,
     /// What each function frees when it fails, found once per function.
     taken: std.AutoHashMapUnmanaged(Node.Index, []const Taken) = .empty,
 
@@ -483,7 +571,7 @@ const Rule = struct {
                 full.ast.params[taken.param - receiver]
             else
                 continue;
-            const name = r.carried(node, argument, taken.path, 0) orelse continue;
+            const name = r.carried(node, argument, taken.path, taken.itself, 0) orelse continue;
             const function = types.fnName(tree, fn_decl);
             return r.findings.append(r.arena, .{
                 .offset = tree.tokenStart(tree.firstToken(operand)),
@@ -503,7 +591,9 @@ const Rule = struct {
     /// (`.{ .state = .{ .items = items } }`). For a field: that field of an
     /// initializer. Through a local made from either, too, that nothing
     /// assigns to before `node` (`const img: Image = .{ .pixels = pixels };`).
-    fn carried(r: *Rule, node: Node.Index, argument: Node.Index, path: Path, depth: u8) ?[]const u8 {
+    /// `itself` is whether what is at `path` is freed itself, or only what
+    /// it holds, which is what an initializer sets or `&` points at.
+    fn carried(r: *Rule, node: Node.Index, argument: Node.Index, path: Path, itself: bool, depth: u8) ?[]const u8 {
         const tree = r.tree;
         if (depth > 8) return null;
         switch (tree.nodeTag(argument)) {
@@ -511,24 +601,24 @@ const Rule = struct {
                 const name = tree.tokenSlice(tree.nodeMainToken(argument));
                 // Freed whole by the caller, a field of it by the callee:
                 // `destroy(frame)` does not free what `frame.list` holds.
-                if (r.freedOnError(node, name)) return if (path.len == 0) name else null;
+                if (r.freedOnError(node, name, itself or path.len > 0)) return if (path.len == 0) name else null;
                 const init = r.localMade(node, argument) orelse return null;
-                return r.carried(node, init, path, depth + 1);
+                return r.carried(node, init, path, itself, depth + 1);
             },
-            .address_of => return r.carried(node, tree.nodeData(argument).node, path, depth + 1),
-            .grouped_expression => return r.carried(node, tree.nodeData(argument).node_and_token[0], path, depth + 1),
+            .address_of => return r.carried(node, tree.nodeData(argument).node, path, itself or path.len == 0, depth + 1),
+            .grouped_expression => return r.carried(node, tree.nodeData(argument).node_and_token[0], path, itself, depth + 1),
             else => {},
         }
         var buffer: [2]Node.Index = undefined;
         const init = tree.fullStructInit(&buffer, argument) orelse return null;
         for (init.ast.fields) |field| {
             if (path.len == 0) {
-                if (r.carried(node, field, path, depth + 1)) |name| return name;
+                if (r.carried(node, field, path, true, depth + 1)) |name| return name;
                 continue;
             }
             // `.pixels = value`: the field's name is two tokens before it.
             if (!std.mem.eql(u8, tree.tokenSlice(tree.firstToken(field) - 2), path[0])) continue;
-            return r.carried(node, field, path[1..], depth + 1);
+            return r.carried(node, field, path[1..], itself, depth + 1);
         }
         return null;
     }
@@ -604,9 +694,9 @@ const Rule = struct {
             var buffer: [2]Node.Index = undefined;
             const statements = tree.blockStatements(&buffer, deferred) orelse (&deferred)[0..1];
             for (statements) |statement| {
-                _, const operand = refill.releaseCall(r.types, statement) orelse continue;
+                const release, const operand = refill.releaseCall(r.types, statement) orelse continue;
                 if (!isHeld(tree, operand, &.{name}) or !r.failsAfter(node)) continue;
-                try found.append(r.arena, .{ .param = index, .path = try fieldsTo(r.arena, tree, operand) });
+                try found.append(r.arena, .{ .param = index, .path = try fieldsTo(r.arena, tree, operand), .itself = try r.itself.by(release, operand, 0) });
             }
         }
         var held: std.ArrayList([]const u8) = .empty;
@@ -623,7 +713,7 @@ const Rule = struct {
             try handed.appendSlice(r.arena, release.ast.params);
             if (tree.nodeTag(release.ast.fn_expr) == .field_access) try handed.append(r.arena, tree.nodeData(release.ast.fn_expr).node_and_token[0]);
             if (try r.ahead.failsAfter(node, body, handed.items) == null) continue;
-            try found.append(r.arena, .{ .param = index, .path = try fieldsTo(r.arena, tree, released) });
+            try found.append(r.arena, .{ .param = index, .path = try fieldsTo(r.arena, tree, released), .itself = try r.itself.by(node, released, 0) });
         }
     }
 
@@ -648,8 +738,9 @@ const Rule = struct {
     }
 
     /// Whether an `errdefer` that frees `name` is declared before `node`
-    /// in a block around it, in the same function.
-    fn freedOnError(r: *Rule, node: Node.Index, name: []const u8) bool {
+    /// in a block around it, in the same function: `itself` or what it
+    /// holds, or else only what it holds.
+    fn freedOnError(r: *Rule, node: Node.Index, name: []const u8, itself: bool) bool {
         const tree = r.tree;
         var child = node;
         var up = r.types.parents[@backingInt(node)].unwrap();
@@ -662,7 +753,7 @@ const Rule = struct {
             const statements = tree.blockStatements(&buffer, parent) orelse continue;
             var naming = r.types.mentioning(statements[0 .. std.mem.findScalar(Node.Index, statements, child) orelse 0], name);
             while (naming.next()) |at| {
-                if (tree.nodeTag(statements[at]) == .@"errdefer" and frees(r.types, tree.nodeData(statements[at]).node, name)) return true;
+                if (tree.nodeTag(statements[at]) == .@"errdefer" and frees(r.types, tree.nodeData(statements[at]).node, name, itself)) return true;
             }
         }
         return false;
@@ -671,15 +762,16 @@ const Rule = struct {
 
 /// Whether `deferred`, what an `errdefer` runs, frees `name`: a release
 /// of it (`x.free(name)`, `name.deinit(...)`, `name.free(gpa)`) alone or
-/// as one statement of a block.
-fn frees(t: Types, deferred: Node.Index, name: []const u8) bool {
+/// as one statement of a block. Unless `itself`, only one called on it,
+/// which frees what it holds.
+fn frees(t: Types, deferred: Node.Index, name: []const u8, itself: bool) bool {
     const tree = t.tree;
     var buffer: [2]Node.Index = undefined;
     const statements = tree.blockStatements(&buffer, deferred) orelse (&deferred)[0..1];
     for (statements) |statement| {
-        _, const operand = refill.releaseCall(t, statement) orelse continue;
-        if (tree.nodeTag(operand) != .identifier) continue;
-        if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(operand)), name)) return true;
+        const release, const operand = refill.releaseCall(t, statement) orelse continue;
+        if (!syntax.isName(tree, operand, name)) continue;
+        if (itself or refill.deinits(tree, release, operand)) return true;
     }
     return false;
 }
@@ -916,4 +1008,83 @@ test "not reported: a receiver made by create of a type the file does not declar
         \\fn a(gpa: Allocator) !*Other { const w = try gpa.create(Other); var p: Parser = .{ .gpa = gpa, .buf = try gpa.alloc(u8, 16) }; errdefer p.deinit(); try w.finish(&p); return w; }
         \\fn b(gpa: Allocator, pool: *Pool) !*W { const w = try pool.create(gpa); var p: Parser = .{ .gpa = gpa, .buf = try gpa.alloc(u8, 16) }; errdefer p.deinit(); try w.finish(&p); return w; }
     , "");
+}
+
+test "not reported: a callee that frees what the value holds, and a caller that frees the value (#538)" {
+    try expectOwners(
+        \\const M = struct {
+        \\    gpa: Allocator,
+        \\    buf: []u8,
+        \\    fn init(m: *M) !void { errdefer m.deinit(); m.buf = try m.gpa.alloc(u8, 4); }
+        \\    fn deinit(m: *M) void { m.gpa.free(m.buf); emptied(m); }
+        \\    fn open(m: *M, gpa: Allocator) !void { errdefer m.free(gpa); try more(); }
+        \\    fn free(m: *M, gpa: Allocator) void { gpa.free(m.buf); }
+        \\    fn load(m: *M, gpa: Allocator) !void { more() catch |err| { closeAll(gpa, m); return err; }; }
+        \\    fn again(m: *M) !void { more() catch |err| { other.closeNode(pool, m); return err; }; defer m.deinit(); try more(); }
+        \\};
+        \\fn emptied(m: *M) void { other.freeNodes(m); }
+        \\fn closeAll(gpa: Allocator, m: *M) void { gpa.free(m.buf); }
+        \\fn start(o: *Other) !void { errdefer o.deinit(); try more(); }
+        \\fn fill(p: *[]u8, gpa: Allocator) !void { p.* = try gpa.alloc(u8, 4); errdefer gpa.free(p.*); try more(); }
+        \\fn turn(h: *Holder) !void { errdefer h.m.deinit(); try more(); }
+        \\fn a(gpa: Allocator) !*M { const m = try gpa.create(M); errdefer gpa.destroy(m); try m.init(); return m; }
+        \\fn b(gpa: Allocator) !*M { const m = try gpa.create(M); errdefer gpa.destroy(m); try m.open(gpa); return m; }
+        \\fn c(gpa: Allocator) !*M { const m = try gpa.create(M); errdefer gpa.destroy(m); try m.load(gpa); return m; }
+        \\fn d(gpa: Allocator) !*M { const m = try gpa.create(M); errdefer gpa.destroy(m); try m.again(); return m; }
+        \\fn e(gpa: Allocator) !*Other { const o = try gpa.create(Other); errdefer gpa.destroy(o); try start(o); return o; }
+        \\fn f(gpa: Allocator) !*[]u8 { const p = try gpa.create([]u8); errdefer gpa.destroy(p); try fill(p, gpa); return p; }
+        \\fn g(gpa: Allocator) !*M { const m = try gpa.create(M); errdefer gpa.destroy(m); var h: Holder = .{ .m = m }; try turn(&h); return m; }
+    , "");
+}
+
+test "a callee whose deinit frees the value itself, or frees what the caller frees of it (#538)" {
+    try expectOwners(
+        \\const M = struct {
+        \\    gpa: Allocator,
+        \\    buf: []u8,
+        \\    fn init(m: *M) !void { errdefer m.deinit(); m.buf = try m.gpa.alloc(u8, 4); }
+        \\    fn deinit(m: *M) void { m.gpa.free(m.buf); m.gpa.destroy(m); }
+        \\};
+        \\const N = struct {
+        \\    gpa: Allocator,
+        \\    fn init(n: *N) !void { errdefer n.deinit(); try more(); }
+        \\    fn deinit(n: *N) void { n.drop(); }
+        \\    fn drop(n: *N) void { const gpa = n.gpa; defer gpa.destroy(n); n.deinit(); }
+        \\};
+        \\const K = struct {
+        \\    buf: []u8,
+        \\    fn init(k: *K, gpa: Allocator) !void { errdefer k.deinit(gpa); k.buf = try gpa.alloc(u8, 4); }
+        \\    fn deinit(k: *K, gpa: Allocator) void { gpa.free(k.buf); }
+        \\    fn take(k: *K, gpa: Allocator) !void { errdefer gpa.destroy(k); try more(); }
+        \\    fn hand(k: *K) !void { more() catch |err| { other.releaseNode(pool, k); return err; }; }
+        \\};
+        \\fn fill(p: *[]u8, gpa: Allocator) !void { errdefer gpa.free(p.*); try more(); }
+        \\fn a(gpa: Allocator) !*M { const m = try gpa.create(M); errdefer gpa.destroy(m); try m.init(); return m; }
+        \\fn b(gpa: Allocator) !*N { const n = try gpa.create(N); errdefer gpa.destroy(n); try n.init(); return n; }
+        \\fn c(gpa: Allocator) !*K { const k = try gpa.create(K); errdefer { k.deinit(gpa); gpa.destroy(k); } try k.init(gpa); return k; }
+        \\fn d(gpa: Allocator, k: *K) !void { errdefer k.deinit(gpa); try k.take(gpa); }
+        \\fn e(gpa: Allocator) !*K { const k = try gpa.create(K); errdefer gpa.destroy(k); try k.hand(); return k; }
+        \\fn f(gpa: Allocator) ![]u8 { var bytes = try gpa.alloc(u8, 4); errdefer gpa.free(bytes); try fill(&bytes, gpa); return bytes; }
+    ,
+        \\21:86 m.init m
+        \\22:86 n.init n
+        \\23:105 k.init k
+        \\24:65 k.take k
+        \\25:86 k.hand k
+        \\26:94 fill bytes
+        \\
+    );
+}
+
+test "functions that release a value through each other, however many (#538)" {
+    const gpa = std.testing.allocator;
+    var source: std.Io.Writer.Allocating = .init(gpa);
+    defer source.deinit();
+    const w = &source.writer;
+    try w.writeAll("const M = struct {\n fn init(m: *M) !void { errdefer m.deinit(); try more(); }\n fn deinit(m: *M) void { m.free0(); m.deinit(); }\n");
+    for (0..400) |i| try w.print(" fn free{d}(m: *M) void {{ m.free{d}(); m.free{d}(); }}\n", .{ i, (i + 1) % 400, i / 2 });
+    try w.writeAll("};\nfn a(gpa: Allocator) !*M { const m = try gpa.create(M); errdefer gpa.destroy(m); try m.init(); return m; }\n");
+    const text = try source.toOwnedSliceSentinel(0);
+    defer gpa.free(text);
+    try expectOwners(text, "");
 }

@@ -4,8 +4,32 @@
 file src/owner.zig
 
 == a field the callee frees, of a name the caller frees whole
--                if (r.freedOnError(node, name)) return if (path.len == 0) name else null;
-+                if (r.freedOnError(node, name)) return name;
+-                if (r.freedOnError(node, name, itself or path.len > 0)) return if (path.len == 0) name else null;
++                if (r.freedOnError(node, name, itself or path.len > 0)) return name;
+
+== a caller that frees the value, where the callee frees what it holds
+-        if (itself or refill.deinits(tree, release, operand)) return true;
++        if (itself or true or refill.deinits(tree, release, operand)) return true;
+
+== a deinit of the file, whose body does not free what it is called on
+-        return i.frees(function, if (at) |index| index + receiver else 0, depth);
++        return true or try i.frees(function, if (at) |index| index + receiver else 0, depth);
+
+== a deinit of another file, called on the value
+-        const function, const receiver = i.t.callee(full.ast.fn_expr) orelse return depth == 0 and at != null and freesByName(tree, full.ast.fn_expr);
++        const function, const receiver = i.t.callee(full.ast.fn_expr) orelse return depth == 0 and (at == null or freesByName(tree, full.ast.fn_expr));
+
+== a release of another file, whose name does not say it frees the value
+-        const function, const receiver = i.t.callee(full.ast.fn_expr) orelse return depth == 0 and at != null and freesByName(tree, full.ast.fn_expr);
++        const function, const receiver = i.t.callee(full.ast.fn_expr) orelse return depth == 0 and at != null;
+
+== a call of another file in the body of a deinit
+-        const function, const receiver = i.t.callee(full.ast.fn_expr) orelse return depth == 0 and at != null and freesByName(tree, full.ast.fn_expr);
++        const function, const receiver = i.t.callee(full.ast.fn_expr) orelse return at != null and freesByName(tree, full.ast.fn_expr);
+
+== what a pointer points at, freed through it
+-        if (tree.nodeTag(operand) == .deref) return false;
++        if (false and tree.nodeTag(operand) == .deref) return false;
 
 == the field the callee frees is the one the initializer sets
 -            if (!std.mem.eql(u8, tree.tokenSlice(tree.firstToken(field) - 2), path[0])) continue;

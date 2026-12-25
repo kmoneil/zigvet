@@ -91,6 +91,16 @@ fn decode(gpa: Allocator, n: usize) !Image {
 }
 ```
 
+What a release frees counts as well as what it is given: `gpa.destroy(m)`
+frees `m` itself, its memory, and `m.deinit()` what `m` holds. A struct set
+up in place is freed in two, each once: what it took by the
+`errdefer m.deinit()` of its `init`, and the struct by the
+`errdefer gpa.destroy(m)` of the caller that made it
+([#538](https://github.com/kmoneil/zigvet/issues/538)). It is freed twice
+when that `deinit` frees its receiver as well, with `gpa.destroy(m)` in its
+body or a call that ends in one, or when the caller's errdefer deinits `m`
+too.
+
 The function is found by name, through its type (`Store.keep(s, b)`), or
 as a method of a binding whose type the file declares, in an annotation, in
 its initializer (`self.keep(b)`, `const img = Image{ ... };`), or in the
@@ -103,7 +113,10 @@ Not reported: a call whose error is handled rather than handed on, which
 only the caller can judge; an `errdefer` declared after the call; an
 argument that neither is a name nor carries one; a field the callee frees
 of a name the caller's errdefer frees whole (`gpa.destroy(frame)` against
-`frame.list.deinit()`), which is not what the caller frees; a method's
+`frame.list.deinit()`), which is not what the caller frees; a callee that
+frees what the value holds (`m.deinit()`, or `gpa.free(p.*)` for what `p`
+points at) against a caller that frees the value, where the `deinit` does
+not free its receiver or is declared in another file; a method's
 receiver, or the first of several arguments, for a call recognized only by
 its name (`releasePages(pool, pages)` releases into `pool`); a release
 that leaves the value empty (`clearAndFree`), or one followed by an
