@@ -45,8 +45,8 @@ tested: the first trips its rule, and the fix reports nothing.
   made it.
 - freed: a function returns what its own `defer` frees, or resets an
   arena in a loop over its memory.
-- grow: a pointer into a list's items or a map's values, kept across a
-  call that can move them.
+- grow: a pointer into a list's items or a map's values, taken before a
+  call that can move them and used after it.
 - copy: a `std.Io.Writer` or `Reader` interface copied out of the struct
   it belongs to.
 - gone: a value read through after a statement before it in its block
@@ -75,10 +75,9 @@ tested: the first trips its rule, and the fix reports nothing.
   then allocated from through the original.
 - orphan: an allocation made in the arguments of a call that can fail, or
   in an initializer before another, with no name to free it by.
-- cancel: an `Io` call's error dropped in a task's loop, so whoever
-  cancels the task waits for good, or a wait's returned as another error,
-  or any `Io` call's in a function whose error set leaves Canceled out, or
-  a wait's answered with a value (`lock(io) catch return false`).
+- cancel: an `Io` call's `error.Canceled` dropped in a task's loop, which
+  then never ends, returned as another error, left out of an error set, or
+  answered with a value (`lock(io) catch return false`).
 - fit: a number printed into a buffer too small for it, under
   `catch unreachable`.
 - alias: an anonymous initializer assigned to a place its own later
@@ -211,17 +210,22 @@ loop, and reset another each turn.
 
 A pointer into a list's items, or a map's value, kept across a call that
 can move them (`append`, `put`). It works while the list has room, which
-is most test runs, and reads freed memory once it grows. A slice of a
-`std.Io.Reader`'s buffer (`take`, `peek`, `buffered`) kept across a call
-that reads more (`fill`, `takeInt`) is the same: a refill moves the
-buffer's bytes and reads others into their place. So is a method whose
-doc says its slice lives until `deinit` while another grows the list.
+is most test runs, and reads freed memory once it grows. In one statement
+too: the place a value is stored to, and each argument, is worked out
+before the calls after it. A slice of a `std.Io.Reader`'s buffer (`take`,
+`peek`) kept across a call that reads more (`fill`, `takeInt`) is the
+same. So is a method whose doc says its slice lives until `deinit` while
+another grows the list.
 
 ```zig
 fn bump(gpa: Allocator, list: *std.ArrayList(u32), x: u32) !void {
     const first = &list.items[0];
     try list.append(gpa, x);
     first.* += 1;
+}
+
+fn note(gpa: Allocator, list: *std.ArrayList(u32), x: u32) !void {
+    list.items[0] = try code.append(gpa, list, x);
 }
 
 fn isAnih(in: *std.Io.Reader) !bool {
@@ -243,9 +247,9 @@ const Names = struct {
 ```
 
 Keep the index and take the pointer again after the growth, or reserve
-first with `ensureUnusedCapacity` and grow with an `AssumeCapacity` call,
-which cannot move anything. Copy a reader's bytes out before reading on.
-Make a doc say what ends the slice.
+first with `ensureUnusedCapacity` and grow with an `AssumeCapacity` call.
+In one statement, make the call first. Copy a reader's bytes out before
+reading on. Make a doc say what ends the slice.
 
 ```zig
 fn bump(gpa: Allocator, list: *std.ArrayList(u32), x: u32) !void {
@@ -253,22 +257,16 @@ fn bump(gpa: Allocator, list: *std.ArrayList(u32), x: u32) !void {
     list.items[0] += 1;
 }
 
+fn note(gpa: Allocator, list: *std.ArrayList(u32), x: u32) !void {
+    const at = try code.append(gpa, list, x);
+    list.items[0] = at;
+}
+
 fn isAnih(in: *std.Io.Reader) !bool {
     const id = (try in.takeArray(4)).*;
     _ = try in.takeInt(u32, .little);
     return std.mem.eql(u8, &id, "anih");
 }
-
-const Names = struct {
-    bytes: std.ArrayList(u8) = .empty,
-    pub fn add(n: *Names, gpa: Allocator, s: []const u8) !void {
-        try n.bytes.appendSlice(gpa, s);
-    }
-    /// All the names. Valid until the next `add`.
-    pub fn all(n: *const Names) []const u8 {
-        return n.bytes.items;
-    }
-};
 ```
 
 ### copy
