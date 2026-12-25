@@ -1,9 +1,9 @@
 //! The calls a file makes of its own functions, by the function called. A
 //! function that is not `pub` is given what one of these gives it, and
 //! nothing else, so a rule that would ask what a parameter may be reads
-//! them. Those in tests are left out, as a test picks what it gives, and so
-//! are those in a function that only tests call, which gives on what they
-//! picked.
+//! them. Those in tests are left out unless asked for, as a test picks what
+//! it gives, and so are those in a function that only tests call, which
+//! gives on what they picked.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -16,6 +16,9 @@ const Types = types.Types;
 pub const Calls = struct {
     arena: Allocator,
     t: Types,
+    /// Whether the calls in tests, and in what only tests call, are among
+    /// them.
+    tests: bool = false,
     /// Gathered at the first question: what a call calls takes a search,
     /// and most files are never asked.
     found: ?std.AutoHashMapUnmanaged(Node.Index, std.ArrayList(Call)) = null,
@@ -37,14 +40,14 @@ pub const Calls = struct {
             const call = tree.fullCall(&buffer, node) orelse continue;
             const function, const receiver = c.t.callee(call.ast.fn_expr) orelse continue;
             try called.put(c.arena, function, {});
-            if (c.t.inTest(node)) continue;
+            if (!c.tests and c.t.inTest(node)) continue;
             const by: Node.OptionalIndex = if (c.t.enclosingFn(node)) |caller| caller.toOptional() else .none;
             try made.append(c.arena, .{ .by = by, .function = function, .call = .{ .node = node, .receiver = receiver } });
         }
-        const used = try c.usedBy(made.items, &called);
+        const used = if (c.tests) null else try c.usedBy(made.items, &called);
         var all: std.AutoHashMapUnmanaged(Node.Index, std.ArrayList(Call)) = .empty;
         for (made.items) |m| {
-            if (!used.contains(m.by)) continue;
+            if (used) |by| if (!by.contains(m.by)) continue;
             const entry = try all.getOrPutValue(c.arena, m.function, .empty);
             try entry.value_ptr.append(c.arena, m.call);
         }

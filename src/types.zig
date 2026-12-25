@@ -40,7 +40,12 @@ pub const Types = struct {
     /// The line `node` starts on, counted from 1, for a message that
     /// names it.
     pub fn line(t: Types, node: Node.Index) Allocator.Error!usize {
-        return t.lines.?.at(t.tree.source, t.tree.tokenStart(t.tree.firstToken(node)));
+        return t.lineOf(t.tree.firstToken(node));
+    }
+
+    /// The line `token` is on.
+    pub fn lineOf(t: Types, token: Ast.TokenIndex) Allocator.Error!usize {
+        return t.lines.?.at(t.tree.source, t.tree.tokenStart(token));
     }
 
     /// Whether `node` writes the name `name` anywhere, as a use, a
@@ -190,6 +195,7 @@ pub const Types = struct {
         return switch (kind) {
             .variable => memberDecl(t.tree, container, name),
             .function => memberFn(t.tree, container, name),
+            .prototype => memberProto(t.tree, container, name),
             .field => memberField(t.tree, container, name),
         };
     }
@@ -726,6 +732,8 @@ pub const Kind = enum(u8) {
     variable,
     /// A container's function with a body.
     function,
+    /// A container's function with none: `extern fn f() void;`.
+    prototype,
     /// A container's field with a name, which a tuple's has not.
     field,
 
@@ -733,6 +741,7 @@ pub const Kind = enum(u8) {
         return switch (tag) {
             .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => .variable,
             .fn_decl => .function,
+            .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => .prototype,
             .container_field_init, .container_field_align, .container_field => .field,
             else => null,
         };
@@ -830,9 +839,9 @@ const Names = struct {
         if (!in_block and tree.fullContainerDecl(&buffer, scope) == null) return null;
         switch (kind) {
             .variable => return tree.nodeMainToken(node) + 1,
-            .function => {
+            .function, .prototype => {
                 var proto: [1]Node.Index = undefined;
-                return tree.fullFnProto(&proto, tree.nodeData(node).node_and_node[0]).?.name_token;
+                return tree.fullFnProto(&proto, if (kind == .function) tree.nodeData(node).node_and_node[0] else node).?.name_token;
             },
             .field => {
                 const field = tree.fullContainerField(node).?;
@@ -1128,6 +1137,18 @@ pub fn memberFn(tree: *const Ast, container: Node.Index, name: []const u8) ?Node
         const proto = tree.fullFnProto(&proto_buffer, tree.nodeData(member).node_and_node[0]).?;
         const name_token = proto.name_token orelse continue;
         if (std.mem.eql(u8, tree.tokenSlice(name_token), name)) return member;
+    }
+    return null;
+}
+
+/// The function `name` with no body among `container`'s members.
+fn memberProto(tree: *const Ast, container: Node.Index, name: []const u8) ?Node.Index {
+    var buffer: [2]Node.Index = undefined;
+    for (tree.fullContainerDecl(&buffer, container).?.ast.members) |member| {
+        if (tree.nodeTag(member) == .fn_decl) continue;
+        var proto_buffer: [1]Node.Index = undefined;
+        const proto = tree.fullFnProto(&proto_buffer, member) orelse continue;
+        if (std.mem.eql(u8, tree.tokenSlice(proto.name_token orelse continue), name)) return member;
     }
     return null;
 }

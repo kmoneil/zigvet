@@ -23,32 +23,38 @@
 //! S` in each watcher, return at once on 0.17.
 //!
 //! What is reported is `@hasDecl(T, "name")`, the name a string literal,
-//! where `T` is a type the file declares: `@This()`, or a name a container
-//! around the call declares as a struct, union, enum or opaque, or as
-//! another such name (`const Self = @This();`); and that type declares
-//! `name`, a constant, a variable or a function, without `pub`. The report
-//! is on the `@hasDecl`.
+//! and `std.meta.hasFn` and `hasMethod`, which ask it, where `T` is a type
+//! the file declares: `@This()`, a name a container or a block around the
+//! call declares as a struct, union, enum or opaque, or as another such
+//! name (`const Self = @This();`), or the `@TypeOf` a value of one, or of
+//! what a pointer to one points at; and that type declares `name`, a
+//! constant, a variable or a function, without `pub`. The report is on the
+//! `@hasDecl`.
 //!
 //! Where `T` is a parameter of a function around the call (`fn
-//! Sized(comptime S: type) type`, or an `anytype` given a type), what is
-//! reported is a call of that
-//! function in the file (`Sized(Shape)`) whose argument for it is such a
-//! type, naming the `@hasDecl` it makes always false.
+//! Sized(comptime S: type) type`, or an `anytype` given a type), or the
+//! `@TypeOf` an `anytype` one (`fn draw(shape: anytype)`, #545), what is
+//! reported is a call of that function in the file whose argument for it is
+//! such a type (`Sized(Shape)`), or a value of one (`draw(Shape{})`),
+//! naming the `@hasDecl` it makes always false. A caller that gives on a
+//! parameter of its own is followed to its calls. Each type is reported
+//! once for each name asked of it, at the first call found.
 //!
 //! Not reported: a type that does not declare the name at all, which is
-//! what `@hasDecl` is for; a type of another file, or one passed through
-//! `anytype` value (`@hasDecl(@TypeOf(shape), "neoSize")`); a `@hasDecl`
-//! that is an argument of an `assert` or an `expect...`, with or without
-//! a `!`, which may be checking that the declaration is kept private; and
-//! one whose `if` answers false with a `@compileError` (`if (!@hasDecl(T,
-//! "wd")) @compileError(...)`), which the compiler reports itself, as it
-//! does for dvui's widget examples, written for 0.16.
+//! what `@hasDecl` is for; a type of another file; a `@hasDecl` that is an
+//! argument of an `assert` or an `expect...`, with or without a `!`, which
+//! may be checking that the declaration is kept private; and one whose `if`
+//! has a `@compileError` in a branch: with it where the answer is false
+//! (`if (!@hasDecl(T, "wd")) @compileError(...)`), the compiler reports it
+//! itself, as it does for dvui's widget examples, written for 0.16, and
+//! where it is true, the name is refused.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
+const Calls = @import("calls.zig").Calls;
 const expect = @import("expect.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
@@ -56,80 +62,133 @@ const syntax = @import("syntax.zig");
 const types = @import("types.zig");
 const Types = types.Types;
 
+/// How many names, values and calls are followed to a type.
+const deepest = 8;
+
+/// How many types, and parameters of the callers, are looked at for what
+/// the calls give one parameter.
+const most_given = 128;
+
 /// Appends a finding for every `@hasDecl` that names a declaration its
-/// type does not make `pub`, and for every call of a generic function
-/// that makes one so. Everything is allocated with `arena`.
+/// type does not make `pub`, and for a call of a generic function that
+/// makes one so. Everything is allocated with `arena`.
 pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    const tree = t.tree;
-    for (0..tree.nodes.len) |i| {
+    var file: File = .{ .arena = arena, .t = t, .calls = .{ .arena = arena, .t = t, .tests = true } };
+    var said: std.AutoHashMapUnmanaged(struct { Node.Index, Ast.TokenIndex }, void) = .empty;
+    for (0..t.tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
-        const asked = hasDecl(tree, node) orelse continue;
-        if (checked(t, node)) continue;
-        if (t.containerOf(asked.type, 0)) |container| {
-            const decl = hidden(tree, container, asked.name) orelse continue;
-            try findings.append(arena, finding(tree, node, asked, decl, null));
-            continue;
+        const asked = Asked.of(t, node) orelse continue;
+        if (isCheck(t, node, true)) continue;
+        switch (typeNamed(t, asked.type, asked.reach, 0) orelse continue) {
+            .container => |container| {
+                const decl = asked.hidden(t, container) orelse continue;
+                try findings.append(arena, try finding(arena, t, node, asked, decl, null));
+            },
+            .parameter => |parameter| {
+                const given = try file.given(parameter);
+                for (given.keys(), given.values()) |held, call| {
+                    if (held != .container) continue;
+                    const decl = asked.hidden(t, held.container) orelse continue;
+                    if ((try said.getOrPut(arena, .{ call, decl })).found_existing) continue;
+                    try findings.append(arena, try finding(arena, t, call, asked, decl, node));
+                }
+            },
         }
-        try generic(arena, t, node, asked, findings);
     }
 }
 
-/// A `@hasDecl`'s type, and the name it asks for, unquoted.
-const Asked = struct { type: Node.Index, name: []const u8 };
+/// A check for a declaration by its name.
+const Asked = struct {
+    /// What asks, as written: `@hasDecl`, `std.meta.hasFn`.
+    by: []const u8,
+    type: Node.Index,
+    reach: Reach,
+    /// The name asked for, unquoted.
+    name: []const u8,
 
-/// `node` as `@hasDecl(T, "name")`, the name a string literal with no
-/// escape in it.
-fn hasDecl(tree: *const Ast, node: Node.Index) ?Asked {
-    switch (tree.nodeTag(node)) {
-        .builtin_call_two, .builtin_call_two_comma => {},
-        else => return null,
+    /// `node` as `@hasDecl(T, "name")`, `std.meta.hasFn(T, "name")` or
+    /// `std.meta.hasMethod(T, "name")`, the name a string literal with no
+    /// escape in it.
+    fn of(t: Types, node: Node.Index) ?Asked {
+        const tree = t.tree;
+        switch (tree.nodeTag(node)) {
+            .builtin_call_two, .builtin_call_two_comma => {
+                if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@hasDecl")) return null;
+                var buffer: [2]Node.Index = undefined;
+                return named(tree, "@hasDecl", tree.builtinCallParams(&buffer, node).?, .itself);
+            },
+            .call, .call_comma => {
+                var buffer: [1]Node.Index = undefined;
+                const call = tree.fullCall(&buffer, node).?;
+                const name = syntax.lastName(tree, call.ast.fn_expr) orelse return null;
+                const reach: Reach = if (std.mem.eql(u8, name, "hasFn")) .itself else if (std.mem.eql(u8, name, "hasMethod")) .either else return null;
+                if (!t.namesStd(call.ast.fn_expr, &.{ "std", "meta", name }, 0)) return null;
+                return named(tree, tree.getNodeSource(call.ast.fn_expr), call.ast.params, reach);
+            },
+            else => return null,
+        }
     }
-    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@hasDecl")) return null;
-    var buffer: [2]Node.Index = undefined;
-    const params = tree.builtinCallParams(&buffer, node).?;
-    if (params.len != 2 or tree.nodeTag(params[1]) != .string_literal) return null;
-    const literal = tree.tokenSlice(tree.nodeMainToken(params[1]));
-    const name = literal[1 .. literal.len - 1];
-    if (name.len == 0 or std.mem.findScalar(u8, name, '\\') != null) return null;
-    return .{ .type = params[0], .name = name };
-}
 
-/// Whether `node`, through `!` and parentheses, is an argument of a call
-/// named `assert` or `expect...`, a check that may be meant to find the
-/// declaration private; or the condition of an `if` whose branch for
-/// false is a `@compileError`, which the compiler reports itself.
-fn checked(t: Types, node: Node.Index) bool {
+    fn named(tree: *const Ast, by: []const u8, params: []const Node.Index, reach: Reach) ?Asked {
+        if (params.len != 2 or tree.nodeTag(params[1]) != .string_literal) return null;
+        const literal = tree.tokenSlice(tree.nodeMainToken(params[1]));
+        const name = literal[1 .. literal.len - 1];
+        if (name.len == 0 or std.mem.findScalar(u8, name, '\\') != null) return null;
+        return .{ .by = by, .type = params[0], .reach = reach, .name = name };
+    }
+
+    /// The name token of what `container` declares by the name asked for,
+    /// a constant, a variable or a function, when it is without `pub`.
+    fn hidden(asked: Asked, t: Types, container: Node.Index) ?Ast.TokenIndex {
+        const tree = t.tree;
+        if (t.member(container, .variable, asked.name)) |member| {
+            const decl = tree.fullVarDecl(member).?;
+            // `hasFn` may say no of a `pub` one too.
+            return if (decl.visib_token == null and asked.by[0] == '@') decl.ast.mut_token + 1 else null;
+        }
+        const node = if (t.member(container, .function, asked.name)) |member| tree.nodeData(member).node_and_node[0] else t.member(container, .prototype, asked.name) orelse return null;
+        var buffer: [1]Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, node).?;
+        return if (proto.visib_token == null) proto.name_token else null;
+    }
+};
+
+/// Whether `node`, through `!` and parentheses, is there to check what it
+/// answers: given to an `assert` or an `expect...`, which may be meant to
+/// find the declaration private, or what an `if` with a `@compileError` in
+/// a branch tests. `asks` for a `@hasDecl`, and not a call that leads to
+/// one.
+fn isCheck(t: Types, node: Node.Index, asks: bool) bool {
     const tree = t.tree;
     var child = node;
-    var negated = false;
-    var up = t.parents[@backingInt(node)].unwrap();
-    while (up) |parent| : ({
-        child = parent;
-        up = t.parents[@backingInt(parent)].unwrap();
-    }) switch (tree.nodeTag(parent)) {
-        .grouped_expression => continue,
-        .bool_not => negated = !negated,
-        .if_simple, .@"if" => {
-            const full = tree.fullIf(parent).?;
-            if (full.ast.cond_expr != child) return false;
-            const branch = if (negated) full.ast.then_expr else full.ast.else_expr.unwrap() orelse return false;
-            return compileError(tree, branch);
-        },
-        .call_one, .call_one_comma, .call, .call_comma => {
-            var buffer: [1]Node.Index = undefined;
-            const call = tree.fullCall(&buffer, parent).?;
-            if (call.ast.fn_expr == child) return false;
-            const name = syntax.lastName(tree, call.ast.fn_expr) orelse return false;
-            return std.mem.eql(u8, name, "assert") or std.mem.startsWith(u8, name, "expect");
-        },
-        else => return false,
-    };
-    return false;
+    const parent = while (t.parents[@backingInt(child)].unwrap()) |parent| : (child = parent) switch (tree.nodeTag(parent)) {
+        .grouped_expression, .bool_not => {},
+        else => break parent,
+    } else return false;
+    if (tree.fullIf(parent)) |full| {
+        if (full.ast.cond_expr != child) return false;
+        return isCompileError(tree, full.ast.then_expr) or isCompileError(tree, full.ast.else_expr.unwrap() orelse return false);
+    }
+    var buffer: [1]Node.Index = undefined;
+    const call = tree.fullCall(&buffer, parent) orelse return false;
+    return call.ast.fn_expr != child and isExpectation(tree, call, asks);
+}
+
+/// Whether `call` checks one of its arguments: an `assert` or an
+/// `expect`, or another `expect...` of a `@hasDecl`. A call that leads to
+/// one is given to an `expectEqual` for whatever it returns, so there only
+/// a `true` or a `false` beside it tells.
+fn isExpectation(tree: *const Ast, call: Ast.full.Call, asks: bool) bool {
+    const name = syntax.lastName(tree, call.ast.fn_expr) orelse return false;
+    if (std.mem.eql(u8, name, "assert") or std.mem.eql(u8, name, "expect")) return true;
+    if (!std.mem.startsWith(u8, name, "expect")) return false;
+    for (call.ast.params) |param| if (syntax.isName(tree, param, "true") or syntax.isName(tree, param, "false")) return true;
+    return asks;
 }
 
 /// Whether `node` is a `@compileError`, alone or as the first statement
 /// of a block.
-fn compileError(tree: *const Ast, node: Node.Index) bool {
+fn isCompileError(tree: *const Ast, node: Node.Index) bool {
     var buffer: [2]Node.Index = undefined;
     const first = if (tree.blockStatements(&buffer, node)) |statements| (if (statements.len > 0) statements[0] else return false) else node;
     return switch (tree.nodeTag(first)) {
@@ -138,57 +197,163 @@ fn compileError(tree: *const Ast, node: Node.Index) bool {
     };
 }
 
-/// The name token of `container`'s member `name`, a constant, a variable
-/// or a function, when it is declared without `pub`.
-fn hidden(tree: *const Ast, container: Node.Index, name: []const u8) ?Ast.TokenIndex {
+/// Which type is asked about, of a type or a value given: that one itself,
+/// the one it is a pointer to, or either, as `std.meta.hasMethod` does.
+const Reach = enum { itself, behind, either };
+
+/// What a type is found to be.
+const Held = union(enum) {
+    /// A struct, a union, an enum or an opaque of the file.
+    container: Node.Index,
+    parameter: Parameter,
+};
+
+/// What a function is given, whichever call it is.
+const Parameter = struct {
+    function: Node.Index,
+    index: usize,
+    /// Whether it is a type, or a value whose type is asked about.
+    holds: enum { type, value },
+    reach: Reach,
+};
+
+/// What the type `type_expr` is, followed through the names the file has
+/// for it. Null for a type of another file, and for one no name leads to.
+fn typeNamed(t: Types, type_expr: Node.Index, reach: Reach, depth: u8) ?Held {
+    const tree = t.tree;
+    if (depth > deepest) return null;
+    if (standsFor(t, type_expr, depth)) |other| return typeNamed(t, other, reach, depth + 1);
+    if (tree.fullPtrType(type_expr) != null) {
+        if (reach == .itself) return null;
+        return typeNamed(t, types.pointee(tree, type_expr) orelse return null, .itself, depth + 1);
+    }
+    if (argumentOf(tree, type_expr, "@TypeOf")) |value| return typeOfValue(t, value, reach, depth + 1);
+    if (tree.nodeTag(type_expr) == .identifier) {
+        const given = parameterOf(t, type_expr) orelse return null;
+        return .{ .parameter = .{ .function = given.function, .index = given.index, .holds = .type, .reach = reach } };
+    }
+    if (reach == .behind) return null;
     var buffer: [2]Node.Index = undefined;
-    for (tree.fullContainerDecl(&buffer, container).?.ast.members) |member| {
-        const name_token, const visib = declared(tree, member) orelse continue;
-        if (!std.mem.eql(u8, tree.tokenSlice(name_token), name)) continue;
-        return if (visib == null) name_token else null;
-    }
-    return null;
+    if (tree.fullContainerDecl(&buffer, type_expr) != null) return .{ .container = type_expr };
+    return .{ .container = t.containerOf(type_expr, 0) orelse return null };
 }
 
-/// The name token of `member`, a declaration, and its `pub` if it has one.
-fn declared(tree: *const Ast, member: Node.Index) ?struct { Ast.TokenIndex, ?Ast.TokenIndex } {
-    if (tree.fullVarDecl(member)) |decl| return .{ decl.ast.mut_token + 1, decl.visib_token };
-    const proto_node = switch (tree.nodeTag(member)) {
-        .fn_decl => tree.nodeData(member).node_and_node[0],
-        else => member,
-    };
+/// What the file writes for the type `type_expr`: what a `const`, one in
+/// reach or another type's (`Shape.Inner`), is given, or what parentheses
+/// hold.
+fn standsFor(t: Types, type_expr: Node.Index, depth: u8) ?Node.Index {
+    const tree = t.tree;
+    switch (tree.nodeTag(type_expr)) {
+        .grouped_expression => return tree.nodeData(type_expr).node_and_token[0],
+        .identifier => return t.constInit(type_expr),
+        .field_access => {
+            const outer, const name = tree.nodeData(type_expr).node_and_token;
+            const container = containerNamed(t, outer, depth + 1) orelse return null;
+            const decl = t.member(container, .variable, tree.tokenSlice(name)) orelse return null;
+            return tree.fullVarDecl(decl).?.ast.init_node.unwrap();
+        },
+        else => return null,
+    }
+}
+
+/// The first argument of `node`, a call of the builtin `name`, which takes
+/// one, or a type and a value.
+fn argumentOf(tree: *const Ast, node: Node.Index, name: []const u8) ?Node.Index {
+    switch (tree.nodeTag(node)) {
+        .builtin_call_two, .builtin_call_two_comma => {},
+        else => return null,
+    }
+    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name)) return null;
+    return tree.nodeData(node).opt_node_and_opt_node[0].unwrap();
+}
+
+/// The type `type_expr` names, when it is one of the file's own.
+fn containerNamed(t: Types, type_expr: Node.Index, depth: u8) ?Node.Index {
+    const held = typeNamed(t, type_expr, .itself, depth) orelse return null;
+    return if (held == .container) held.container else null;
+}
+
+/// What the type of `value` is, as the file writes it: the one a literal,
+/// a declaration, a field or a function's return type names. Null for a
+/// value that nothing in the file types.
+fn typeOfValue(t: Types, value: Node.Index, reach: Reach, depth: u8) ?Held {
+    const tree = t.tree;
+    if (depth > deepest) return null;
+    switch (tree.nodeTag(value)) {
+        .grouped_expression => return typeOfValue(t, tree.nodeData(value).node_and_token[0], reach, depth + 1),
+        .address_of => return if (reach == .itself) null else typeOfValue(t, tree.nodeData(value).node, .itself, depth + 1),
+        .deref => return if (reach == .behind) null else typeOfValue(t, tree.nodeData(value).node, .behind, depth + 1),
+        .identifier => return typeOfName(t, value, reach, depth),
+        .field_access => {
+            if (t.typeOf(value, 0)) |of| return typeNamed(t, of, reach, depth + 1);
+            return typeOfMember(t, value, reach, depth);
+        },
+        .@"try" => return typeReturned(t, tree.nodeData(value).node, true, reach, depth),
+        .@"catch" => return typeReturned(t, tree.nodeData(value).node_and_node[0], true, reach, depth),
+        .call_one, .call_one_comma, .call, .call_comma => return typeReturned(t, value, false, reach, depth),
+        .builtin_call_two, .builtin_call_two_comma => return typeNamed(t, argumentOf(tree, value, "@as") orelse return null, reach, depth + 1),
+        else => {
+            var buffer: [2]Node.Index = undefined;
+            const made = tree.fullStructInit(&buffer, value) orelse return null;
+            return typeNamed(t, made.ast.type_expr.unwrap() orelse return null, reach, depth + 1);
+        },
+    }
+}
+
+/// `typeOfValue` for a name: a parameter's, a capture's, or what a `const`
+/// or a `var` is declared with or first given.
+fn typeOfName(t: Types, name: Node.Index, reach: Reach, depth: u8) ?Held {
+    const tree = t.tree;
+    if (t.bindingType(name, 0)) |of| return typeNamed(t, of, reach, depth + 1);
+    if (parameterOf(t, name)) |given| {
+        if (given.type_expr) |of| return typeNamed(t, of, reach, depth + 1);
+        return .{ .parameter = .{ .function = given.function, .index = given.index, .holds = .value, .reach = reach } };
+    }
+    const written = tree.tokenSlice(tree.nodeMainToken(name));
+    const decl = t.localDecl(name, written) orelse tree.fullVarDecl(t.declaredVariable(name, written) orelse return null).?;
+    return typeOfValue(t, decl.ast.init_node.unwrap() orelse return null, reach, depth + 1);
+}
+
+/// `typeOfValue` for what a type has: a constant (`Shape.unit`), or a value
+/// of an enum (`Kind.round`).
+fn typeOfMember(t: Types, value: Node.Index, reach: Reach, depth: u8) ?Held {
+    const tree = t.tree;
+    const outer, const name = tree.nodeData(value).node_and_token;
+    const container = containerNamed(t, outer, depth + 1) orelse return null;
+    if (t.member(container, .variable, tree.tokenSlice(name))) |member| {
+        const decl = tree.fullVarDecl(member).?;
+        if (decl.ast.type_node.unwrap()) |of| return typeNamed(t, of, reach, depth + 1);
+        return typeOfValue(t, decl.ast.init_node.unwrap() orelse return null, reach, depth + 1);
+    }
+    var buffer: [2]Node.Index = undefined;
+    const is_enum = tree.tokenTag(tree.fullContainerDecl(&buffer, container).?.ast.main_token) == .keyword_enum;
+    if (!is_enum or reach == .behind or t.member(container, .function, tree.tokenSlice(name)) != null) return null;
+    return .{ .container = container };
+}
+
+/// `typeOfValue` for a call, whose error is `handled` or not: the type
+/// that a function of the file is declared to return, or the pointer that
+/// `create(T)` gives. Not one that is the function's own parameter, which
+/// says what this call gives it and no other.
+fn typeReturned(t: Types, value: Node.Index, handled: bool, reach: Reach, depth: u8) ?Held {
+    const tree = t.tree;
     var buffer: [1]Node.Index = undefined;
-    const proto = tree.fullFnProto(&buffer, proto_node) orelse return null;
-    return .{ proto.name_token orelse return null, proto.visib_token };
-}
-
-/// Appends a finding for each call, in the file, of the function around
-/// `node` whose `comptime` parameter `asked.type` names, that gives it a
-/// type the file declares with `asked.name` not `pub`.
-fn generic(arena: Allocator, t: Types, node: Node.Index, asked: Asked, findings: *std.ArrayList(Finding)) Allocator.Error!void {
-    const tree = t.tree;
-    const fn_decl, const param = typeParam(t, asked.type) orelse return;
-    for (0..tree.nodes.len) |i| {
-        const call_node: Node.Index = @fromBackingInt(@intCast(i));
-        var buffer: [1]Node.Index = undefined;
-        const call = tree.fullCall(&buffer, call_node) orelse continue;
-        const callee, const offset = t.callee(call.ast.fn_expr) orelse continue;
-        if (callee != fn_decl or param < offset or param - offset >= call.ast.params.len) continue;
-        const container = t.containerOf(call.ast.params[param - offset], 0) orelse continue;
-        const decl = hidden(tree, container, asked.name) orelse continue;
-        try findings.append(arena, finding(tree, call_node, asked, decl, node));
+    const call = tree.fullCall(&buffer, value) orelse return null;
+    if (t.callee(call.ast.fn_expr)) |callee| {
+        if (types.canFail(tree, callee[0]) != handled) return null;
+        const held = typeNamed(t, types.returned(tree, callee[0]) orelse return null, reach, depth + 1) orelse return null;
+        return if (held == .container) held else null;
     }
+    if (!handled or reach == .itself or call.ast.params.len != 1 or !syntax.lastNameIs(tree, call.ast.fn_expr, "create")) return null;
+    return typeNamed(t, call.ast.params[0], .itself, depth + 1);
 }
 
-/// The function around `type_expr`, a bare name, that declares it as a
-/// parameter, and the parameter's place among its own. `@hasDecl` takes
-/// only a type, so the parameter holds one: `comptime S: type`, or an
-/// `anytype` given one.
-fn typeParam(t: Types, type_expr: Node.Index) ?struct { Node.Index, usize } {
+/// The function around `use`, a name, that has it as a parameter, the
+/// parameter's place among its own, and its type: null for `anytype`.
+fn parameterOf(t: Types, use: Node.Index) ?struct { function: Node.Index, index: usize, type_expr: ?Node.Index } {
     const tree = t.tree;
-    if (tree.nodeTag(type_expr) != .identifier) return null;
-    const name = tree.tokenSlice(tree.nodeMainToken(type_expr));
-    var up = t.parents[@backingInt(type_expr)].unwrap();
+    const name = tree.tokenSlice(tree.nodeMainToken(use));
+    var up = t.parents[@backingInt(use)].unwrap();
     while (up) |parent| : (up = t.parents[@backingInt(parent)].unwrap()) {
         if (tree.nodeTag(parent) != .fn_decl) continue;
         var buffer: [1]Node.Index = undefined;
@@ -197,27 +362,82 @@ fn typeParam(t: Types, type_expr: Node.Index) ?struct { Node.Index, usize } {
         var index: usize = 0;
         while (params.next()) |param| : (index += 1) {
             const name_token = param.name_token orelse continue;
-            if (std.mem.eql(u8, tree.tokenSlice(name_token), name)) return .{ parent, index };
+            if (std.mem.eql(u8, tree.tokenSlice(name_token), name)) return .{ .function = parent, .index = index, .type_expr = param.type_expr };
         }
     }
     return null;
 }
 
+/// What a file's calls give the parameters of its functions.
+const File = struct {
+    arena: Allocator,
+    t: Types,
+    calls: Calls,
+    /// What the calls of a parameter's function give it, as far as each
+    /// says.
+    handed: std.AutoHashMapUnmanaged(Parameter, Given) = .empty,
+    /// What `given` found last, kept for its room.
+    found: Given = .empty,
+
+    /// Each thing a parameter is given, by the first call that gives it.
+    const Given = std.array_hash_map.Auto(Held, Node.Index);
+
+    /// The types of the file that `parameter` is given, by its function's
+    /// calls or, where a caller gives on a parameter of its own, by that
+    /// one's: with the call that names the type. Good until asked again.
+    fn given(f: *File, parameter: Parameter) Allocator.Error!*const Given {
+        const found = &f.found;
+        found.clearRetainingCapacity();
+        // Its own call says nothing, and is never read.
+        try found.put(f.arena, .{ .parameter = parameter }, parameter.function);
+        var next: usize = 0;
+        while (next < found.count()) : (next += 1) {
+            const from = switch (found.keys()[next]) {
+                .container => continue,
+                .parameter => |from| from,
+            };
+            const handed = try f.handedTo(from);
+            for (handed.keys(), handed.values()) |held, call| {
+                if (found.count() == most_given) return found;
+                const entry = try found.getOrPut(f.arena, held);
+                if (!entry.found_existing) entry.value_ptr.* = call;
+            }
+        }
+        return found;
+    }
+
+    fn handedTo(f: *File, parameter: Parameter) Allocator.Error!Given {
+        const entry = try f.handed.getOrPut(f.arena, parameter);
+        if (entry.found_existing) return entry.value_ptr.*;
+        var handed: Given = .empty;
+        for (try f.calls.of(parameter.function)) |call| {
+            const argument = call.argument(f.t.tree, parameter.index) orelse continue;
+            const held = switch (parameter.holds) {
+                .type => typeNamed(f.t, argument, parameter.reach, 0),
+                .value => typeOfValue(f.t, argument, parameter.reach, 0),
+            } orelse continue;
+            if (isCheck(f.t, call.node, false)) continue;
+            const first = try handed.getOrPut(f.arena, held);
+            if (!first.found_existing) first.value_ptr.* = call.node;
+        }
+        entry.value_ptr.* = handed;
+        return handed;
+    }
+};
+
 /// The finding for `at`, a `@hasDecl` or, when `through` is the
-/// `@hasDecl`, a call of the generic function it is in.
-fn finding(tree: *const Ast, at: Node.Index, asked: Asked, decl: Ast.TokenIndex, through: ?Node.Index) Finding {
-    const source = tree.source;
+/// `@hasDecl`, a call that leads to it.
+fn finding(arena: Allocator, t: Types, at: Node.Index, asked: Asked, decl: Ast.TokenIndex, through: ?Node.Index) Allocator.Error!Finding {
+    const tree = t.tree;
     return .{
         .offset = tree.tokenStart(tree.firstToken(at)),
-        .hint = "declare it `pub`: `@hasDecl` sees only `pub` declarations, in its own file too",
+        .hint = try arena.print("declare it `pub`: `{s}` sees only `pub` declarations, in its own file too", .{asked.by}),
         .detail = .{ .unseen = .{
             .call = tree.getNodeSource(at),
+            .by = asked.by,
             .name = asked.name,
-            .line = report.location(source, tree.tokenStart(decl)).line + 1,
-            .through = if (through) |has| .{
-                .check = tree.getNodeSource(has),
-                .line = report.location(source, tree.tokenStart(tree.firstToken(has))).line + 1,
-            } else null,
+            .line = try t.lineOf(decl),
+            .through = if (through) |has| .{ .check = tree.getNodeSource(has), .line = try t.line(has) } else null,
         } },
     };
 }
@@ -280,26 +500,221 @@ test "@hasDecl of a declaration that is not pub: the type itself, a type of the 
     );
 }
 
-test "not reported: a pub declaration, none at all, a field, a type from elsewhere, anytype, or a check that it is private" {
+test "not reported: a pub declaration, none at all, a field, a type from elsewhere, or a check that it is private" {
     try expectUnseen(
         \\const other = @import("other.zig");
         \\const Shape = struct {
         \\    x: u32,
         \\    pub fn size() u32 { return 1; }
         \\    fn hiddenOne() void {}
+        \\    pub const scale = 2;
         \\};
-        \\fn a() bool { return @hasDecl(Shape, "size"); }
+        \\fn a() bool { return @hasDecl(Shape, "size") and @hasDecl(Shape, "scale"); }
         \\fn b() bool { return @hasDecl(Shape, "neoSize"); }
         \\fn c() bool { return @hasDecl(Shape, "x"); }
         \\fn d() bool { return @hasDecl(other.Shape, "neoSize"); }
-        \\fn e(shape: anytype) bool { return @hasDecl(@TypeOf(shape), "hiddenOne"); }
+        \\fn e(shape: anytype) bool { return @hasDecl(@TypeOf(shape), "size"); }
         \\fn f() bool { return @hasDecl(Shape, name); }
         \\const name = "hiddenOne";
         \\test "private" { try std.testing.expect(!@hasDecl(Shape, "hiddenOne")); std.debug.assert(!(@hasDecl(Shape, "hiddenOne"))); }
         \\fn g() void { _ = e(Shape{ .x = 1 }); _ = other(Shape); }
         \\fn required(comptime T: type) void { if (!@hasDecl(T, "hiddenOne")) @compileError("T needs hiddenOne"); }
         \\fn requiredElse() void { if (@hasDecl(Shape, "hiddenOne")) {} else { @compileError("Shape needs hiddenOne"); } }
-        \\fn r() void { required(Shape); }
+        \\fn refused(comptime T: type) void { if (@hasDecl(T, "hiddenOne")) @compileError("hiddenOne is ours"); }
+        \\fn r() void { required(Shape); refused(Shape); }
         \\fn other(comptime T: type) u32 { return @sizeOf(T); }
+        \\const c = struct { pub extern fn open() void; };
+        \\fn opened() bool { return @hasDecl(c, "open"); }
     , "");
+}
+
+test "a declaration with no body, and one of a type in a block or in another type" {
+    try expectUnseen(
+        \\const c = struct { extern fn open() void; const Inner = struct { var count: u8 = 0; }; };
+        \\fn a() bool { return @hasDecl(c, "open"); }
+        \\fn b() bool { return @hasDecl(c.Inner, "count"); }
+        \\fn d() bool { const Local = struct { fn size() void {} }; const Same = Local; return @hasDecl(Same, "size"); }
+        \\fn e() bool { return @hasDecl(@TypeOf(shape), "size") or @hasDecl(@TypeOf(&shape), "size"); }
+        \\const Shape = struct { fn size() void {} };
+        \\const shape = Shape{};
+        \\
+    ,
+        \\2:22 @hasDecl(c, "open") open (line 1)
+        \\3:22 @hasDecl(c.Inner, "count") count (line 1)
+        \\4:86 @hasDecl(Same, "size") size (line 4)
+        \\5:22 @hasDecl(@TypeOf(shape), "size") size (line 6)
+        \\
+    );
+}
+
+/// The findings of `source`, which has to parse.
+fn findingsOf(arena: Allocator, source: [:0]const u8) ![]const Finding {
+    const tree = try arena.create(Ast);
+    tree.* = try Ast.parse(arena, source, .{});
+    try std.testing.expectEqual(0, tree.errors.len);
+    var findings: std.ArrayList(Finding) = .empty;
+    try check(arena, try .init(arena, tree), &findings);
+    return findings.items;
+}
+
+/// Checks that each of `bodies` gives a function that asks for `halves` a
+/// value of a type that hides it, and is reported once, or that none is.
+fn expectGiven(is_said: bool, comptime bodies: []const []const u8) !void {
+    const start =
+        \\const Kern = struct { n: i32 = 0, fn halves(k: Kern) i32 { return k.n; } fn init() Kern { return .{}; } fn open() !Kern { return .{}; } fn at() *Kern { return &one; } const unit: Kern = .{}; const two = Kern{}; };
+        \\const Open = struct { pub fn halves(_: Open) i32 { return 1; } fn init() Open { return .{}; } };
+        \\const Plain = struct { n: i32 = 0 };
+        \\const Kind = enum { round, flat, fn halves() void {} fn first() Kind { return .round; } };
+        \\const Pair = struct { left: Kern, right: *Kern };
+        \\fn sum(src: anytype) i32 { return if (@hasDecl(@TypeOf(src), "halves")) src.halves() else 0; }
+        \\fn behind(src: anytype) bool { return @hasDecl(@TypeOf(src.*), "halves"); }
+        \\fn has(src: anytype) bool { return std.meta.hasFn(@TypeOf(src), "halves"); }
+        \\fn either(src: anytype) bool { return std.meta.hasMethod(@TypeOf(src), "halves"); }
+        \\fn splits(comptime Src: type) bool { return @hasDecl(Src, "halves"); }
+        \\fn made(comptime T: type) T { return .{}; }
+        \\
+    ;
+    inline for (bodies) |body| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const findings = try findingsOf(arena.allocator(), start ++ body);
+        if (findings.len != @intFromBool(is_said)) {
+            std.debug.print("{d} findings: {s}\n", .{ findings.len, body });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "a value given for an `anytype` has the type that the call, or what it names, writes (#545)" {
+    try expectGiven(true, &.{
+        "fn f() void { _ = sum(Kern{}); }",
+        "fn f() void { const k = Kern{ .n = 1 }; _ = sum(k); }",
+        "fn f() void { var k: Kern = .{}; k.n = 2; _ = sum((k)); }",
+        "fn f(p: Pair) void { const k = p.left; const l = k; _ = sum(l); }",
+        "fn f(k: Kern) void { _ = sum(k); }",
+        "fn f() void { _ = sum(Kern.init()); }",
+        "fn f() !void { const k = try Kern.open(); _ = sum(k); }",
+        "fn f() void { _ = sum(Kern.open() catch return); }",
+        "fn f() void { _ = sum(@as(Kern, .{})); }",
+        "fn f() void { _ = sum(Kern.unit); }",
+        "fn f() void { _ = sum(Kern.two); }",
+        "const k = Kern{}; fn f() void { _ = sum(k); }",
+        "fn f(ks: []const Kern) void { for (ks) |k| _ = sum(k); }",
+        "fn f(m: ?Kern) void { if (m) |k| _ = sum(k); }",
+        "fn f(p: Pair) void { _ = sum(p.right.*); }",
+        "fn f() void { _ = sum(Kern.at().*); }",
+        "fn f() void { _ = sum(Kind.round); }",
+        "fn f() void { _ = sum(struct { fn halves() void {} }{}); }",
+        "test sum { try expectEqual(1, sum(Kern{})); }",
+        "fn f(comptime T: type, k: T) void { _ = sum(k); } fn g() void { f(Kern, .{}); }",
+        "fn List(comptime T: type) type { return struct { item: T, fn f(l: @This()) void { _ = sum(l.item); } }; } const Kerns = List(Kern);",
+        "fn List(comptime T: type, comptime none: T) type { return struct { fn f() void { _ = sum(none); } }; } const Kerns = List(Kern, .{});",
+    });
+}
+
+test "a value given is of no type of the file that hides what is asked for" {
+    try expectGiven(false, &.{
+        "fn f() void { _ = sum(Open{}); _ = sum(Plain{}); _ = sum(3); _ = sum(.{}); _ = sum(other.kern); }",
+        "fn f() void { _ = sum(Open.init()); }",
+        // A pointer to one has no declarations: it does not compile, or is
+        // told apart before.
+        "fn f() void { const k = Kern{}; _ = sum(&k); }",
+        "fn f(k: *const Kern) void { _ = sum(k); }",
+        "fn f(p: Pair) void { _ = sum(p.right); }",
+        "fn f() void { _ = sum(Kern.at()); }",
+        // Nor has an error union.
+        "fn f() void { _ = sum(Kern.open()); }",
+        // What a function's own parameter is comes from this call, not from
+        // any.
+        "fn f() void { _ = made(Kern); _ = sum(made(Open)); }",
+        // A function, not a value.
+        "fn f() void { _ = sum(Kind.first); }",
+    });
+}
+
+test "a pointer's value is asked about by `.*`, and by `std.meta.hasMethod`" {
+    try expectGiven(true, &.{
+        "fn f() void { const k = Kern{}; _ = behind(&k); }",
+        "fn f(k: *const Kern) void { const same = k; _ = behind(same); }",
+        "fn f(p: Pair) void { _ = behind(p.right); }",
+        "fn f() void { _ = behind(Kern.at()); }",
+        "fn f(gpa: Allocator) !void { const k = try gpa.create(Kern); _ = behind(k); }",
+        "fn f() void { _ = has(Kern{}); }",
+        "fn f() void { _ = either(Kern{}); }",
+        "fn f(k: *Kern) void { _ = either(k); _ = either(k.*); }",
+    });
+    try expectGiven(false, &.{
+        "fn f() void { _ = behind(Kern{}); _ = behind(Kind.round); }",
+        "fn f(k: *Open) void { _ = behind(k); _ = either(k); _ = has(k.*); }",
+        "fn f(k: *Kern) void { _ = has(k); }",
+        "fn f(k: *[2]Kern) void { _ = behind(k); }",
+        // Not a function, `pub` or not.
+        "const Two = struct { const halves = 2; }; fn f() void { _ = has(Two{}); _ = either(Two{}); }",
+        // Not std's.
+        "fn hasFn(comptime T: type, name: []const u8) bool { return T == u8; } fn f() bool { return hasFn(Kern, \"halves\"); }",
+    });
+}
+
+test "a caller that gives on what it is given is followed to its own calls (#545)" {
+    try expectGiven(true, &.{
+        "fn through(src: anytype) bool { return comptime splits(@TypeOf(src)); } fn f() void { _ = through(Kern{}); }",
+        "fn through(src: anytype) bool { const Src = @TypeOf(src); return splits(Src); } fn f() void { _ = through(Kern{}); }",
+        "fn a(src: anytype) i32 { const same = src; return sum(same); } fn b(src: anytype) i32 { return a(src); } fn f() void { _ = b(Kern{}); }",
+        "fn a(comptime T: type) bool { return splits(T); } fn f() void { const K = Kern; _ = a(K); }",
+        "fn a(p: anytype) bool { return behind(p); } fn f(k: *Kern) void { _ = a(k); }",
+        "const P = struct { n: u8, fn add(p: P, i: u8, src: anytype) void { p.put(i, src); } fn put(p: P, i: u8, src: anytype) void { use(p.n + i, sum(src)); } }; fn f(p: P) void { p.add(1, Kern{}); }",
+        // One calls the other, and back.
+        "fn a(src: anytype, n: u8) i32 { return if (n == 0) sum(src) else b(src, n - 1); } fn b(src: anytype, n: u8) i32 { return a(src, n); } fn f() void { _ = b(Kern{}, 3); }",
+    });
+    try expectGiven(false, &.{
+        "fn a(src: anytype) i32 { return sum(src); } fn f() void { _ = a(Open{}); }",
+        "fn a(src: anytype, other: anytype) i32 { return sum(src) + other.n; } fn f() void { _ = a(Open{}, Kern{}); }",
+        "fn a(src: anytype) i32 { return sum(src); }",
+    });
+}
+
+test "a type is reported once for each name asked of it, by the first call that gives it" {
+    try expectUnseen(
+        \\const Shape = struct { fn area() u32 { return 1; } fn name() void {} };
+        \\fn draw(shape: anytype) void {
+        \\    if (@hasDecl(@TypeOf(shape), "area")) use(1);
+        \\    if (@hasDecl(@TypeOf(shape), "area") and @hasDecl(@TypeOf(shape), "name")) use(2);
+        \\}
+        \\const Round = struct { fn area() u32 { return 3; } };
+        \\fn first() void { draw(Shape{}); draw(Shape{}); }
+        \\fn second() void { draw(Shape{}); draw(Round{}); }
+        \\
+    ,
+        \\7:19 draw(Shape{}) area (line 1) via line 3
+        \\7:19 draw(Shape{}) name (line 1) via line 4
+        \\8:35 draw(Round{}) area (line 6) via line 3
+        \\
+    );
+}
+
+test "a call is no report where it is there to say what the check answers" {
+    try expectGiven(false, &.{
+        "test splits { try std.testing.expect(!splits(Kern)); std.debug.assert(!(splits(Kern))); }",
+        "test splits { try std.testing.expectEqual(false, splits(Kern)); }",
+        "fn f() void { if (!splits(Kern)) @compileError(\"no halves\"); }",
+    });
+    try expectGiven(true, &.{
+        "test splits { try std.testing.expect(splits(Kern) == want); }",
+        "fn f() void { if (!splits(Kern)) return; }",
+    });
+}
+
+test "what a parameter is given is looked for among its first hundred or so types and callers" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]usize{ most_given - 2, most_given - 1 }) |others| {
+        var source: std.Io.Writer.Allocating = .init(a);
+        const w = &source.writer;
+        try w.writeAll("fn f(src: anytype) bool { return @hasDecl(@TypeOf(src), \"x\"); }\n");
+        for (0..others) |i| try w.print("const S{d} = struct {{ pub fn x() void {{}} }};\ntest {{ f(S{d}{{}}); }}\n", .{ i, i });
+        try w.writeAll("const Last = struct { fn x() void {} };\ntest { f(Last{}); }\n");
+        const findings = try findingsOf(a, try a.dupeSentinel(u8, source.written(), 0));
+        try std.testing.expectEqual(@intFromBool(others == most_given - 2), findings.len);
+    }
 }
