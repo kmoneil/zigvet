@@ -3,30 +3,78 @@
 # must fail.
 file src/unseen.zig
 
-== a pub declaration is seen
--        return if (visib == null) name_token else null;
-+        return if (visib == null or true) name_token else null;
+== a pub constant or variable is seen
+-            return if (decl.visib_token == null and asked.by[0] == '@') decl.ast.mut_token + 1 else null;
++            return if (asked.by[0] == '@') decl.ast.mut_token + 1 else null;
 
-== only the declaration the @hasDecl names
--        if (!std.mem.eql(u8, tree.tokenSlice(name_token), name)) continue;
-+        if (false and !std.mem.eql(u8, tree.tokenSlice(name_token), name)) continue;
+== a pub function is seen
+-        return if (proto.visib_token == null) proto.name_token else null;
++        return if (proto.visib_token == null or true) proto.name_token else null;
+
+== hasFn says no of a constant, pub or not
+-            return if (decl.visib_token == null and asked.by[0] == '@') decl.ast.mut_token + 1 else null;
++            return if (decl.visib_token == null) decl.ast.mut_token + 1 else null;
+
+== a hasFn that is not std's
+-                if (!t.namesStd(call.ast.fn_expr, &.{ "std", "meta", name }, 0)) return null;
++                if (false and !t.namesStd(call.ast.fn_expr, &.{ "std", "meta", name }, 0)) return null;
 
 == a check that the declaration is private
--        if (checked(t, node)) continue;
-+        if (false and checked(t, node)) continue;
+-        if (isCheck(t, node, true)) continue;
++        if (false and isCheck(t, node, true)) continue;
+
+== a call that checks what the answer is
+-            if (isCheck(f.t, call.node, false)) continue;
++            if (false and isCheck(f.t, call.node, false)) continue;
 
 == only an assert or an expect is a check
--            return std.mem.eql(u8, name, "assert") or std.mem.startsWith(u8, name, "expect");
-+            return name.len > 0;
+-    if (!std.mem.startsWith(u8, name, "expect")) return false;
++    if (false and !std.mem.startsWith(u8, name, "expect")) return false;
 
-== only a call of the generic the @hasDecl is in
--        if (callee != fn_decl or param < offset or param - offset >= call.ast.params.len) continue;
-+        if ((false and callee != fn_decl) or param < offset or param - offset >= call.ast.params.len) continue;
+== an expectEqual of what a call gives, other than true or false, is none
+-    return asks;
++    return asks or true;
 
-== a @hasDecl the compiler answers with a @compileError
--            return compileError(tree, branch);
-+            return compileError(tree, branch) and false;
+== a name refused with a @compileError, and one asked for with `!`
+-        return isCompileError(tree, full.ast.then_expr) or isCompileError(tree, full.ast.else_expr.unwrap() orelse return false);
++        return isCompileError(tree, full.ast.else_expr.unwrap() orelse return false);
 
-== a `!` picks the branch for false
--        .bool_not => negated = !negated,
-+        .bool_not => negated = false,
+== a @compileError where the answer is false
+-        return isCompileError(tree, full.ast.then_expr) or isCompileError(tree, full.ast.else_expr.unwrap() orelse return false);
++        return isCompileError(tree, full.ast.then_expr);
+
+== a pointer has no declarations of its own
+-        if (reach == .itself) return null;
++        if (false and reach == .itself) return null;
+
+== nor has the address of a value
+-        .address_of => return if (reach == .itself) null else typeOfValue(t, tree.nodeData(value).node, .itself, depth + 1),
++        .address_of => return typeOfValue(t, tree.nodeData(value).node, .itself, depth + 1),
+
+== nothing is behind what is no pointer
+-    if (reach == .behind) return null;
++    if (false and reach == .behind) return null;
+
+== nor behind a value of an enum
+-    if (!is_enum or reach == .behind or t.member(container, .function, tree.tokenSlice(name)) != null) return null;
++    if (!is_enum or t.member(container, .function, tree.tokenSlice(name)) != null) return null;
+
+== an enum's function is no value of it
+-    if (!is_enum or reach == .behind or t.member(container, .function, tree.tokenSlice(name)) != null) return null;
++    if (!is_enum or reach == .behind) return null;
+
+== an error union has no declarations
+-        if (types.canFail(tree, callee[0]) != handled) return null;
++        if (false and types.canFail(tree, callee[0]) != handled) return null;
+
+== what a function's own parameter is comes from this call, not from any
+-        return if (held == .container) held else null;
++        return held;
+
+== a type once for each name, by the first call that gives it
+-                    if ((try said.getOrPut(arena, .{ call, decl })).found_existing) continue;
++                    if ((try said.getOrPut(arena, .{ call, decl })).found_existing and false) continue;
+
+== a type is looked for among the first given
+-                if (found.count() == most_given) return found;
++                if (false and found.count() == most_given) return found;

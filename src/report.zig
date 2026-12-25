@@ -775,6 +775,8 @@ pub const Finding = struct {
         /// What is reported, as written: the `@hasDecl`, or a call of the
         /// generic function it is in.
         call: []const u8,
+        /// What asks, as written: `@hasDecl`, or `std.meta.hasFn`.
+        by: []const u8 = "@hasDecl",
         /// The declaration it names, which is not `pub`.
         name: []const u8,
         /// The declaration's line, from 1.
@@ -1195,7 +1197,7 @@ fn writeUnseen(w: *Writer, u: Finding.Unseen) Writer.Error!void {
     } else {
         try w.print("`{s}` is always false: ", .{u.call});
     }
-    try w.print("`{s}` on line {d} is not `pub`, and `@hasDecl` sees only `pub` declarations, in its own file too, so what it guards never runs", .{ u.name, u.line });
+    try w.print("`{s}` on line {d} is not `pub`, and `{s}` sees only `pub` declarations, in its own file too, so what it guards never runs", .{ u.name, u.line, u.by });
 }
 
 /// skipped's message: the `errdefer` a skip runs, what it calls, and what

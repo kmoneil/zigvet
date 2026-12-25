@@ -1541,11 +1541,13 @@ pub fn contentLength(value: []const u8) ?u64 {
 
 ### unseen
 
-`@hasDecl(T, "name")` where `T`, a type of the file or one a generic of
-the file is given, declares `name` without `pub`. In Zig 0.17 `@hasDecl`
+`@hasDecl(T, "name")`, or `std.meta.hasFn` or `hasMethod`, where `T`, a
+type of the file, declares `name` without `pub`. In Zig 0.17 `@hasDecl`
 sees only `pub` declarations, in its own file and inside the type too (0.16
 saw its own file's), so the test is always false and what it guards
-never runs.
+never runs. Where `T` is a function's parameter, or the `@TypeOf` an
+`anytype` one, the report is on the first call that gives such a type
+(`Sized(Shape)`) or a value of one (`draw(Shape{})`).
 
 ```zig
 const Shape = struct {

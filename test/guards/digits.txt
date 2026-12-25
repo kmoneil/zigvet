@@ -238,12 +238,12 @@ file src/digits.zig
 file src/calls.zig
 
 == a call in a test says nothing of the rest
--            if (c.t.inTest(node)) continue;
+-            if (!c.tests and c.t.inTest(node)) continue;
 +            if (false and c.t.inTest(node)) continue;
 
 == nor one in what only tests call
--            if (!used.contains(m.by)) continue;
-+            if (false and !used.contains(m.by)) continue;
+-            if (used) |by| if (!by.contains(m.by)) continue;
++            if (used) |by| if (false and !by.contains(m.by)) continue;
 
 == a method's receiver is not one of the call's arguments
 -        return params[index - call.receiver];

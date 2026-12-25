@@ -234,12 +234,12 @@ file src/backward.zig
 file src/calls.zig
 
 == a call in a test says nothing of the rest
--            if (c.t.inTest(node)) continue;
+-            if (!c.tests and c.t.inTest(node)) continue;
 +            if (false and c.t.inTest(node)) continue;
 
 == nor one in what only tests call
--            if (!used.contains(m.by)) continue;
-+            if (false and !used.contains(m.by)) continue;
+-            if (used) |by| if (!by.contains(m.by)) continue;
++            if (used) |by| if (false and !by.contains(m.by)) continue;
 
 == a type or a function around it that is not pub
 -        if (marker == null) return false;
