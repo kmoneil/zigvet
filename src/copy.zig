@@ -28,7 +28,8 @@
 //! `reader`; and `tls.Client`, which has both. A local made by a call to a
 //! method named `writer`, `writerStreaming`, `reader` or `readerStreaming`
 //! (`file.writer(io, &buf)`) counts as a `File.Writer` or `File.Reader`,
-//! unless the file declares the method, whose return type then says.
+//! and one made by a function the file declares, called by its name, through
+//! its type or as a method, as what that function is declared to return.
 //!
 //! Not reported: `&x.f`; a method called on it (`x.f.print(...)`), which
 //! takes its address; a field read out of it; a field that is itself a
@@ -140,16 +141,21 @@ fn holdsByValue(t: types.Types, place: Node.Index, field: []const u8) bool {
     const tree = t.tree;
     if (t.typeOf(place, 0)) |of| return isParent(tree.getNodeSource(types.pointee(tree, of) orelse of), field);
     if (tree.nodeTag(place) != .identifier) return false;
-    var init = t.localInit(place) orelse return false;
-    if (tree.nodeTag(init) == .@"try") init = tree.nodeData(init).node;
+    const init = t.localInit(place) orelse return false;
+    const made_by = switch (tree.nodeTag(init)) {
+        .@"try" => tree.nodeData(init).node,
+        .@"catch", .@"orelse" => tree.nodeData(init).node_and_node[0],
+        else => init,
+    };
     var buffer: [1]Node.Index = undefined;
-    const call = tree.fullCall(&buffer, init) orelse return false;
-    if (tree.nodeTag(call.ast.fn_expr) != .field_access) return false;
-    // A function of the file's own: what it returns says (#481).
+    const call = tree.fullCall(&buffer, made_by) orelse return false;
+    // A function of the file's own, called by its name or through
+    // something: what it returns says (#481, #552).
     if (t.callee(call.ast.fn_expr)) |callee| {
         const made = types.returned(tree, callee[0]) orelse return false;
         return isParent(tree.getNodeSource(types.pointee(tree, made) orelse made), field);
     }
+    if (tree.nodeTag(call.ast.fn_expr) != .field_access) return false;
     const receiver, const method_token = tree.nodeData(call.ast.fn_expr).node_and_token;
     const method = tree.tokenSlice(method_token);
     // `file.writer(io, &buf)`: a `File.Writer`.
@@ -232,6 +238,30 @@ test "what a method of the file's own named writer returns decides (#481)" {
         \\fn take(c: *Conn, io: Io, buf: []u8) !u8 { const r = c.reader(io, buf); var i = r.interface; return i.takeByte(); }
     ,
         \\9:81 r.interface
+        \\
+    );
+}
+
+test "what a function of the file's own returns decides, called by its name too (#552)" {
+    try expectCopy(
+        \\const Mine = struct { interface: *std.Io.Writer };
+        \\fn open(f: Io.File, io: Io, buf: []u8) Io.File.Writer { return f.writerStreaming(io, buf); }
+        \\fn tryOpen(f: Io.File, io: Io, buf: []u8) !Io.File.Writer { return f.writerStreaming(io, buf); }
+        \\fn mayOpen(f: Io.File, io: Io, buf: []u8) ?Io.File.Writer { return f.writerStreaming(io, buf); }
+        \\fn writer(w: *std.Io.Writer) Mine { return .{ .interface = w }; }
+        \\fn plain(f: Io.File, io: Io, buf: []u8) !void { const a = open(f, io, buf); var w = a.interface; try w.flush(); }
+        \\fn tried(f: Io.File, io: Io, buf: []u8) !void { const a = try tryOpen(f, io, buf); var w = a.interface; try w.flush(); }
+        \\fn caught(f: Io.File, io: Io, buf: []u8) !void { const a = tryOpen(f, io, buf) catch return; var w = a.interface; try w.flush(); }
+        \\fn unwrapped(f: Io.File, io: Io, buf: []u8) !void { const a = mayOpen(f, io, buf) orelse return; var w = a.interface; try w.flush(); }
+        \\fn inPlace(f: Io.File, io: Io, buf: []u8) !void { var a = open(f, io, buf); const w = &a.interface; try w.flush(); }
+        \\fn mine(p: *std.Io.Writer) !void { const a = writer(p); const w = a.interface; try w.flush(); }
+        \\const elsewhere = @import("log.zig").open;
+        \\fn unknown(io: Io, buf: []u8) !void { const a = elsewhere(io, buf); var w = a.interface; try w.flush(); }
+    ,
+        \\6:85 a.interface
+        \\7:92 a.interface
+        \\8:102 a.interface
+        \\9:106 a.interface
         \\
     );
 }
