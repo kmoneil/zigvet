@@ -784,6 +784,9 @@ pub const Finding = struct {
         /// For a call of a generic function: the `@hasDecl` in it, as
         /// written, and its line.
         through: ?struct { check: []const u8, line: usize },
+        /// For a function `std.json` asks its type for (#550), which is
+        /// then what is reported: what becomes of the type's values.
+        hook: ?enum { written, read } = null,
     };
 
     pub const Skipped = struct {
@@ -1192,6 +1195,7 @@ fn writeMoot(w: *Writer, m: Finding.Moot) Writer.Error!void {
 
 /// unseen's message: the `@hasDecl` that is always false, and why.
 fn writeUnseen(w: *Writer, u: Finding.Unseen) Writer.Error!void {
+    if (u.hook) |done| return w.print("std.json never calls this `{s}`: it is not `pub`, so `{s}`, which std.json asks for it with, does not see it, and the value is {t} as if it had none, with nothing said", .{ u.name, u.by, done });
     if (u.through) |through| {
         try w.print("`{s}` makes `{s}` on line {d} always false: ", .{ u.call, through.check, through.line });
     } else {

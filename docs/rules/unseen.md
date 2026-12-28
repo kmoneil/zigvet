@@ -77,6 +77,39 @@ caller that gives on a parameter of its own, `left(src)` or
 once for each name asked of it, at the first call that gives it: one `pub`
 is missing, however many calls there are.
 
+### What std.json asks for
+
+`std.json` asks a type for its hooks the same way, with `std.meta.hasFn`:
+`jsonStringify` when it writes a value, `jsonParse` and `jsonParseFromValue`
+when it reads one. It goes on as if there were none when it sees none, so a
+hook declared without `pub` is never called
+([#550](https://github.com/kmoneil/zigvet/issues/550)):
+
+```zig
+const Secret = struct {
+    text: []const u8,
+
+    fn jsonStringify(_: Secret, jws: anytype) !void {
+        try jws.write("***");
+    }
+};
+```
+
+A `Secret` is written `{"text":"hunter2"}`, in full. The report is on the
+hook's name. It has to be made for `std.json`: declared in the type it is
+for, `jsonStringify` with two parameters, the type or a pointer to it and
+an `anytype` or a `*std.json.Stringify`, returning nothing but an error;
+the other two with three parameters, returning the type.
+
+Not reported: a helper that shares the name (`fn jsonStringify(gpa:
+Allocator, s: []const u8) ![]const u8`); a hook whose name the file writes
+anywhere else, for this type or another, which may call it or hand it on
+(`pub const jsonParse = Lenient(@This()).jsonParse;`); and one of an
+untagged union or an `opaque`, which `std.json` does not compile without
+it. Nor is a `format` without `pub`, since `{f}` is then a compile error.
+
+### What it leaves alone
+
 Not reported:
 
 - a type that does not declare the name at all, which is what
@@ -104,6 +137,12 @@ For a call of the function that asks:
 path:line:col: unseen: `Sized(Shape)` makes `@hasDecl(S, "neoSize")` on line 22 always false: `neoSize` on line 4 is not `pub`, and `@hasDecl` sees only `pub` declarations, in its own file too, so what it guards never runs
 ```
 
+For a hook of `std.json`:
+
+```
+path:line:col: unseen: std.json never calls this `jsonStringify`: it is not `pub`, so `@hasDecl`, which std.json asks for it with, does not see it, and the value is written as if it had none, with nothing said
+```
+
 ## Found in real code
 
 Over Zig 0.17.1's standard library and compiler sources, eleven
@@ -120,5 +159,9 @@ type, it reports 34 types and names, in 20 files. Most are tests: a fake
 handed to generic code, whose callbacks the code asks for and never calls.
 One is a behavior test of Zig's own, which passes a command to be
 serialized and, on 0.17.1, serializes nothing.
+
+A hook of `std.json` without `pub` is rare: in 1,088 public files that
+declare one, it reports none. Whoever makes the slip most likely sees it in
+the output, unless what the hook hides is the point, as above.
 
 [All rules](index.md)

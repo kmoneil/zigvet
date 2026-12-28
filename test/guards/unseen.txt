@@ -78,3 +78,51 @@ file src/unseen.zig
 == a type is looked for among the first given
 -                if (found.count() == most_given) return found;
 +                if (false and found.count() == most_given) return found;
+
+== a hook of std.json that is pub (#550)
+-        if (proto.visib_token != null) return null;
++        if (false and proto.visib_token != null) return null;
+
+== a function that shares a hook's name (#550)
+-        if (!h.isMeant(hook, node, proto)) return null;
++        if (false and !h.isMeant(hook, node, proto)) return null;
+
+== a hook the file names elsewhere (#550)
+-        if (h.isNamed(hook)) return null;
++        if (false and h.isNamed(hook)) return null;
+
+== one of a type std.json refuses (#550)
+-        if (isRefused(t.tree, container)) return false;
++        if (false and isRefused(t.tree, container)) return false;
+
+== an opaque, which it refuses (#550)
+-        .keyword_opaque => true,
++        .keyword_opaque => false,
+
+== more parameters than std.json gives (#550)
+-            if (count == takes) return false;
++            if (count == takes) break;
+
+== fewer parameters than std.json gives (#550)
+-        if (count != takes) return false;
++        if (false and count != takes) return false;
+
+== a jsonParse that makes another type (#550)
+-        if (hook != .jsonStringify) return isType(t, result, .itself, container);
++        if (hook != .jsonStringify) return true;
+
+== a jsonStringify that returns something (#550)
+-        if (!syntax.isName(t.tree, result, "void")) return false;
++        if (false and !syntax.isName(t.tree, result, "void")) return false;
+
+== a jsonStringify of another type (#550)
+-        return isType(t, given[0] orelse return false, .either, container) and isStringify(t.tree, given[1]);
++        return isStringify(t.tree, given[1]);
+
+== a jsonStringify that is given no Stringify (#550)
+-        return isType(t, given[0] orelse return false, .either, container) and isStringify(t.tree, given[1]);
++        return isType(t, given[0] orelse return false, .either, container);
+
+== a pointer to something else than a Stringify (#550)
+-    return syntax.lastNameIs(tree, pointed, "Stringify");
++    return pointed == pointed;
