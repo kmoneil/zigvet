@@ -94,6 +94,7 @@ allocator copied while the original goes on allocating.
 |---|---|---|
 | [opath](opath.md) | A directory opened without `.iterate = true`, then listed, synced through its handle, or given new permissions or a new owner | Linux opens it with `O_PATH`, where each of those is `EBADF`: a panic in Debug and `error.Unexpected` otherwise, while the same code passes on macOS |
 | [tail](tail.md) | `@call(.always_tail, ...)` with nothing before it that tests `builtin.zig_backend` | Zig's own x86_64 backend, the Debug default on x86_64 Linux, makes no tail calls: every Debug build there fails to compile, a library's consumers' too, while macOS and every release build pass |
+| [seeded](seeded.md) | A function that makes a generator from a seed it is given and returns, or stores through a parameter, what it draws as a `usize` (`random.uintLessThan(usize, n)`), or by `enumValue` or `shuffle`, which draw an index as one | A `usize` takes 8 bytes from the generator on a 64-bit target and 4 on wasm32: the same seed gives other data there, so a digest of it differs and a seed that fails cannot be run again |
 
 ## Builds and tests
 

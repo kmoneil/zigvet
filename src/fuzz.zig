@@ -249,27 +249,32 @@ const Corpus = struct {
     fn input(corpus: *const Corpus, arena: Allocator, number: u64) Allocator.Error!Files {
         var prng: std.Random.DefaultPrng = .init(number);
         const random = prng.random();
-        const case = &corpus.cases[random.uintLessThan(usize, corpus.cases.len)];
+        const case = &corpus.cases[below(random, corpus.cases.len)];
         var tokens: std.ArrayList(Piece) = .empty;
         try tokens.appendSlice(arena, case.tokens);
-        for (0..random.intRangeAtMost(usize, 1, 4)) |_| {
+        for (0..1 + below(random, 4)) |_| {
             if (tokens.items.len == 0) break;
-            const at = random.uintLessThan(usize, tokens.items.len);
-            const some = random.intRangeAtMost(usize, 1, @min(3, tokens.items.len - at));
+            const at = below(random, tokens.items.len);
+            const some = 1 + below(random, @min(3, tokens.items.len - at));
             switch (random.uintLessThan(u8, 5)) {
                 0 => tokens.replaceRangeAssumeCapacity(at, some, &.{}),
                 1 => try tokens.insertSlice(arena, at, try arena.dupe(Piece, tokens.items[at..][0..some])),
-                2 => std.mem.swap(Piece, &tokens.items[at], &tokens.items[random.uintLessThan(usize, tokens.items.len)]),
+                2 => std.mem.swap(Piece, &tokens.items[at], &tokens.items[below(random, tokens.items.len)]),
                 // Some of another case's, before what is there or for it.
                 else => |how| {
-                    const other = corpus.cases[random.uintLessThan(usize, corpus.cases.len)].tokens;
-                    const from = random.uintLessThan(usize, other.len);
-                    const taken = other[from..][0..random.intRangeAtMost(usize, 1, @min(8, other.len - from))];
+                    const other = corpus.cases[below(random, corpus.cases.len)].tokens;
+                    const from = below(random, other.len);
+                    const taken = other[from..][0 .. 1 + below(random, @min(8, other.len - from))];
                     try tokens.replaceRange(arena, at, if (how == 3) 0 else some, taken);
                 },
             }
         }
         return .{ .case = try textOf(arena, tokens.items), .caller = case.caller };
+    }
+
+    /// A number under `n`, the same on every target.
+    fn below(random: std.Random, n: usize) usize {
+        return @intCast(random.uintLessThan(u64, n));
     }
 
     /// The case `edit` is of, with it made.

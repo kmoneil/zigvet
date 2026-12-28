@@ -1,0 +1,133 @@
+# seeded's guards: each what keeps a report out, or in, and the edit that
+# takes it away. Run with scripts/guardcheck.sh; with any one of them gone,
+# a test must fail.
+file src/seeded.zig
+
+== a generator is made from one seed
+-    if (call.ast.params.len != 1 or !syntax.lastNameIs(tree, call.ast.fn_expr, "init") and tree.nodeTag(call.ast.fn_expr) != .enum_literal) return null;
++    if (!syntax.lastNameIs(tree, call.ast.fn_expr, "init") and tree.nodeTag(call.ast.fn_expr) != .enum_literal) return null;
+
+== one of std's generators, by its type
+-    for (generators) |generator| if (std.mem.eql(u8, name, generator)) return call.ast.params[0];
++    if (name.len > 0) return call.ast.params[0];
+
+== a generator that names its type in the call
+-        .field_access => tree.nodeData(call.ast.fn_expr).node_and_token[0],
++        .field_access => return null,
+
+== a seed is a parameter, not a number
+-        return given;
++        return given or !n.outside;
+
+== a seed through a local
+-                given = n.by(init, depth + 1) or given;
++                _ = init;
+
+== no more of a seed is read than so much
+-            if (n.left == 0 or depth > deepest) n.outside = true;
++            if (depth > deepest) n.outside = true;
++            if (n.left == 0) n.left = most_seed;
+
+== the clock, or another generator, in a seed
+-            return named.by(seed, 0) and !named.outside;
++            return named.by(seed, 0) or named.outside;
+
+== a parameter named io
+-    if (std.mem.eql(u8, name, "io")) return true;
++    if (std.mem.eql(u8, name, "random")) return true;
+
+== a parameter that is an Io by its type
+-    return std.mem.endsWith(u8, written, "Random") or std.mem.endsWith(u8, written, "Io");
++    return std.mem.endsWith(u8, written, "Random");
+
+== a generator of the caller's
+-    return std.mem.endsWith(u8, written, "Random") or std.mem.endsWith(u8, written, "Io");
++    return std.mem.endsWith(u8, written, "Io");
+
+== a function that checks what it draws
+-        if (draws.checks) return;
++        if (false and draws.checks) return;
+
+== one that hands the generator to one that checks
+-        d.checks = d.checks or isChecker(d.t, function);
++        d.checks = d.checks or (depth == 0 and isChecker(d.t, function));
+
+== an error it names is a check
+-            if (tree.nodeTag(value) == .error_value and !std.mem.eql(u8, tree.tokenSlice(tree.lastToken(value)), "OutOfMemory")) return true;
++            if (false and tree.nodeTag(value) == .error_value and !std.mem.eql(u8, tree.tokenSlice(tree.lastToken(value)), "OutOfMemory")) return true;
+
+== want of memory is no check
+-            if (tree.nodeTag(value) == .error_value and !std.mem.eql(u8, tree.tokenSlice(tree.lastToken(value)), "OutOfMemory")) return true;
++            if (tree.nodeTag(value) == .error_value) return true;
+
+== an expect is a check
+-        for ([_][]const u8{ "expect", "check", "verify" }) |start| if (std.mem.startsWith(u8, name, start)) return true;
++        for ([_][]const u8{ "check", "verify" }) |start| if (std.mem.startsWith(u8, name, start)) return true;
+
+== a check is one by its name
+-        for ([_][]const u8{ "expect", "check", "verify" }) |start| if (std.mem.startsWith(u8, name, start)) return true;
++        for ([_][]const u8{"expect"}) |start| if (std.mem.startsWith(u8, name, start)) return true;
+
+== what returns nothing, or a yes or no, gives no data
+-    for ([_][]const u8{ "void", "noreturn", "bool" }) |name| if (syntax.isName(tree, of, name)) return false;
++    for ([_][]const u8{"void"}) |name| if (syntax.isName(tree, of, name)) return false;
+
+== what main returns is how the program ended
+-    if (std.mem.eql(u8, types.fnName(tree, function), "main")) return false;
++    if (std.mem.eql(u8, types.fnName(tree, function), "")) return false;
+
+== what stores its draws through a parameter gives them
+-        const gives: Gives = if (returnsData(tree, function)) .returns else if (draws.stored) .writes else return;
++        const gives: Gives = if (returnsData(tree, function)) .returns else if (false and draws.stored) .writes else return;
+
+== what stores none of them gives none
+-        const gives: Gives = if (returnsData(tree, function)) .returns else if (draws.stored) .writes else return;
++        const gives: Gives = if (returnsData(tree, function)) .returns else .writes;
+
+== a draw is reported once, whoever hands on the generator
+-        if ((try r.reported.getOrPut(r.arena, first.call)).found_existing) return;
++        _ = try r.reported.getOrPut(r.arena, first.call);
+
+== a draw of a width that is the same everywhere
+-        return if (sized) .{ .call = node, .from = from, .kind = kind } else null;
++        return if (sized or true) .{ .call = node, .from = from, .kind = kind } else null;
+
+== a draw from another generator
+-                if (!names.lead(tree, draw.from)) continue;
++                if (names.len == 0) continue;
+
+== a function that hands the generator on is read once
+-        if (depth > deepest or (try d.seen.getOrPut(d.arena, function)).found_existing) return;
++        if (depth > deepest) return;
+
+== the draws of a function that is handed the generator
+-            return d.in(function, tree.tokenSlice(token), depth + 1);
++            return if (token == 0) d.in(function, tree.tokenSlice(token), depth + 1);
+
+== a method called on a generator's holder is no generator
+-                if (!syntax.lastNameIs(tree, call.ast.fn_expr, "random") or tree.nodeTag(call.ast.fn_expr) != .field_access) return false;
++                if (tree.nodeTag(call.ast.fn_expr) != .field_access) return false;
+
+== a value that holds the generator
+-        for (made.ast.fields) |field| if (n.lead(tree, field)) return true;
++        _ = made;
+
+== no more generators are asked about than so many
+-            if (n.asked == most_names) return false;
++            if (n.asked == most_names) n.asked = 0;
+
+== what a draw is in, and not what it decides the place of
+-            return value == child and isHanded(t, function, target);
++            return (value == child or true) and isHanded(t, function, target);
+
+== a local of the function's own is not given
+-    if (types.parameter(tree, function, name) != null) return root != target;
++    if (types.parameter(tree, function, name) != null or t.isLocal(root)) return root != target;
+
+== a capture of what the function was handed
+-        return types.parameter(tree, function, tree.tokenSlice(tree.nodeMainToken(over))) != null;
++        return false and types.parameter(tree, function, tree.tokenSlice(tree.nodeMainToken(over))) != null;
+
+== a cast of any number there is keeps its low half
+-        const cast = if (d.kind == .any) "@truncate" else "@intCast";
++        const cast = "@intCast";
