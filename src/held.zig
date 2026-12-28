@@ -42,7 +42,13 @@ const growing = [_][]const u8{
 const detaching = [_][]const u8{ "clone", "toOwnedSlice", "toOwnedSliceSentinel" };
 
 pub fn isGrowing(name: []const u8) bool {
-    return oneOf(name, &growing) or oneOf(name, &detaching);
+    return isAdding(name) or oneOf(name, &detaching);
+}
+
+/// Whether the method `name` of a container takes memory for it, and none
+/// apart from it.
+pub fn isAdding(name: []const u8) bool {
+    return oneOf(name, &growing);
 }
 
 /// How far calls to the file's own functions, and locals stored in other

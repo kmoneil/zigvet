@@ -47,16 +47,12 @@ file src/cancel.zig
 +    for (helper.ast.params) |param| if (true or namesIo(tree, param)) return true;
 
 == a callee of the file's own only when its written set names Canceled (#426)
--        return holdsCanceled(t, errorSetOf(tree, fn_decl) orelse return false, 0);
-+        return errorSetOf(tree, fn_decl) == null or true;
+-        return errors.holds(t, errors.setOf(tree, fn_decl) orelse return false, .canceled);
++        return errors.setOf(tree, fn_decl) == null or true;
 
 == never a cancel or an await of the file's own (#426)
 -        if (std.mem.eql(u8, name, "cancel") or std.mem.eql(u8, name, "await")) return false;
 +        if (false and (std.mem.eql(u8, name, "cancel") or std.mem.eql(u8, name, "await"))) return false;
-
-== a Cancelable only std's (#426)
--            if (t.namesStd(set, &.{ "std", "Io", "Cancelable" }, 0)) return true;
-+            if (true or t.namesStd(set, &.{ "std", "Io", "Cancelable" }, 0)) return true;
 
 == a merge is known whole only when its first part is (#425)
 -            return isKnown(t, lhs, depth + 1) and isKnown(t, rhs, depth + 1);
@@ -292,3 +288,9 @@ file src/types.zig
 == a Client only std's: a name's path ends at std (#304)
 -                if (path.len == 1 and syntax.isName(tree, node, "std")) return true;
 +                if (path.len == 1) return true;
+
+file src/errors.zig
+
+== a Cancelable only std's (#426)
+-            if (t.namesStd(set, known.set(), 0)) return true;
++            if (true or t.namesStd(set, known.set(), 0)) return true;

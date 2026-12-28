@@ -16,7 +16,7 @@ a buffered writer never flushed, tests that never run. `go vet` is the
 closest analog: not style, which `zig fmt` and the existing linters cover,
 but silent wrongness.
 
-- **Forty-nine rules.** Thirty-five have found real bugs: in Zig's own standard
+- **Fifty rules.** Thirty-five have found real bugs: in Zig's own standard
   library and compiler, in well-known open-source Zig projects, and in
   application code.
 - **Syntax only.** No build, no configuration. It reads Zig's standard
@@ -215,6 +215,7 @@ allocator copied while the original goes on allocating.
 | Rule | Catches | What goes wrong |
 |---|---|---|
 | [cancel](docs/rules/cancel.md) | In a task's loop, an `Io` call whose error is dropped with `catch {}` or `catch continue`; anywhere, a wait whose error is returned as another (`io.sleep(...) catch return error.Timeout`), or any `Io` call's in a function whose error set is written out; a wait answered with a value (`lock(io) catch return false`) | `error.Canceled` comes once, so the loop runs on and the cancel waits for good; renamed, a canceled task says it timed out and its caller retries; answered, the caller is told the wait finished and its loop runs on past the cancel |
+| [lost](docs/rules/lost.md) | `catch {}` or `catch return` on a call that adds to a list or a map the caller keeps (`r.refs.append(gpa, id) catch {}`), in a function that can return the error itself, or in one of the file's own whose callers all can | When memory runs out the item is not added, nothing says so, and what the caller goes on with looks complete |
 | [fit](docs/rules/fit.md) | A number printed into a buffer too small for it, under `catch unreachable` | A panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast |
 
 ### Silently wrong results
