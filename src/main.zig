@@ -756,6 +756,7 @@ test {
     _ = @import("digits.zig");
     _ = @import("backward.zig");
     _ = @import("lost.zig");
+    _ = @import("seeded.zig");
     _ = @import("calls.zig");
     _ = @import("errors.zig");
     _ = @import("leak.zig");

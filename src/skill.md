@@ -47,8 +47,8 @@ tested: the first trips its rule, and the fix reports nothing.
   arena in a loop over its memory.
 - grow: a pointer into a list's items or a map's values, taken before a
   call that can move them and used after it.
-- copy: a `std.Io.Writer` or `Reader` interface copied out of the struct
-  it belongs to.
+- copy: a `std.Io.Writer` or `Reader` interface copied out of its
+  struct.
 - gone: a value read through after a statement before it in its block
   released it (`s.destroy();`, then `s.id`).
 - refill: a place freed, then given new memory by something that can
@@ -97,12 +97,10 @@ tested: the first trips its rule, and the fix reports nothing.
   enum left open with `_`, which panics for a value it has no name for.
 - race: a container-level optional holding atomics or a lock, asked
   whether it is null by value.
-- wrap: a test for unsigned wraparound after a plain `+`, which panics
-  rather than wraps.
-- narrow: a `u8` or `u16` plus a constant as an index, a `usize`
-  argument or a wider place's value, computed narrow, then widened.
-- counter: a `u8` or `u16` counter stepped while it is less than the
-  `.len` of the slice it walks.
+- wrap: a test for wraparound after a plain `+`, which panics instead.
+- narrow: a `u8` or `u16` plus a constant, computed narrow, then widened
+  to an index, an argument or a wider place.
+- counter: a `u8` or `u16` counter stepped while under a slice's `.len`.
 - remainder: a remainder by hand, `x - @divFloor(x, d) * d`, whose
   product overflows near the type's minimum.
 - parsed: an `i64` from `parseInt` in a plain `-` or `+` with nothing
@@ -119,6 +117,8 @@ tested: the first trips its rule, and the fix reports nothing.
   synced or given new permissions, which Linux refuses.
 - tail: `@call(.always_tail, ...)` with nothing that tests the backend,
   which every Debug build on x86_64 Linux fails to compile.
+- seeded: data made from a seed by draws of a `usize`, which differ on a
+  32-bit target.
 - cached: a build script lists a directory, probes a path, runs a
   program or reads the environment, the configure cache not told; a
   cached run step given a path as a string.
@@ -1690,6 +1690,35 @@ const tail: std.lang.CallModifier = if (builtin.zig_backend == .stage2_llvm) .al
 pub fn scan(xs: []const u8, i: usize) usize {
     if (i >= xs.len or xs[i] == 0) return i;
     return @call(tail, scan, .{ xs, i + 1 });
+}
+```
+
+### seeded
+
+A function makes a generator from a seed it is given, and returns, or
+stores through a parameter, what it draws as a `usize`. A `usize` takes 8
+bytes from the generator on a 64-bit target and 4 on a 32-bit one, such as
+wasm32, so the same seed gives other data there: a digest of it differs,
+and a seed that fails cannot be run again. `enumValue` and `shuffle` draw
+an index as a `usize`. Reported once a function, at the first such draw.
+
+```zig
+pub fn drawn(seed: u64, out: *[10]usize) void {
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const random = prng.random();
+    for (out) |*n| n.* = random.uintLessThan(usize, 1000);
+}
+```
+
+Draw a `u64` and cast it, which gives on every target what a `usize` gives
+on a 64-bit one; `@truncate` for `int`. For the other two there are
+`enumValueWithIndex(E, u64)` and `shuffleWithIndex(T, items, u64)`.
+
+```zig
+pub fn drawn(seed: u64, out: *[10]usize) void {
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const random = prng.random();
+    for (out) |*n| n.* = @intCast(random.uintLessThan(u64, 1000));
 }
 ```
 

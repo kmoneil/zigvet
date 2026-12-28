@@ -14,7 +14,7 @@ const quoted = @import("quoted.zig");
 
 /// Every rule, by the one lowercase word that names it in reports and in
 /// allow comments.
-pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot, unseen, shallow, mixed, untested, unequal, digits, backward, lost };
+pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot, unseen, shallow, mixed, untested, unequal, digits, backward, lost, seeded };
 
 /// Where a value made on the stack leaves the function that made it, or,
 /// for `outer_local` and `branch_local`, the turn of the loop or the
@@ -111,6 +111,7 @@ pub const Finding = struct {
         digits: Digits,
         backward: Backward,
         lost: Lost,
+        seeded: Seeded,
         allow: Allow,
     };
 
@@ -131,6 +132,20 @@ pub const Finding = struct {
         via: []const u8 = "",
         lender: []const u8 = "",
         frees: bool = false,
+    };
+
+    pub const Seeded = struct {
+        /// `random.uintLessThan(usize, 1000)`
+        draw: []const u8,
+        /// The function whose data the seed names.
+        function: []const u8,
+        /// Whether it stores that through a parameter, and does not return
+        /// it.
+        writes: bool,
+        /// Whether the draw is of an index std draws as a `usize`.
+        index: bool,
+        /// How many more such draws there are for it.
+        others: usize,
     };
 
     pub const Lost = struct {
@@ -889,6 +904,7 @@ pub const Finding = struct {
             .digits => .digits,
             .backward => .backward,
             .lost => .lost,
+            .seeded => .seeded,
             .allow => null,
         };
     }
@@ -1119,6 +1135,7 @@ fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .digits => |d| try writeDigits(w, d),
         .backward => |b| try writeBackward(w, b),
         .lost => |l| try writeLost(w, l),
+        .seeded => |s| try writeSeeded(w, s),
         .mixed => |m| try w.print("Zig groups this as `{s}`: `&`, `^` and `|` share one precedence, left to right, where C, Rust and Python bind `&` tighter than `^` and `^` tighter than `|`, and read `{s}`", .{ m.zig, m.c }),
         .remainder => |r| try w.print("`{s}` is `@mod({s}, {s})` by hand, and its product overflows for `{s}` near its type's minimum, where `@mod` gives the answer: a panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast", .{ r.expression, r.dividend, r.divisor, r.dividend }),
         .allow => |a| switch (a) {
@@ -1190,6 +1207,14 @@ fn writeBackward(w: *Writer, b: Finding.Backward) Writer.Error!void {
     try w.writeAll(", and nothing before the loop rules that out");
     if (b.line) |line| try w.print(", nor before the call on line {d}", .{line});
     try w.print(": a panic in Debug and ReleaseSafe, and some 2^64 turns in ReleaseFast, past the end of `{s}`", .{b.slice});
+}
+
+/// seeded's message: what the seed names, and why it is not the same thing
+/// everywhere.
+fn writeSeeded(w: *Writer, s: Finding.Seeded) Writer.Error!void {
+    try w.print("`{s}` {s} data made from a seed, and `{s}` draws {s}", .{ s.function, if (s.writes) "writes" else "returns", s.draw, if (s.index) "its index as a `usize`" else "a `usize`" });
+    if (s.others > 0) try w.print(", as {d} more here do{s}", .{ s.others, if (s.others == 1) "es" else "" });
+    try w.writeAll(": 8 bytes from the generator on a 64-bit target and 4 on a 32-bit one, such as wasm32, where the same seed then gives other data");
 }
 
 /// lost's message: what goes without what, and who could have been told.
