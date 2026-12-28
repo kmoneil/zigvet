@@ -64,7 +64,10 @@ Leaving the function:
   element or field read out of a local made with an initializer that
   holds it (`whole[i]` of `const whole = [_][]const T{ &.{}, &.{f()} };`),
   a `std` call that returns part of its argument
-  (`std.fmt.bufPrint(&buf, ...)`, `std.mem.trim(u8, &buf, " ")`), a `std`
+  (`std.fmt.bufPrint(&buf, ...)`, `std.mem.trim(u8, &buf, " ")`), with that
+  argument behind any of these too
+  (`std.mem.trim(u8, std.fmt.bufPrint(&buf, ...) catch "", " ")`,
+  [#553](https://github.com/kmoneil/zigvet/issues/553)), a `std`
   reader or writer made over it (`file.writer(io, &buf)`), or what its
   `buffered()` returns (`var w: std.Io.Writer = .fixed(&buf); ...
   return w.buffered();`), memory from an

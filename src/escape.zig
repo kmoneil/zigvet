@@ -19,7 +19,8 @@
 //! argument or of the receiver (`ctx.render(.{ .errors = &errs })`,
 //! `buffer.reader()`), and reports a
 //! value that is the address or a slice of stack memory whose contents are
-//! not comptime-known.
+//! not comptime-known. What such a call is given is followed the same way,
+//! back through a `catch`, an `if` and the like (#553).
 //!
 //! A struct's field is known to be an array when the file declares the
 //! struct: a type is resolved by name through the containers around where it
@@ -1500,6 +1501,20 @@ const Rule = struct {
                 return r.stackSource(operand, depth);
             },
             .call_one, .call_one_comma, .call, .call_comma => r.callSource(node, depth),
+            // What a call is given, or what is sliced, may be one of
+            // several: `trim(u8, bufPrint(&buf, ...) catch "", " ")` (#553).
+            .@"try",
+            .@"catch",
+            .@"orelse",
+            .if_simple,
+            .@"if",
+            .@"switch",
+            .switch_comma,
+            .block_two,
+            .block_two_semicolon,
+            .block,
+            .block_semicolon,
+            => r.leafSource(node, depth),
             else => null,
         };
     }
@@ -3915,6 +3930,53 @@ test "through a file's own function that returns a slice argument, part of one, 
         \\14:76 address of local 'buf' -> f through return
         \\
     );
+}
+
+test "what a call is given or what is sliced, behind a catch, a try, an if and the like (#553)" {
+    try expectEscapes(
+        \\const std = @import("std");
+        \\fn caught(n: u8) []const u8 { var buf: [9]u8 = undefined; return std.mem.trim(u8, std.fmt.bufPrint(&buf, " {d} ", .{n}) catch "", " "); }
+        \\fn tried(n: u8) ![]const u8 { var buf: [9]u8 = undefined; return std.mem.trim(u8, try std.fmt.bufPrint(&buf, " {d} ", .{n}), " "); }
+        \\fn own(n: u8) []const u8 { var buf: [9]u8 = undefined; return rest(std.fmt.bufPrint(&buf, " {d} ", .{n}) catch ""); }
+        \\fn through(n: u8) []const u8 { var buf: [9]u8 = undefined; return Text.rest(std.fmt.bufPrint(&buf, " {d} ", .{n}) catch ""); }
+        \\fn rest(s: []const u8) []const u8 { return s[1..]; }
+        \\const Text = struct { fn rest(s: []const u8) []const u8 { return s[1..]; } };
+        \\fn chosen(long: bool) []const u8 { var a: [9]u8 = undefined; var b: [4]u8 = undefined; return std.mem.trim(u8, if (long) &a else b[0..2], " "); }
+        \\fn switched(n: u8) []const u8 { var buf: [9]u8 = undefined; return std.mem.trim(u8, switch (n) { 0 => "", else => buf[0..n] }, " "); }
+        \\fn block(n: u8) []const u8 { return std.mem.trim(u8, blk: { var buf: [9]u8 = undefined; buf[0] = n; break :blk &buf; }, " "); }
+        \\fn either(text: ?[]const u8) []const u8 { var buf: [9]u8 = undefined; return std.mem.trim(u8, text orelse &buf, " "); }
+        \\fn sliced(n: u8) ![]const u8 { var buf: [9]u8 = undefined; return (try std.fmt.bufPrint(&buf, " {d} ", .{n}))[1..]; }
+        \\fn twice(n: u8) []const u8 { var buf: [9]u8 = undefined; return std.mem.trimEnd(u8, std.mem.trimStart(u8, std.fmt.bufPrint(&buf, " {d} ", .{n}) catch "", " "), " "); }
+        \\fn local(n: u8) []const u8 { var buf: [9]u8 = undefined; const text = std.mem.trim(u8, std.fmt.bufPrint(&buf, " {d} ", .{n}) catch "", " "); return text; }
+        \\fn over(long: bool) std.Io.Writer { var a: [9]u8 = undefined; var b: [4]u8 = undefined; return .fixed(if (long) &a else &b); }
+    ,
+        \\2:100 address of local 'buf' -> caught through return
+        \\3:104 address of local 'buf' -> tried through return
+        \\4:85 address of local 'buf' -> own through return
+        \\5:94 address of local 'buf' -> through through return
+        \\8:122 address of local 'a' -> chosen through return
+        \\9:115 slice of local 'buf' -> switched through return
+        \\10:112 address of local 'buf' -> block through return
+        \\11:107 address of local 'buf' -> either through return
+        \\12:89 address of local 'buf' -> sliced through return
+        \\13:124 address of local 'buf' -> twice through return
+        \\14:105 address of local 'buf' -> local through return
+        \\15:113 address of local 'a' -> over through return
+        \\
+    );
+}
+
+test "not reported behind a catch or an if: memory the caller gave, a literal, another argument, a length (#553)" {
+    try expectEscapes(
+        \\const std = @import("std");
+        \\fn given(buf: []u8, n: u8) []const u8 { return std.mem.trim(u8, std.fmt.bufPrint(buf, " {d} ", .{n}) catch "", " "); }
+        \\fn literals(on: bool) []const u8 { return std.mem.trim(u8, if (on) "on " else "off", " "); }
+        \\fn default(text: ?[]const u8) []const u8 { return std.mem.trim(u8, text orelse "", " "); }
+        \\fn cut(text: []const u8, n: u8) []const u8 { var buf: [9]u8 = undefined; return std.mem.trim(u8, text, std.fmt.bufPrint(&buf, "{d}", .{n}) catch ""); }
+        \\fn length(n: u8) usize { var buf: [9]u8 = undefined; return std.mem.trim(u8, std.fmt.bufPrint(&buf, " {d} ", .{n}) catch "", " ").len; }
+        \\fn allocated(gpa: std.mem.Allocator, n: u8) ![]const u8 { var buf: [9]u8 = undefined; return gpa.dupe(u8, std.mem.trim(u8, try std.fmt.bufPrint(&buf, " {d} ", .{n}), " ")); }
+        \\fn asked(n: u8) []const u8 { var buf: [9]u8 = undefined; return std.mem.trim(u8, if (std.fmt.bufPrint(&buf, "{d}", .{n})) |_| "fits" else |_| "", " "); }
+    , "");
 }
 
 test "not reported: a slice argument's length, another parameter, an array by value, memory the caller gave (#257)" {
