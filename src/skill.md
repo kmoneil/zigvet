@@ -114,7 +114,7 @@ tested: the first trips its rule, and the fix reports nothing.
 - moot: `x -| 1` after `assert(x != 0)`, which wraps in ReleaseFast.
 - mixed: `a | b & c`, which Zig groups as `(a | b) & c`.
 - lenient: a Content-Length read with `parseInt`, which takes `+5`.
-- unseen: `@hasDecl` of a non-`pub` declaration, always false.
+- unseen: `@hasDecl`, or `std.json`, asks for what is not `pub`.
 - opath: a directory opened without `.iterate = true`, then listed,
   synced or given new permissions, which Linux refuses.
 - tail: `@call(.always_tail, ...)` with nothing that tests the backend,
@@ -1548,6 +1548,11 @@ saw its own file's), so the test is always false and what it guards
 never runs. Where `T` is a function's parameter, or the `@TypeOf` an
 `anytype` one, the report is on the first call that gives such a type
 (`Sized(Shape)`) or a value of one (`draw(Shape{})`).
+
+`std.json` asks a type for `jsonStringify`, `jsonParse` and
+`jsonParseFromValue` the same way, so one declared without `pub` is never
+called, and the value is written or read as if it had none: what it was to
+mask is written in full. That report is on the hook's name.
 
 ```zig
 const Shape = struct {

@@ -40,6 +40,15 @@
 //! parameter of its own is followed to its calls. Each type is reported
 //! once for each name asked of it, at the first call found.
 //!
+//! std asks too. `std.json` looks in a type for `jsonStringify`,
+//! `jsonParse` and `jsonParseFromValue` with `std.meta.hasFn`, and goes on
+//! as if there were none when it sees none: what one without `pub` was
+//! there to mask is written in full (#550). Reported is the name of such a
+//! function that is made for `std.json`: a type's own, with the parameters
+//! and the result `std.json` calls for, which the file names nowhere else,
+//! so that nothing can call it. Not one of an untagged union or an opaque,
+//! which `std.json` refuses to compile without it.
+//!
 //! Not reported: a type that does not declare the name at all, which is
 //! what `@hasDecl` is for; a type of another file; a `@hasDecl` that is an
 //! argument of an `assert` or an `expect...`, with or without a `!`, which
@@ -75,8 +84,10 @@ const most_given = 128;
 pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
     var file: File = .{ .arena = arena, .t = t, .calls = .{ .arena = arena, .t = t, .tests = true } };
     var said: std.AutoHashMapUnmanaged(struct { Node.Index, Ast.TokenIndex }, void) = .empty;
+    var hooks: Hooks = .{ .t = t };
     for (0..t.tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
+        if (try hooks.finding(arena, node)) |found| try findings.append(arena, found);
         const asked = Asked.of(t, node) orelse continue;
         if (isCheck(t, node, true)) continue;
         switch (typeNamed(t, asked.type, asked.reach, 0) orelse continue) {
@@ -152,6 +163,107 @@ const Asked = struct {
         return if (proto.visib_token == null) proto.name_token else null;
     }
 };
+
+/// What `std.json` asks a type for by its name, and calls when it is seen.
+const Hook = enum { jsonStringify, jsonParse, jsonParseFromValue };
+
+/// The functions of a file that are there for `std.json` to call, and that
+/// it does not see.
+const Hooks = struct {
+    t: Types,
+    /// Whether the file names each other than to declare it, once asked.
+    named: std.EnumArray(Hook, ?bool) = .initFill(null),
+
+    /// The finding for `node`, when it is one: with no `pub`, and named
+    /// nowhere else in the file, which could call it or hand it on.
+    fn finding(h: *Hooks, arena: Allocator, node: Node.Index) Allocator.Error!?Finding {
+        const tree = h.t.tree;
+        if (tree.nodeTag(node) != .fn_decl) return null;
+        var buffer: [1]Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, tree.nodeData(node).node_and_node[0]).?;
+        if (proto.visib_token != null) return null;
+        const name_token = proto.name_token orelse return null;
+        const hook = std.meta.stringToEnum(Hook, tree.tokenSlice(name_token)) orelse return null;
+        if (!h.isMeant(hook, node, proto)) return null;
+        if (h.isNamed(hook)) return null;
+        return .{
+            .offset = tree.tokenStart(name_token),
+            .hint = try hintFor(arena, "@hasDecl"),
+            .detail = .{ .unseen = .{
+                .call = @tagName(hook),
+                .name = @tagName(hook),
+                .line = try h.t.lineOf(name_token),
+                .through = null,
+                .hook = if (hook == .jsonStringify) .written else .read,
+            } },
+        };
+    }
+
+    /// Whether `fn_decl` is what `std.json` calls `hook`, for the type it
+    /// is declared in: `fn (T, jws: anytype) !void`, or `fn (Allocator,
+    /// source, options) !T`. A helper that shares its name is not.
+    fn isMeant(h: *const Hooks, hook: Hook, fn_decl: Node.Index, proto: Ast.full.FnProto) bool {
+        const t = h.t;
+        const container = t.enclosingContainer(fn_decl) orelse return false;
+        if (isRefused(t.tree, container)) return false;
+        const takes: usize = if (hook == .jsonStringify) 2 else 3;
+        var given: [3]?Node.Index = @splat(null);
+        var count: usize = 0;
+        var params = proto.iterate(t.tree);
+        while (params.next()) |param| : (count += 1) {
+            if (count == takes) return false;
+            given[count] = param.type_expr;
+        }
+        if (count != takes) return false;
+        const result = types.returned(t.tree, fn_decl) orelse return false;
+        if (hook != .jsonStringify) return isType(t, result, .itself, container);
+        if (!syntax.isName(t.tree, result, "void")) return false;
+        return isType(t, given[0] orelse return false, .either, container) and isStringify(t.tree, given[1]);
+    }
+
+    /// Whether the file names `hook` other than to declare a function so.
+    fn isNamed(h: *Hooks, hook: Hook) bool {
+        if (h.named.get(hook)) |known| return known;
+        const tree = h.t.tree;
+        const found = for (h.t.mentionsBetween(0, @intCast(tree.tokens.len - 1), @tagName(hook))) |word| {
+            if (word.token == 0 or tree.tokenTag(word.token - 1) != .keyword_fn) break true;
+        } else false;
+        h.named.set(hook, found);
+        return found;
+    }
+};
+
+/// Whether `type_expr` names `container`, or a pointer to it where `reach`
+/// is `.either`.
+fn isType(t: Types, type_expr: Node.Index, reach: Reach, container: Node.Index) bool {
+    const held = typeNamed(t, type_expr, reach, 0) orelse return false;
+    return held == .container and held.container == container;
+}
+
+/// Whether a parameter of type `type_expr` takes the `Stringify` that
+/// `std.json` hands a `jsonStringify`: it is `anytype`, or a pointer to one.
+fn isStringify(tree: *const Ast, type_expr: ?Node.Index) bool {
+    const pointed = types.pointee(tree, type_expr orelse return true) orelse return false;
+    return syntax.lastNameIs(tree, pointed, "Stringify");
+}
+
+/// Whether `std.json` does not compile for `container` without a hook of
+/// its own: an opaque, or a union with no tag.
+fn isRefused(tree: *const Ast, container: Node.Index) bool {
+    if (tree.nodeTag(container) == .root) return false;
+    var buffer: [2]Node.Index = undefined;
+    const full = tree.fullContainerDecl(&buffer, container).?;
+    return switch (tree.tokenTag(full.ast.main_token)) {
+        .keyword_opaque => true,
+        .keyword_union => full.ast.enum_token == null and full.ast.arg == .none,
+        else => false,
+    };
+}
+
+/// The hint for a declaration that `by`, as written, does not see.
+fn hintFor(arena: Allocator, by: []const u8) Allocator.Error![]const u8 {
+    return arena.print("declare it `pub`: `{s}` sees only `pub` declarations, in its own file too", .{by});
+}
 
 /// Whether `node`, through `!` and parentheses, is there to check what it
 /// answers: given to an `assert` or an `expect...`, which may be meant to
@@ -425,7 +537,7 @@ fn finding(arena: Allocator, t: Types, at: Node.Index, asked: Asked, decl: Ast.T
     const tree = t.tree;
     return .{
         .offset = tree.tokenStart(tree.firstToken(at)),
-        .hint = try arena.print("declare it `pub`: `{s}` sees only `pub` declarations, in its own file too", .{asked.by}),
+        .hint = try hintFor(arena, asked.by),
         .detail = .{ .unseen = .{
             .call = tree.getNodeSource(at),
             .by = asked.by,
@@ -455,6 +567,7 @@ fn expectUnseen(source: [:0]const u8, expected: []const u8) !void {
         const u = f.detail.unseen;
         try out.writer.print("{d}:{d} {s} {s} (line {d})", .{ loc.line + 1, loc.column + 1, u.call, u.name, u.line });
         if (u.through) |through| try out.writer.print(" via line {d}", .{through.line});
+        if (u.hook) |hook| try out.writer.print(" as {t}", .{hook});
         try out.writer.writeAll("\n");
     }
     try expect.findings(@src(), expected, out.written());
@@ -711,4 +824,87 @@ test "what a parameter is given is looked for among its first hundred or so type
         const findings = try findingsOf(a, try a.dupeSentinel(u8, source.written(), 0));
         try std.testing.expectEqual(@intFromBool(others == most_given - 2), findings.len);
     }
+}
+
+test "a hook of std.json that is not pub, which it never sees (#550)" {
+    try expectUnseen(
+        \\const Secret = struct { text: []const u8, fn jsonStringify(_: Secret, jws: anytype) !void { try jws.write("***"); } };
+        \\const Byte = struct { n: u8, const Self = @This(); fn jsonStringify(self: *const Self, jws: *std.json.Stringify) std.json.Stringify.Error!void { try jws.print("{x}", .{self.n}); } };
+        \\const Kind = enum { a, b, fn jsonStringify(k: @This(), jws: anytype) @TypeOf(jws.*).Error!void { try jws.write(@backingInt(k)); } };
+        \\const Either = union(enum) { a: u8, b: u8, inline fn jsonStringify(e: *Either, jws: anytype) !void { switch (e.*) { inline else => |v| try jws.write(v) } } };
+        \\const Date = struct { days: i32, fn jsonParse(gpa: Allocator, source: anytype, options: std.json.ParseOptions) !Date { return read(try std.json.innerParse([]const u8, gpa, source, options)); } };
+        \\const Time = struct { s: i64, fn jsonParseFromValue(_: Allocator, source: std.json.Value, _: std.json.ParseOptions) std.json.ParseFromValueError!@This() { return .{ .s = source.integer }; } };
+        \\fn List(T: type) type { return struct { items: []T, const Self = @This(); fn jsonStringify(self: Self, jws: anytype) !void { try jws.write(self.items); } }; }
+        \\test "in a block" { const T = struct { n: u8, fn jsonStringify(_: @This(), jws: anytype) !void { try jws.write(0); } }; _ = T; }
+        \\const Tagged = union(Tag) { a: u8, b: u8, fn jsonStringify(u: Tagged, jws: anytype) !void { try jws.write(u.a); } };
+    ,
+        \\1:46 jsonStringify jsonStringify (line 1) as written
+        \\2:55 jsonStringify jsonStringify (line 2) as written
+        \\3:30 jsonStringify jsonStringify (line 3) as written
+        \\4:54 jsonStringify jsonStringify (line 4) as written
+        \\5:37 jsonParse jsonParse (line 5) as read
+        \\6:34 jsonParseFromValue jsonParseFromValue (line 6) as read
+        \\7:78 jsonStringify jsonStringify (line 7) as written
+        \\8:50 jsonStringify jsonStringify (line 8) as written
+        \\9:46 jsonStringify jsonStringify (line 9) as written
+        \\
+    );
+}
+
+test "a file that is a struct has a hook of its own (#550)" {
+    try expectUnseen(
+        \\text: []const u8,
+        \\const Self = @This();
+        \\fn jsonStringify(_: Self, jws: anytype) !void { try jws.write("***"); }
+    ,
+        \\3:4 jsonStringify jsonStringify (line 3) as written
+        \\
+    );
+}
+
+test "not reported: a pub hook, a helper that shares its name, and one of a type std.json refuses (#550)" {
+    try expectUnseen(
+        \\const Seen = struct { n: u8, pub fn jsonStringify(_: Seen, jws: anytype) !void { try jws.write(0); } };
+        \\fn jsonStringify(gpa: Allocator, s: []const u8) ![]const u8 { return std.json.Stringify.valueAlloc(gpa, s, .{}); }
+        \\fn jsonParse(gpa: Allocator, text: []const u8, options: Options) !Config { return read(gpa, text, options); }
+        \\const Text = struct { s: []const u8, fn jsonStringify(t: Text, gpa: Allocator) !void { gpa.free(t.s); } };
+        \\const Page = struct { s: []const u8, fn jsonStringify(p: *Page, w: *std.Io.Writer) !void { try w.writeAll(p.s); } };
+        \\const Deep = struct { s: []const u8, fn jsonStringify(d: Deep, jws: anytype, depth: usize) !void { try jws.write(d.s[depth..]); } };
+        \\const Alone = struct { s: []const u8, fn jsonStringify(a: Alone) !void { try out.write(a.s); } };
+        \\const Count = struct { s: []const u8, fn jsonStringify(c: Count, w: anytype) !usize { return w.write(c.s); } };
+        \\const json = struct { fn jsonStringify(value: anytype, jws: anytype) !void { try jws.write(value); } };
+        \\const Other = struct { s: []const u8, fn jsonStringify(value: Seen, jws: anytype) !void { try jws.write(value); } };
+        \\const Pair = struct { a: u8, fn jsonParse(gpa: Allocator, source: anytype) !Pair { return read(gpa, source); } };
+        \\const Four = struct { a: u8, fn jsonParse(gpa: Allocator, source: anytype, options: Options, depth: usize) !Four { return read(gpa, source, options, depth); } };
+        \\const Bare = union { a: u8, b: u8, fn jsonStringify(u: Bare, jws: anytype) !void { try jws.write(u.a); } };
+        \\const Handle = opaque { fn jsonStringify(h: *Handle, jws: anytype) !void { try jws.write(@intFromPtr(h)); } };
+    , "");
+}
+
+test "not reported: a hook the file names elsewhere, which may hand it on or call it (#550)" {
+    try expectUnseen(
+        \\fn Lenient(T: type) type { return struct { value: T, const Self = @This(); fn jsonParse(gpa: Allocator, source: anytype, options: Options) !Self { return read(T, gpa, source, options); } }; }
+        \\const Config = struct { on: bool, pub const jsonParse = Lenient(Config).jsonParse; };
+        \\const Inner = struct { n: u8, fn jsonStringify(i: Inner, jws: anytype) !void { try jws.write(i.n); } };
+        \\const Outer = struct { inner: Inner, pub fn jsonStringify(o: Outer, jws: anytype) !void { try o.inner.jsonStringify(jws); } };
+    , "");
+    // The name is the file's first word.
+    try expectUnseen(
+        \\jsonStringify: u8,
+        \\const Secret = struct { text: []const u8, fn jsonStringify(_: Secret, jws: anytype) !void { try jws.write("***"); } };
+    , "");
+}
+
+test "each hook is asked about by itself: one named elsewhere leaves the others (#550)" {
+    try expectUnseen(
+        \\const Inner = struct {
+        \\    n: u8,
+        \\    fn jsonStringify(i: Inner, jws: anytype) !void { try jws.write(i.n); }
+        \\    fn jsonParse(gpa: Allocator, source: anytype, options: Options) !Inner { return read(gpa, source, options); }
+        \\};
+        \\fn write(i: Inner, jws: *std.json.Stringify) !void { try i.jsonStringify(jws); }
+    ,
+        \\4:8 jsonParse jsonParse (line 4) as read
+        \\
+    );
 }
