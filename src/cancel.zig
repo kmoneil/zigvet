@@ -152,6 +152,7 @@ const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
 const children = @import("children.zig");
+const errors = @import("errors.zig");
 const expect = @import("expect.zig");
 const paths = @import("paths.zig");
 const report = @import("report.zig");
@@ -445,8 +446,8 @@ const Rule = struct {
         const name = syntax.lastName(tree, callee) orelse return false;
         const t = r.types;
         if (t.callee(callee)) |found| {
-            const set = t.aliased(errorSetOf(tree, found[0]) orelse return false);
-            if (tree.nodeTag(set) == .error_set_decl) return tree.lastToken(set) - tree.firstToken(set) <= 4 and holdsCanceled(t, set, 0);
+            const set = t.aliased(errors.setOf(tree, found[0]) orelse return false);
+            if (tree.nodeTag(set) == .error_set_decl) return tree.lastToken(set) - tree.firstToken(set) <= 4 and errors.holds(t, set, .canceled);
             return t.namesStd(set, &.{ "std", "Io", "Cancelable" }, 0);
         }
         for ([_][]const u8{ "sleep", "checkCancel", "futexWait", "futexWaitTimeout", "lockShared" }) |n| if (std.mem.eql(u8, name, n)) return true;
@@ -499,7 +500,7 @@ const Rule = struct {
         if (std.mem.eql(u8, name, "cancel") or std.mem.eql(u8, name, "await")) return false;
         const t = r.types;
         const fn_decl, _ = t.callee(callee) orelse return false;
-        return holdsCanceled(t, errorSetOf(tree, fn_decl) orelse return false, 0);
+        return errors.holds(t, errors.setOf(tree, fn_decl) orelse return false, .canceled);
     }
 
     /// Reports the Io call whose error is `taken`, `callee`, whose handler
@@ -1159,8 +1160,8 @@ const Promise = struct {
     /// at all, and a set from elsewhere, alone or in a merge that does not
     /// name error.Canceled in another part, as it may hold it.
     fn of(t: Types, fn_decl: Node.Index) ?Promise {
-        const written = errorSetOf(t.tree, fn_decl) orelse return null;
-        const canceled = holdsCanceled(t, written, 0);
+        const written = errors.setOf(t.tree, fn_decl) orelse return null;
+        const canceled = errors.holds(t, written, .canceled);
         if (!canceled and !isKnown(t, written, 0)) return null;
         return .{ .set = t.tree.getNodeSource(written), .canceled = canceled };
     }
@@ -1175,48 +1176,6 @@ fn returnsVoid(tree: *const Ast, fn_decl: Node.Index) bool {
     var buffer: [1]Node.Index = undefined;
     const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
     return syntax.isName(tree, proto.ast.return_type.unwrap() orelse return false, "void");
-}
-
-/// The error set `fn_decl` is declared to return, as written: `E` of
-/// `E!T`. Null for an inferred set (`!T`) and for no error at all.
-fn errorSetOf(tree: *const Ast, fn_decl: Node.Index) ?Node.Index {
-    var buffer: [1]Node.Index = undefined;
-    const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
-    const return_type = proto.ast.return_type.unwrap() orelse return null;
-    if (tree.nodeTag(return_type) != .error_union) return null;
-    return tree.nodeData(return_type).node_and_node[0];
-}
-
-/// Whether `set`, an error set as written, names error.Canceled: in an
-/// `error{...}`, as std's `Io.Cancelable`, by a name the file declares as
-/// either (`InitError`, `Client.InitError`), or in a part of a merge
-/// (`error{ TlsAlert, EndOfStream } || Io.Cancelable`).
-fn holdsCanceled(t: Types, set: Node.Index, depth: u8) bool {
-    const tree = t.tree;
-    if (depth > 8) return false;
-    switch (tree.nodeTag(set)) {
-        .grouped_expression => return holdsCanceled(t, tree.nodeData(set).node_and_token[0], depth + 1),
-        .error_set_decl => {
-            for (tree.firstToken(set)..tree.lastToken(set) + 1) |token| {
-                if (std.mem.eql(u8, tree.tokenSlice(@intCast(token)), "Canceled")) return true;
-            }
-            return false;
-        },
-        .merge_error_sets => {
-            const lhs, const rhs = tree.nodeData(set).node_and_node;
-            return holdsCanceled(t, lhs, depth + 1) or holdsCanceled(t, rhs, depth + 1);
-        },
-        .identifier => return holdsCanceled(t, t.declaredValue(set) orelse return false, depth + 1),
-        .field_access => {
-            if (t.namesStd(set, &.{ "std", "Io", "Cancelable" }, 0)) return true;
-            // A set a type of the file declares: `Client.InitError`.
-            const of, const name = tree.nodeData(set).node_and_token;
-            const container = t.containerOf(of, 0) orelse return false;
-            const decl = t.member(container, .variable, tree.tokenSlice(name)) orelse return false;
-            return holdsCanceled(t, tree.fullVarDecl(decl).?.ast.init_node.unwrap() orelse return false, depth + 1);
-        },
-        else => return false,
-    }
 }
 
 /// Whether `set`, an error set as written, is known whole: an

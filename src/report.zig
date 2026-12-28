@@ -14,7 +14,7 @@ const quoted = @import("quoted.zig");
 
 /// Every rule, by the one lowercase word that names it in reports and in
 /// allow comments.
-pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot, unseen, shallow, mixed, untested, unequal, digits, backward };
+pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot, unseen, shallow, mixed, untested, unequal, digits, backward, lost };
 
 /// Where a value made on the stack leaves the function that made it, or,
 /// for `outer_local` and `branch_local`, the turn of the loop or the
@@ -110,6 +110,7 @@ pub const Finding = struct {
         unequal: Unequal,
         digits: Digits,
         backward: Backward,
+        lost: Lost,
         allow: Allow,
     };
 
@@ -130,6 +131,19 @@ pub const Finding = struct {
         via: []const u8 = "",
         lender: []const u8 = "",
         frees: bool = false,
+    };
+
+    pub const Lost = struct {
+        /// The call that adds, as written: `r.refs.attachments.append`.
+        callee: []const u8,
+        /// How its failure is dropped: `catch {}`.
+        handler: []const u8,
+        /// What it adds to: `r.refs.attachments`.
+        place: []const u8,
+        function: []const u8,
+        /// The function that could return the error, and the line it calls
+        /// this one on. Null where this one could.
+        caller: ?struct { name: []const u8, line: usize },
     };
 
     pub const Alias = struct {
@@ -874,6 +888,7 @@ pub const Finding = struct {
             .unequal => .unequal,
             .digits => .digits,
             .backward => .backward,
+            .lost => .lost,
             .allow => null,
         };
     }
@@ -1103,6 +1118,7 @@ fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .unequal => |u| try writeUnequal(w, u),
         .digits => |d| try writeDigits(w, d),
         .backward => |b| try writeBackward(w, b),
+        .lost => |l| try writeLost(w, l),
         .mixed => |m| try w.print("Zig groups this as `{s}`: `&`, `^` and `|` share one precedence, left to right, where C, Rust and Python bind `&` tighter than `^` and `^` tighter than `|`, and read `{s}`", .{ m.zig, m.c }),
         .remainder => |r| try w.print("`{s}` is `@mod({s}, {s})` by hand, and its product overflows for `{s}` near its type's minimum, where `@mod` gives the answer: a panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast", .{ r.expression, r.dividend, r.divisor, r.dividend }),
         .allow => |a| switch (a) {
@@ -1174,6 +1190,14 @@ fn writeBackward(w: *Writer, b: Finding.Backward) Writer.Error!void {
     try w.writeAll(", and nothing before the loop rules that out");
     if (b.line) |line| try w.print(", nor before the call on line {d}", .{line});
     try w.print(": a panic in Debug and ReleaseSafe, and some 2^64 turns in ReleaseFast, past the end of `{s}`", .{b.slice});
+}
+
+/// lost's message: what goes without what, and who could have been told.
+fn writeLost(w: *Writer, l: Finding.Lost) Writer.Error!void {
+    try w.print("`{s}` can run out of memory, and `{s}` drops that: `{s}` goes without what this was to add, and nothing says so, though `", .{ l.callee, l.handler, l.place });
+    if (l.caller) |caller| {
+        try w.print("{s}`, which calls `{s}` on line {d}, can return the error", .{ caller.name, l.function, caller.line });
+    } else try w.print("{s}` can return the error", .{l.function});
 }
 
 /// unequal's message: the two arguments, and what they are taken as.

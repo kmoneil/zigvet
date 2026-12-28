@@ -57,40 +57,40 @@ tested: the first trips its rule, and the fix reports nothing.
   callee's.
 - kept: an `errdefer` frees what the function has already stored where
   its caller keeps it.
-- handed: an `errdefer` frees a local, still armed after a call handed it
-  to a value whose own errdefer'd release frees it.
+- handed: an `errdefer` frees a local that a call has since handed to a
+  value whose own errdefer frees it.
 - torn: an optional or union field built in place by an initializer
   that can fail.
-- twice: a deferred release also written out by hand: an errdefer's on a
-  path that returns an error, a defer's wherever its block is then left.
+- twice: a deferred release also written out by hand, on a path that
+  runs both.
 - sweep: a loop frees what a list holds, can fail part way, and empties
   the list only after it.
 - unlock: a lock taken, then something that can fail before the unlock,
   with no `defer`.
-- leak: a local released by hand later, with something that can fail in
-  between and no `defer`.
+- leak: a local released by hand, after something that can fail.
 - shallow: an errdefer that frees a box, not what a fill put in it.
 - unclosed: a file or directory opened, never closed.
 - stale: an `ArenaAllocator` or `FixedBufferAllocator` copied by value,
   then allocated from through the original.
-- orphan: an allocation made in the arguments of a call that can fail, or
-  in an initializer before another, with no name to free it by.
+- orphan: an allocation in the arguments of a call that can fail, or in
+  an initializer before another, with no name to free it by.
 - cancel: an `Io` call's `error.Canceled` dropped in a task's loop, which
   then never ends, returned as another error, left out of an error set, or
-  answered with a value (`lock(io) catch return false`).
+  answered with a value.
+- lost: an item not added to a list its caller keeps, `append`'s error
+  dropped (`catch {}`) where a caller could have it.
 - fit: a number printed into a buffer too small for it, under
   `catch unreachable`.
 - alias: an anonymous initializer assigned to a place its own later
   elements read.
 - flush: a buffered file or stream writer, written to and never flushed.
-- positional: a writer on stdout or stderr, or a reader on stdin, made
-  positional.
-- wipe: a local wiped with `@memset` as the last thing done with it,
-  which release builds drop.
+- positional: a stdout or stderr writer or stdin reader made positional.
+- wipe: a local's last use is a `@memset` that wipes it, which release
+  builds drop.
 - buckets: a std `HashMap`'s `capacity()`, its buckets, tested as room
   for items before an insert that assumes capacity.
-- hollow: an optional given `@as(T, undefined)` of a pointer, slice or
-  error set, or any optional given a bare `undefined`, then unwrapped.
+- hollow: an optional given `undefined`, bare or as a pointer, slice or
+  error set (`@as(T, undefined)`), then unwrapped.
 - unset: a struct from `create` filled field by field, a field with a
   default never set; an undefined array read after a failed fill.
 - nameless: `@tagName`, or a `{t}` that prints with it, on a value of an
@@ -106,7 +106,7 @@ tested: the first trips its rule, and the fix reports nothing.
 - remainder: a remainder by hand, `x - @divFloor(x, d) * d`, whose
   product overflows near the type's minimum.
 - parsed: an `i64` from `parseInt` in a plain `-` or `+` with nothing
-  bounding it first, which overflows for a value the text's writer picks.
+  bounding it first, which the text's writer can overflow.
 - digits: `n = n * 10 + (c - '0')` over text of any length.
 - backward: `for (1..s.len)` where `s` may be empty: `1..0` panics.
 - capped: arithmetic on `@min(x, N)` past the narrow type it gives
@@ -871,6 +871,49 @@ fn worker(io: std.Io) std.Io.Cancelable!void {
     }
 }
 ```
+
+### lost
+
+`catch {}` or `catch return;` on a call that adds to a list or a map the
+caller keeps. With no memory left the item is not added, nothing says so,
+and what the caller goes on with looks complete. Reported where the error
+had a way out: the function can return it, or is the file's own and
+everything that calls it can. Not a cache, by its name.
+
+```zig
+const Renderer = struct {
+    arena: std.mem.Allocator,
+    used: std.ArrayList(u32) = .empty,
+
+    pub fn link(r: *Renderer, id: u32) !void {
+        r.note(id);
+    }
+
+    fn note(r: *Renderer, id: u32) void {
+        r.used.append(r.arena, id) catch {};
+    }
+};
+```
+
+Let the error out, by an error set for the helper and a `try` at each call.
+
+```zig
+const Renderer = struct {
+    arena: std.mem.Allocator,
+    used: std.ArrayList(u32) = .empty,
+
+    pub fn link(r: *Renderer, id: u32) !void {
+        try r.note(id);
+    }
+
+    fn note(r: *Renderer, id: u32) std.mem.Allocator.Error!void {
+        try r.used.append(r.arena, id);
+    }
+};
+```
+
+Where the loss is meant, say what comes of it in a comment at the call
+(`// No room is a node freed later.`), which lost reads.
 
 ### fit
 
@@ -1885,11 +1928,12 @@ test "the error is kept" {
 Take it as a bug until shown otherwise, and show it with a test that
 takes the path:
 
-- refill, owner, kept, torn, sweep and leak go wrong when something fails
+- refill, owner, kept, torn, sweep, leak and lost go wrong when something fails
   part way. `std.testing.checkAllAllocationFailures` runs a function once
   for each allocation in it, failing that one, and `std.testing.allocator`
-  then reports the double free or the leak. After unlock's, the next
-  `lock` waits for good.
+  then reports the double free or the leak. For lost it returns
+  `error.SwallowedOutOfMemoryError`. After unlock's, the next `lock`
+  waits for good.
 - twice needs no failure made: a test with the input that takes the
   path, and `std.testing.allocator` reports the double free. A
   descriptor closed twice shows only when another thread was given its

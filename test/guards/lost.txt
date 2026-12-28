@@ -1,0 +1,166 @@
+# lost's guards: each what keeps a report out, or in, and the edit that
+# takes it away. Run with scripts/guardcheck.sh; with any one of them gone,
+# a test must fail.
+file src/lost.zig
+
+== a catch that does something
+-            .block_two, .block_two_semicolon => if (tree.nodeData(handler).opt_node_and_opt_node[0] == .none) .empty else null,
++            .block_two, .block_two_semicolon => .empty,
+
+== a catch that returns a value
+-            .@"return" => if (tree.nodeData(handler).opt_node == .none) .returned else null,
++            .@"return" => .returned,
+
+== room made ahead loses nothing
+-        if (dropped == .empty and makesRoom(added.method)) return null;
++        if (false and dropped == .empty and makesRoom(added.method)) return null;
+
+== room not made, and the item with it
+-        if (dropped == .empty and makesRoom(added.method)) return null;
++        if (makesRoom(added.method)) return null;
+
+== setCapacity makes room too
+-    return std.mem.startsWith(u8, method, "ensure") or std.mem.eql(u8, method, "setCapacity");
++    return std.mem.startsWith(u8, method, "ensure");
+
+== a container of the function's own
+-        if (!outlives(t, function, added.place) or isCache(tree, function, added.place)) return null;
++        if (isCache(tree, function, added.place)) return null;
+
+== a cache may miss an item
+-        if (!outlives(t, function, added.place) or isCache(tree, function, added.place)) return null;
++        if (!outlives(t, function, added.place)) return null;
+
+== a cache by its type's name
+-    return hasAny(tree.getNodeSource(param.type_expr orelse return false), names);
++    return false and hasAny(tree.getNodeSource(param.type_expr orelse return false), names);
+
+== what is returned as well is not lost
+-        if (added.value) |value| if (isReturned(t, function, value)) return null;
++        _ = &isReturned;
+
+== what is returned is the value itself, not something made of it
+-        if (tree.tokenTag(use.token - 1) == .keyword_return and tree.tokenTag(use.token + 1) == .semicolon) return true;
++        if (tree.tokenTag(use.token - 1) == .keyword_return) return true;
+
+== a defer has no try
+-        if (!canTry(t, node) or inAnyTest(t, node) or isExplained(tree, node)) return null;
++        if (inAnyTest(t, node) or isExplained(tree, node)) return null;
+
+== a type declared in a test
+-        if (!canTry(t, node) or inAnyTest(t, node) or isExplained(tree, node)) return null;
++        if (!canTry(t, node) or isExplained(tree, node)) return null;
+
+== a comment that says what comes of it
+-        if (!canTry(t, node) or inAnyTest(t, node) or isExplained(tree, node)) return null;
++        if (!canTry(t, node) or inAnyTest(t, node)) return null;
+
+== a method that takes memory apart from the container
+-        if (!held.isAdding(method) or !isAllocator(t, call.ast.params[0])) return null;
++        if (!held.isGrowing(method) or !isAllocator(t, call.ast.params[0])) return null;
+
+== a first argument that is no allocator
+-        if (!held.isAdding(method) or !isAllocator(t, call.ast.params[0])) return null;
++        if (!held.isAdding(method)) return null;
+
+== an allocator by its type, whatever its name
+-    if (t.typeOf(node, 0)) |of| return std.mem.endsWith(u8, tree.getNodeSource(of), "Allocator");
++    _ = &t;
+
+== a container-level const cannot be added to
+-    return t.enclosingFn(decl) == null and tree.tokenTag(tree.fullVarDecl(decl).?.ast.mut_token) == .keyword_var;
++    return t.enclosingFn(decl) == null;
+
+== what an errdefer does
+-        .@"defer", .@"errdefer" => return false,
++        .@"defer" => return false,
+
+== in a catch, another error is on its way
+-        .@"catch" => if (tree.nodeData(parent).node_and_node[1] == child) return false,
++        .@"catch" => {},
+
+== in an else that has the error, another is on its way
+-            if (full.error_token != null and full.ast.else_expr == child.toOptional()) return false;
++            _ = full;
+
+== where there was no error, none is on its way
+-            if (full.error_token != null and full.ast.else_expr == child.toOptional()) return false;
++            if (full.error_token != null) return false;
+
+== a comment at the end of the line
+-    if (std.mem.find(u8, rest, "//")) |at| if (saysSo(rest[at..])) return true;
++    _ = rest;
+
+== a comment right above, not one further up
+-        if (!std.mem.startsWith(u8, text, "//")) return false;
++        if (!std.mem.startsWith(u8, text, "//")) continue;
+
+== a comment of several lines
+-        if (saysSo(text)) return true;
++        return saysSo(text);
+
+== a function that cannot return this error
+-            (if (canRunOut(r.t, function)) .itself else null)
++            .itself
+
+== an error set that is not known to hold it
+-    return syntax.isName(t.tree, set, "anyerror") or errors.holds(t, set, .out_of_memory);
++    return true or syntax.isName(t.tree, set, "anyerror") or errors.holds(t, set, .out_of_memory);
+
+== anyerror holds it
+-    return syntax.isName(t.tree, set, "anyerror") or errors.holds(t, set, .out_of_memory);
++    return errors.holds(t, set, .out_of_memory);
+
+== a function other files may call
+-    if (proto.visib_token != null or proto.ast.callconv_expr != .none) return true;
++    if (proto.ast.callconv_expr != .none) return true;
+
+== a calling convention holds a function to its signature
+-    if (proto.visib_token != null or proto.ast.callconv_expr != .none) return true;
++    if (proto.visib_token != null) return true;
+
+== an exported function
+-    return tree.tokenTag(before) == .keyword_export;
++    return tree.tokenTag(before) == .keyword_extern;
+
+== a function handed on by name
+-        if (!r.onlyCalled(function, made.len)) return null;
++        _ = &onlyCalled;
+
+== a test's call says nothing of the way out
+-            if (r.t.inTest(call.node)) continue;
++            if (r.t.inTest(call.node)) return null;
+
+== a call at the top of a file has no caller to tell
+-            const caller = r.t.enclosingFn(call.node) orelse return null;
++            const caller = r.t.enclosingFn(call.node) orelse continue;
+
+== a function that calls itself
+-            if (caller == function) continue;
++            if (false) continue;
+
+== a helper called in a defer
+-            if (!canTry(r.t, call.node) or try r.wayOut(caller, depth + 1) == null) return null;
++            if (try r.wayOut(caller, depth + 1) == null) return null;
+
+== a caller that cannot fail
+-            if (!canTry(r.t, call.node) or try r.wayOut(caller, depth + 1) == null) return null;
++            if (!canTry(r.t, call.node)) return null;
+
+== a name written more often than is read
+-        if (uses.len > most_uses) return false;
++        if (false and uses.len > most_uses) return false;
+
+== a function of the same name declared elsewhere is no use of this one
+-            if (use.token == 0 or tree.tokenTag(use.token - 1) != .keyword_fn) others += 1;
++            if (use.token >= 0) others += 1;
+
+file src/errors.zig
+
+== a set in a merge
+-            return holdsWithin(t, lhs, known, depth + 1) or holdsWithin(t, rhs, known, depth + 1);
++            return holdsWithin(t, lhs, known, depth + 1) or (false and holdsWithin(t, rhs, known, depth + 1));
+
+== a set the file declares in a type
+-            const container = t.containerOf(of, 0) orelse return false;
++            const container = t.containerOf(of, 9) orelse return false;
