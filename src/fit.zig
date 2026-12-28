@@ -329,7 +329,7 @@ const Rule = struct {
                     if (index >= full.ast.inputs.len) return null;
                     return r.typedBy(full.ast.inputs[index], depth + 1);
                 },
-                .switch_case_one, .switch_case => {
+                .switch_case_one, .switch_case, .switch_case_inline_one, .switch_case_inline => {
                     const case = tree.fullSwitchCase(parent).?;
                     if (types.captureIndex(tree, case.payload_token orelse continue, name) != 0) continue;
                     const switch_node = r.types.parents[@backingInt(parent)].unwrap() orelse return null;
@@ -448,7 +448,7 @@ const Rule = struct {
         while (up) |node| : (up = r.types.parents[@backingInt(node)].unwrap()) {
             switch (tree.nodeTag(node)) {
                 .fn_decl, .test_decl => return false,
-                .switch_case_one, .switch_case => {},
+                .switch_case_one, .switch_case, .switch_case_inline_one, .switch_case_inline => {},
                 else => continue,
             }
             if (tree.fullSwitchCase(node).?.ast.values.len == 0) continue;
@@ -1109,6 +1109,22 @@ test "bounded by a container's constant, a mask, a shift or a switch's range (#4
         \\fn listed(p: P) void { var buf: [2]u8 = undefined; switch (p.kind) { 7, 8 => { if (p.on) _ = std.fmt.bufPrint(&buf, "{d}", .{p.kind}) catch unreachable; }, else => {} } }
         \\const P = struct { kind: u32, on: bool };
     , "");
+}
+
+test "an inline prong captures from what is switched on, and names its values, as another does (#551)" {
+    try expectFits(
+        \\const std = @import("std");
+        \\const Cell = union(enum) { number: f64, count: u64, none };
+        \\fn typed(c: Cell) void { var buf: [32]u8 = undefined; switch (c) { inline .number => |v| _ = std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable, else => {} } }
+        \\pub fn picked(c: anytype) void { var buf: [32]u8 = undefined; switch (c) { inline else => |v| _ = std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable } }
+        \\fn either(c: Cell) void { var buf: [8]u8 = undefined; switch (c) { inline .number, .count => |v| _ = std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable, else => {} } }
+        \\fn ranged(x: u32) void { var buf: [1]u8 = undefined; switch (x) { inline 0...9 => _ = std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable, else => {} } }
+        \\fn listed(x: u32) void { var buf: [1]u8 = undefined; switch (x) { inline 7, 8 => _ = std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable, else => {} } }
+    ,
+        \\3:126 {d} of f64 v: 327 > 32
+        \\4:131 {d} of anytype v: 40 > 32
+        \\
+    );
 }
 
 test "not bounded so: a constant made at run time, a masked index, a switch's else or another value (#485)" {

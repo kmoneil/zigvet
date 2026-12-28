@@ -43,3 +43,7 @@ file src/fit.zig
 == a prong of a switch on it that names its values (#485)
 -        if (r.literalConst(arg) or r.inProng(text, call_node)) return true;
 +        if (r.literalConst(arg)) return true;
+
+== an inline prong that names its values (#551)
+-                .switch_case_one, .switch_case, .switch_case_inline_one, .switch_case_inline => {},
++                .switch_case_one, .switch_case => {},

@@ -377,7 +377,7 @@ pub const Types = struct {
                     if (captureIndex(tree, full.payload_token orelse continue, name) != 0) continue;
                     return payload(tree, t.typeOf(full.ast.cond_expr, depth + 1) orelse return null);
                 },
-                .switch_case_one, .switch_case => {
+                .switch_case_one, .switch_case, .switch_case_inline_one, .switch_case_inline => {
                     const case = tree.fullSwitchCase(parent).?;
                     if (captureIndex(tree, case.payload_token orelse continue, name) != 0) continue;
                     // One prong per tag: `.number => |v|`.
@@ -1357,6 +1357,43 @@ test "a parameter is found by its name, among its function's first 255" {
         try std.testing.expectEqual(index == 2, found.type_expr == null);
     }
     for ([_][]const u8{ "inner", "S", "p255", "p299" }) |name| try std.testing.expectEqual(null, parameter(&tree, fn_decl, name));
+}
+
+test "a prong's capture has the type of the one field the prong is for, inline or not (#551)" {
+    const gpa = std.testing.allocator;
+    var tree = try Ast.parse(gpa,
+        \\const U = union(enum) { a: u8, b: u16, c: u32, d: u64 };
+        \\fn f(u: U) void {
+        \\    switch (u) {
+        \\        .a => |plain| use(plain),
+        \\        inline .b => |one, tag| use(one, tag),
+        \\        inline .c, .d => |either| use(either),
+        \\        inline else => |rest| use(rest),
+        \\    }
+        \\}
+    , .{});
+    defer tree.deinit(gpa);
+    try std.testing.expectEqual(0, tree.errors.len);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const t: Types = try .init(arena_state.allocator(), &tree);
+    const names = [_][]const u8{ "plain", "one", "tag", "either", "rest" };
+    const written = [_]?[]const u8{ "u8", "u16", null, null, null };
+    var asked: usize = 0;
+    for (tree.nodes.items(.tag), 0..) |tag, i| {
+        if (tag != .identifier) continue;
+        const use: Node.Index = @fromBackingInt(@intCast(i));
+        for (names, written) |name, expected| {
+            if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(use)), name)) continue;
+            asked += 1;
+            const found = t.bindingType(use, 0) orelse {
+                try std.testing.expectEqual(null, expected);
+                continue;
+            };
+            try std.testing.expectEqualStrings(expected orelse "no type", tree.getNodeSource(found));
+        }
+    }
+    try std.testing.expectEqual(names.len, asked);
 }
 
 /// Checks that a `Types` with its names gathered finds, for every name
