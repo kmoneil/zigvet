@@ -839,7 +839,7 @@ receiver's type. And a
 wait under `catch return false` (`null`, `0`, an enum tag), which answers
 as though the wait had finished and spends the cancel: call
 `io.recancel()` in the handler when the result has no room for an error.
-A `null` every caller ends its task on (`while (q.next()) |item|` as the
+A call whose declared set has no `Canceled` is fine. A `null` every caller ends its task on (`while (q.next()) |item|` as the
 task's last statement, `q.next() orelse return`) is the cancel arriving,
 and is not reported.
 

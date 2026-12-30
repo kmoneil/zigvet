@@ -322,9 +322,9 @@ when a caller goes on after the null: the loop inside another,
 Not reported: `cancel` and `await`, which drop the task's own result, not a
 cancelation sent to it; anything in a `defer` or `errdefer`; handlers that
 use the error or leave (`catch return`, `catch null`); and a task started
-from another file, which the syntax of this one cannot see. Whether the
-call's error set holds `error.Canceled` is beyond the syntax too; the hint
-says how to tell. Of the handlers that name it: one that calls
+from another file, which the syntax of this one cannot see. Where nothing
+shows whether the call's error set holds `error.Canceled`, the hint says
+how to tell. Of the handlers that name it: one that calls
 `io.recancel()`, returns a value the loop may read (`while (tick())`), or
 hands the error on (`error.Canceled => |e| return e`), and the same
 handler in the task's own function, where returning ends the task. Of the
@@ -345,16 +345,38 @@ a merge with such a part (`error{Bad} || Io.File.OpenError`) and none that
 names `error.Canceled`, any of which may hold it; one in a test; and
 `concurrent`, which fails only for want of a thread. Those calls have many
 errors of their own, and the handler is written for them in code nothing
-cancels, the standard library's included. And a call, a wait or any
-other, to a function the same file declares with its error set written
-out without `error.Canceled`
+cancels, the standard library's included.
+
+Nor is any call, a wait or another, dropped, renamed or answered, to a
+function declared with its error set written out without `error.Canceled`
 ([#295](https://github.com/kmoneil/zigvet/issues/295)),
 `fn connect(io: Io, port: u16) ConnectError!u32` with
 `const ConnectError = error{ ConnectionRefused, ConnectionTimedOut };`:
-no cancel comes back through it, and the hint would not compile. Which
-errors a call can return is otherwise beyond the syntax: an `Io` call is
-known by being passed `io` (or, for `std.http.Client`, by its receiver's
-type), so such a function declared in another file is reported.
+no cancel comes back through it, and the hint would not compile. The
+function, and the set it names, may each be in the same file or in another
+one checked in the same run
+([#563](https://github.com/kmoneil/zigvet/issues/563)): `paths.read(io)`
+with `const paths = @import("paths.zig");`, or a method of a type another
+file declares (`store: *Store`). What a file imported by path declares
+cannot be read when that file is not among those checked, and the call is
+left alone: `zigvet main.zig` may miss what `zigvet .` reports.
+
+Which errors a call can return is otherwise beyond the syntax: an `Io` call
+is known by being passed `io` (or, for `std.http.Client`, by its receiver's
+type), so one to such a function in a module (`@import("framework")`) is
+reported. Unless its handler shows that there is no cancel, by a `switch` on
+the error with no `else` and no `error.Canceled`, which compiles only where
+the prongs name every error of the set:
+
+```zig
+const text = framework.read(arena, io, path) catch |err| {
+    switch (err) {
+        error.NoHome, error.Unreadable => {},
+        error.OutOfMemory => return error.OutOfMemory,
+    }
+    return "";
+};
+```
 
 A handler calls `recancel` when it calls it itself or calls a function
 the same file declares whose body does
@@ -429,7 +451,8 @@ roots' rescan, which say the certificates were unreadable or missing, and
 a resolver's configuration read, which says the nameservers were
 unreachable. One was a false report there, a connect of the framework's
 own that is passed `io` and cannot return `error.Canceled`, which #295
-leaves out. Seventeen are in
+leaves out. Three more of those, whose callees are in other files, each
+had a comment to excuse it until #563. Seventeen are in
 the standard library's toolchain discovery (`LibCInstallation`,
 `WindowsSdk`) and the build runner's web server, and three in command-line
 tools: code nothing cancels, where the set is meant as written.
