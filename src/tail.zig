@@ -15,8 +15,8 @@
 //!
 //! What is reported is the `@call` whose modifier is written as
 //! `.always_tail` (or `CallModifier.always_tail`) when nothing before it in
-//! its function tests the backend: `builtin.zig_backend`, by itself or
-//! through a declaration of the file that reads it.
+//! its function tests the backend (`backend.zig`): `builtin.zig_backend`,
+//! by itself or through a declaration of the file that reads it.
 //!
 //! Not reported: a modifier held in a name or computed, which is the fix
 //! (`const tail: std.lang.CallModifier = if (builtin.zig_backend ==
@@ -24,9 +24,9 @@
 //! backend, or after a test of it in its function, such as `if
 //! (builtin.zig_backend == .stage2_x86_64) @compileError(...);`; every call
 //! in a file whose top level refuses a backend, a `comptime` block that
-//! tests it and calls `@compileError`; and a call in a function that is not
-//! `pub` and is named only in branches on the backend (`const run = if
-//! (llvm) runTail else runLoop;`).
+//! tests it and calls `@compileError` or `assert`; and a call in a function
+//! that is not `pub` and is named only in branches on the backend (`const
+//! run = if (llvm) runTail else runLoop;`).
 //!
 //! Reported though the build may be right: one that asks for LLVM for
 //! every artifact (`.use_llvm = true`), which the file does not show and
@@ -39,6 +39,7 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
+const backend = @import("backend.zig");
 const expect = @import("expect.zig");
 const report = @import("report.zig");
 const Types = @import("types.zig").Types;
@@ -50,12 +51,12 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
     const tree = t.tree;
     // Few files ask for a tail call: look before reading a node.
     if (std.mem.find(u8, tree.source, "always_tail") == null) return;
-    var file: ?File = null;
+    var tests: ?backend.Tests = null;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
         const call = alwaysTail(tree, node) orelse continue;
-        if (file == null) file = try .init(arena, tree);
-        if (file.?.guarded(tree.nodeMainToken(node))) continue;
+        if (tests == null) tests = try .init(arena, t, &.{});
+        if (try tests.?.guard(arena, node, tree.nodeMainToken(node))) continue;
         try findings.append(arena, .{
             .offset = tree.tokenStart(tree.nodeMainToken(node)),
             .hint = hint,
@@ -88,170 +89,6 @@ fn alwaysTail(tree: *const Ast, node: Node.Index) ?struct { modifier: Node.Index
     };
     if (!std.mem.eql(u8, tree.tokenSlice(name), "always_tail")) return null;
     return .{ .modifier = modifier, .callee = params[1] };
-}
-
-/// What the file says of the backend, read once for a file that asks for
-/// a tail call.
-const File = struct {
-    tree: *const Ast,
-    /// The declarations whose initializers read `builtin.zig_backend`, by
-    /// itself or through another of them: `const llvm = builtin.zig_backend
-    /// == .stage2_llvm;`.
-    reads: std.StringHashMapUnmanaged(void),
-    /// Whether a `comptime` block at the top of a container tests the
-    /// backend and calls `@compileError`: the file refuses a backend.
-    refuses: bool,
-    /// The tokens of each `if` and `switch` whose condition tests the
-    /// backend, first and last.
-    branches: []const [2]Ast.TokenIndex,
-    /// Every function and test, its tokens first and last.
-    functions: []const Function,
-
-    const Function = struct {
-        first: Ast.TokenIndex,
-        last: Ast.TokenIndex,
-        /// The first token of its body, after its name and parameters.
-        body: Ast.TokenIndex,
-        /// The function's name, if it is one that is not `pub`.
-        private: ?[]const u8,
-    };
-
-    fn init(arena: Allocator, tree: *const Ast) Allocator.Error!File {
-        var file: File = .{ .tree = tree, .reads = .empty, .refuses = false, .branches = &.{}, .functions = &.{} };
-        try file.readDeclarations(arena);
-        var branches: std.ArrayList([2]Ast.TokenIndex) = .empty;
-        var functions: std.ArrayList(Function) = .empty;
-        for (0..tree.nodes.len) |i| {
-            const node: Node.Index = @fromBackingInt(@intCast(i));
-            if (file.onBackend(node)) try branches.append(arena, .{ tree.firstToken(node), tree.lastToken(node) });
-            if (functionAt(tree, node)) |function| try functions.append(arena, function);
-            if (file.refusesIn(node)) file.refuses = true;
-        }
-        file.branches = branches.items;
-        file.functions = functions.items;
-        return file;
-    }
-
-    /// Fills `reads`, to a fixed point, for a declaration that reads
-    /// another.
-    fn readDeclarations(file: *File, arena: Allocator) Allocator.Error!void {
-        const tree = file.tree;
-        var grew = true;
-        while (grew) {
-            grew = false;
-            for (0..tree.nodes.len) |i| {
-                const decl = tree.fullVarDecl(@fromBackingInt(@intCast(i))) orelse continue;
-                const value = decl.ast.init_node.unwrap() orelse continue;
-                const name = tree.tokenSlice(decl.ast.mut_token + 1);
-                if (file.reads.contains(name) or !file.tests(tree.firstToken(value), tree.lastToken(value))) continue;
-                try file.reads.put(arena, name, {});
-                grew = true;
-            }
-        }
-    }
-
-    /// Whether `node` is an `if` or a `switch` whose condition tests the
-    /// backend.
-    fn onBackend(file: File, node: Node.Index) bool {
-        const tree = file.tree;
-        const tested = if (tree.fullIf(node)) |full| full.ast.cond_expr else if (tree.fullSwitch(node)) |full| full.ast.condition else return false;
-        return file.tests(tree.firstToken(tested), tree.lastToken(tested));
-    }
-
-    /// Whether `node` is a container with a `comptime` block at its top
-    /// that tests the backend and calls `@compileError`.
-    fn refusesIn(file: File, node: Node.Index) bool {
-        const tree = file.tree;
-        var buffer: [2]Node.Index = undefined;
-        const members = if (tree.nodeTag(node) == .root) tree.rootDecls() else if (tree.fullContainerDecl(&buffer, node)) |container| container.ast.members else return false;
-        for (members) |member| {
-            if (tree.nodeTag(member) != .@"comptime") continue;
-            const first = tree.firstToken(member);
-            const last = tree.lastToken(member);
-            if (file.tests(first, last) and calls(tree, first, last, "@compileError")) return true;
-        }
-        return false;
-    }
-
-    /// Whether the tokens from `first` to `last` read the backend:
-    /// `zig_backend`, or a declaration that reads it.
-    fn tests(file: File, first: Ast.TokenIndex, last: Ast.TokenIndex) bool {
-        const tree = file.tree;
-        for (first..last + 1) |token| {
-            if (tree.tokenTag(@intCast(token)) != .identifier) continue;
-            const name = tree.tokenSlice(@intCast(token));
-            if (std.mem.eql(u8, name, "zig_backend") or file.reads.contains(name)) return true;
-        }
-        return false;
-    }
-
-    /// Whether the `@call` at `call` is one the file tests the backend for:
-    /// before it in its function, at the top of a container with
-    /// `@compileError`, or in every place its function, not `pub`, is
-    /// named.
-    fn guarded(file: File, call: Ast.TokenIndex) bool {
-        if (file.refuses) return true;
-        const function = file.functionOf(call) orelse return false;
-        if (file.tests(function.body, call)) return true;
-        const name = function.private orelse return false;
-        return file.namedOnlyInBranches(name, function);
-    }
-
-    /// The innermost function or test that holds `token`.
-    fn functionOf(file: File, token: Ast.TokenIndex) ?Function {
-        var inner: ?Function = null;
-        for (file.functions) |function| {
-            if (token < function.first or token > function.last) continue;
-            if (inner == null or function.first > inner.?.first) inner = function;
-        }
-        return inner;
-    }
-
-    /// Whether `name` is named outside `function`, and each time in a
-    /// branch on the backend.
-    fn namedOnlyInBranches(file: File, name: []const u8, function: Function) bool {
-        const tree = file.tree;
-        var named = false;
-        for (0..tree.tokens.len) |i| {
-            const token: Ast.TokenIndex = @intCast(i);
-            if (token >= function.first and token <= function.last) continue;
-            if (tree.tokenTag(token) != .identifier or !std.mem.eql(u8, tree.tokenSlice(token), name)) continue;
-            for (file.branches) |branch| {
-                if (token >= branch[0] and token <= branch[1]) break;
-            } else return false;
-            named = true;
-        }
-        return named;
-    }
-};
-
-/// `node`'s tokens and, for a function that is not `pub`, its name, when
-/// it is a function or a test.
-fn functionAt(tree: *const Ast, node: Node.Index) ?File.Function {
-    const first = tree.firstToken(node);
-    const last = tree.lastToken(node);
-    switch (tree.nodeTag(node)) {
-        .fn_decl => {
-            var buffer: [1]Node.Index = undefined;
-            const proto = tree.fullFnProto(&buffer, node).?;
-            const name = if (proto.visib_token == null) proto.name_token else null;
-            const body = tree.firstToken(tree.nodeData(node).node_and_node[1]);
-            return .{ .first = first, .last = last, .body = body, .private = if (name) |token| tree.tokenSlice(token) else null };
-        },
-        .test_decl => {
-            const body = tree.firstToken(tree.nodeData(node).opt_token_and_node[1]);
-            return .{ .first = first, .last = last, .body = body, .private = null };
-        },
-        else => return null,
-    }
-}
-
-/// Whether a token from `first` to `last` is the builtin `builtin`.
-fn calls(tree: *const Ast, first: Ast.TokenIndex, last: Ast.TokenIndex, builtin: []const u8) bool {
-    for (first..last + 1) |token| {
-        if (tree.tokenTag(@intCast(token)) == .builtin and std.mem.eql(u8, tree.tokenSlice(@intCast(token)), builtin)) return true;
-    }
-    return false;
 }
 
 /// `node` as written when it is one short line, else what is indexed or
@@ -337,6 +174,32 @@ test "not reported: a modifier held in a name, a test of the backend before the 
         \\comptime { if (builtin.zig_backend != .stage2_llvm) @compileError("this interpreter needs LLVM's tail calls"); }
         \\fn step(vm: *Vm) void { return @call(.always_tail, next, .{vm}); }
     , "");
+    try expectTail(
+        \\comptime { std.debug.assert(builtin.zig_backend == .stage2_llvm); }
+        \\fn step(vm: *Vm) void { return @call(.always_tail, next, .{vm}); }
+    , "");
+    try expectTail(
+        \\fn jumps() bool { return builtin.zig_backend == .stage2_llvm; }
+        \\fn byFunction(vm: *Vm) void { if (comptime jumps()) return @call(.always_tail, next, .{vm}); return next(vm); }
+        \\pub const run = if (jumps()) runTail else runLoop;
+        \\fn runTail(vm: *Vm) void { return @call(.always_tail, next, .{vm}); }
+    , "");
+}
+
+test "reported: a test of the backend somewhere in a type or in what a function does, which the call's function does not ask" {
+    try expectTail(
+        \\const Vm = struct { fn slow(vm: *Vm) void { if (builtin.zig_backend == .stage2_x86_64) vm.log(); } };
+        \\fn step(any: *anyopaque) void { const vm: *Vm = @ptrCast(@alignCast(any)); return @call(.always_tail, next, .{vm}); }
+        \\fn warn() void { if (builtin.zig_backend == .stage2_x86_64) log.warn("slow", .{}); }
+        \\fn start(vm: *Vm) void { warn(); return @call(.always_tail, next, .{vm}); }
+        \\fn inner(vm: *Vm) void { comptime { if (builtin.zig_backend == .stage2_llvm) {} } next(vm); }
+        \\fn other(vm: *Vm) void { comptime { if (vm_size > 8) @compileError("too large"); } return @call(.always_tail, next, .{vm}); }
+    ,
+        \\2:83 .always_tail next
+        \\4:41 .always_tail next
+        \\6:91 .always_tail next
+        \\
+    );
 }
 
 test "reported: a function named once outside a branch on the backend, or pub" {
@@ -362,6 +225,18 @@ test "reported: a function named once outside a branch on the backend, or pub" {
         \\11:26 .always_tail next
         \\13:108 .always_tail next
         \\14:33 .always_tail next
+        \\
+    );
+}
+
+test "reported: a comptime block that refuses something else, or that is in another function" {
+    try expectTail(
+        \\const llvm = builtin.zig_backend == .stage2_llvm;
+        \\comptime { if (@sizeOf(Vm) > 64) @compileError("too large"); }
+        \\fn fast(vm: *Vm) void { comptime { if (!llvm) @compileError("needs LLVM"); } next(vm); }
+        \\fn step(vm: *Vm) void { return @call(.always_tail, next, .{vm}); }
+    ,
+        \\4:32 .always_tail next
         \\
     );
 }

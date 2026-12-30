@@ -1,64 +1,75 @@
 # tail's guards: each what keeps a report out, and the edit that takes it
 # away. Run with scripts/guardcheck.sh; with any one of them gone, a test
-# must fail.
+# must fail. Those of backend.zig are overrun's too.
+
 file src/tail.zig
 
 == the modifier written as always_tail, not another
 -    if (!std.mem.eql(u8, tree.tokenSlice(name), "always_tail")) return null;
 +    if (false and !std.mem.eql(u8, tree.tokenSlice(name), "always_tail")) return null;
 
-== a test of the backend before the call in its function
--        if (file.tests(function.body, call)) return true;
-+        if (false and file.tests(function.body, call)) return true;
-
 == before the call, not after it
--        if (file.tests(function.body, call)) return true;
-+        if (file.tests(function.body, function.last)) return true;
+-        if (try tests.?.guard(arena, node, tree.nodeMainToken(node))) continue;
++        if (try tests.?.guard(arena, node, tree.lastToken(.root))) continue;
 
-== from the function's body, not its name
--        if (file.tests(function.body, call)) return true;
-+        if (file.tests(function.first, call)) return true;
+file src/backend.zig
 
-== the innermost function, not one around it
--            if (inner == null or function.first > inner.?.first) inner = function;
-+            if (inner == null or function.first < inner.?.first) inner = function;
+== a test of the backend before the call in its function
+-        if (tests.in(.{ .first = tests.t.tree.firstToken(body), .last = end })) return true;
++        if (false and tests.in(.{ .first = tests.t.tree.firstToken(body), .last = end })) return true;
+
+== in the innermost function, from its body on
+-        if (tests.in(.{ .first = tests.t.tree.firstToken(body), .last = end })) return true;
++        if (tests.in(.{ .first = 0 * tests.t.tree.firstToken(body), .last = end })) return true;
 
 == a declaration that reads the backend
--            if (std.mem.eql(u8, name, "zig_backend") or file.reads.contains(name)) return true;
-+            if (std.mem.eql(u8, name, "zig_backend") or false) return true;
+-            for (t.mentionsIn(.root, reader.name)) |word| try found.append(arena, word.token);
++            if (false) for (t.mentionsIn(.root, reader.name)) |word| try found.append(arena, word.token);
 
 == one declaration read through another, in any order
--                grew = true;
-+                grew = false;
+-    for (0..deepest) |_| {
++    for (0..1) |_| {
+
+== not by what is somewhere in a type
+-            if (tree.fullContainerDecl(&buffer, value) != null) return null;
++            if (false and tree.fullContainerDecl(&buffer, value) != null) return null;
+
+== a function that says which backend it is, not one that does something for it
+-        if (!syntax.isName(tree, types.returned(tree, node) orelse return null, "bool")) return null;
++        if (types.returned(tree, node) == null) return null;
 
 == a file whose top level refuses a backend
--        if (file.refuses) return true;
-+        if (false and file.refuses) return true;
+-        if (tests.refuses) return true;
++        if (false and tests.refuses) return true;
 
-== a refusal calls @compileError
--            if (file.tests(first, last) and calls(tree, first, last, "@compileError")) return true;
-+            if (file.tests(first, last)) return true;
+== a refusal calls @compileError or assert
+-            if (std.mem.eql(u8, tree.tokenSlice(@intCast(token)), refusal)) return true;
++            if (refusal.len > 0) return true;
+
+== a refusal is of a backend
+-        if (!tests.in(span)) return false;
++        if (false and !tests.in(span)) return false;
 
 == at the top of a container, not in a function
--            if (tree.nodeTag(member) != .@"comptime") continue;
-+            if (false and tree.nodeTag(member) != .@"comptime") continue;
+-        if (tree.fullContainerDecl(&buffer, parent) == null) return false;
++        if (false and tree.fullContainerDecl(&buffer, parent) == null) return false;
 
 == a function named only in branches on the backend
--        return file.namedOnlyInBranches(name, function);
-+        return false and file.namedOnlyInBranches(name, function);
+-        if (!asked.found_existing) asked.value_ptr.* = tests.onlyInBranches(function);
++        if (!asked.found_existing) asked.value_ptr.* = false and tests.onlyInBranches(function);
 
 == every time it is named, not once
--            } else return false;
-+            } else continue;
+-            if (after == 0 or word.token > tests.branches[after - 1].last) return false;
++            if (after == 0 or word.token > tests.branches[after - 1].last) continue;
 
 == named at all
--        return named;
-+        return true;
+-        var named = false;
++        var named = true;
 
 == not pub
--            const name = if (proto.visib_token == null) proto.name_token else null;
-+            const name = proto.name_token;
+-        if (proto.visib_token != null) return false;
++        if (false and proto.visib_token != null) return false;
 
 == named outside its own function
--            if (token >= function.first and token <= function.last) continue;
-+            if (false and token >= function.first and token <= function.last) continue;
+-            if (word.token >= own.first and word.token <= own.last) continue;
++            if (false and word.token >= own.first and word.token <= own.last) continue;

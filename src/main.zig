@@ -732,6 +732,7 @@ test {
     _ = @import("counter.zig");
     _ = @import("opath.zig");
     _ = @import("tail.zig");
+    _ = @import("backend.zig");
     _ = @import("buckets.zig");
     _ = @import("handed.zig");
     _ = @import("hollow.zig");
@@ -757,6 +758,7 @@ test {
     _ = @import("backward.zig");
     _ = @import("lost.zig");
     _ = @import("seeded.zig");
+    _ = @import("overrun.zig");
     _ = @import("calls.zig");
     _ = @import("errors.zig");
     _ = @import("leak.zig");

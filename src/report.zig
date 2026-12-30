@@ -14,7 +14,7 @@ const quoted = @import("quoted.zig");
 
 /// Every rule, by the one lowercase word that names it in reports and in
 /// allow comments.
-pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot, unseen, shallow, mixed, untested, unequal, digits, backward, lost, seeded };
+pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot, unseen, shallow, mixed, untested, unequal, digits, backward, lost, seeded, overrun };
 
 /// Where a value made on the stack leaves the function that made it, or,
 /// for `outer_local` and `branch_local`, the turn of the loop or the
@@ -112,6 +112,7 @@ pub const Finding = struct {
         backward: Backward,
         lost: Lost,
         seeded: Seeded,
+        overrun: Overrun,
         allow: Allow,
     };
 
@@ -146,6 +147,28 @@ pub const Finding = struct {
         index: bool,
         /// How many more such draws there are for it.
         others: usize,
+    };
+
+    pub const Overrun = struct {
+        /// `@ptrCast(dst[0..8])`
+        cast: []const u8,
+        /// `@Vector(8, u8)`
+        vector: []const u8,
+        /// The bytes the vector's lanes hold.
+        held: u64,
+        /// Those Zig's own x86_64 backend moves for it.
+        moved: u64,
+        use: Use,
+
+        pub const Use = enum {
+            /// What `bytesToValue` gives: loaded, with no pointer to it.
+            value,
+            /// A pointer read through, and never stored to.
+            loads,
+            stores,
+            /// A pointer to many of them, or a slice.
+            steps,
+        };
     };
 
     pub const Lost = struct {
@@ -905,6 +928,7 @@ pub const Finding = struct {
             .backward => .backward,
             .lost => .lost,
             .seeded => .seeded,
+            .overrun => .overrun,
             .allow => null,
         };
     }
@@ -1136,6 +1160,7 @@ fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .backward => |b| try writeBackward(w, b),
         .lost => |l| try writeLost(w, l),
         .seeded => |s| try writeSeeded(w, s),
+        .overrun => |o| try writeOverrun(w, o),
         .mixed => |m| try w.print("Zig groups this as `{s}`: `&`, `^` and `|` share one precedence, left to right, where C, Rust and Python bind `&` tighter than `^` and `^` tighter than `|`, and read `{s}`", .{ m.zig, m.c }),
         .remainder => |r| try w.print("`{s}` is `@mod({s}, {s})` by hand, and its product overflows for `{s}` near its type's minimum, where `@mod` gives the answer: a panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast", .{ r.expression, r.dividend, r.divisor, r.dividend }),
         .allow => |a| switch (a) {
@@ -1215,6 +1240,21 @@ fn writeSeeded(w: *Writer, s: Finding.Seeded) Writer.Error!void {
     try w.print("`{s}` {s} data made from a seed, and `{s}` draws {s}", .{ s.function, if (s.writes) "writes" else "returns", s.draw, if (s.index) "its index as a `usize`" else "a `usize`" });
     if (s.others > 0) try w.print(", as {d} more here do{s}", .{ s.others, if (s.others == 1) "es" else "" });
     try w.writeAll(": 8 bytes from the generator on a 64-bit target and 4 on a 32-bit one, such as wasm32, where the same seed then gives other data");
+}
+
+/// overrun's message: what is moved for the vector, and what that does.
+fn writeOverrun(w: *Writer, o: Finding.Overrun) Writer.Error!void {
+    const plural = if (o.held == 1) "" else "s";
+    const past = o.moved - o.held;
+    const them = if (o.held == 1) "it" else "them";
+    if (o.use == .steps) {
+        try w.print("`{s}` points at vectors of {d} byte{s}, `{s}`, which lie {d} apart to Zig's own x86_64 backend, the Debug default on x86_64 Linux: each after the first is read from or stored to the wrong place there", .{ o.cast, o.held, plural, o.vector, o.moved });
+    } else {
+        try w.print("`{s}` {s} a vector of {d} byte{s}, `{s}`, and Zig's own x86_64 backend, the Debug default on x86_64 Linux, moves {d} for it: ", .{ o.cast, if (o.use == .value) "loads" else "points at", o.held, plural, o.vector, o.moved });
+        if (o.use == .stores) try w.print("a store overwrites the {d} after {s}, and a load faults", .{ past, them }) else try w.print("the {d} after {s} are read too, which faults", .{ past, them });
+        try w.writeAll(" where a mapping ends");
+    }
+    try w.writeAll(", while LLVM's, in every release mode and on aarch64, is right");
 }
 
 /// lost's message: what goes without what, and who could have been told.

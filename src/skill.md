@@ -41,8 +41,7 @@ Each rule is one lowercase word, the name a report and an allow comment
 use. `zigvet skill escape kept` prints two rules' parts. Every example is
 tested: the first trips its rule, and the fix reports nothing.
 
-- escape: a pointer or slice into stack memory leaves the function that
-  made it.
+- escape: a pointer or slice into stack memory leaves its function.
 - freed: a function returns what its own `defer` frees, or resets an
   arena in a loop over its memory.
 - grow: a pointer into a list's items or a map's values, taken before a
@@ -93,8 +92,8 @@ tested: the first trips its rule, and the fix reports nothing.
   error set (`@as(T, undefined)`), then unwrapped.
 - unset: a struct from `create` filled field by field, a field with a
   default never set; an undefined array read after a failed fill.
-- nameless: `@tagName`, or a `{t}` that prints with it, on a value of an
-  enum left open with `_`, which panics for a value it has no name for.
+- nameless: `@tagName`, or a `{t}`, of an enum left open with `_`, which
+  panics for a value with no name.
 - race: a container-level optional holding atomics or a lock, asked
   whether it is null by value.
 - wrap: a test for wraparound after a plain `+`, which panics instead.
@@ -115,8 +114,10 @@ tested: the first trips its rule, and the fix reports nothing.
 - unseen: `@hasDecl`, or `std.json`, asks for what is not `pub`.
 - opath: a directory opened without `.iterate = true`, then listed,
   synced or given new permissions, which Linux refuses.
-- tail: `@call(.always_tail, ...)` with nothing that tests the backend,
-  which every Debug build on x86_64 Linux fails to compile.
+- tail: `@call(.always_tail, ...)` with no test of the backend, which no
+  Debug build on x86_64 Linux compiles.
+- overrun: 8 bytes cast to a `*@Vector(8, u8)`, for which that build
+  moves 16.
 - seeded: data made from a seed by draws of a `usize`, which differ on a
   32-bit target.
 - cached: a build script lists a directory, probes a path, runs a
@@ -1690,6 +1691,34 @@ const tail: std.lang.CallModifier = if (builtin.zig_backend == .stage2_llvm) .al
 pub fn scan(xs: []const u8, i: usize) usize {
     if (i >= xs.len or xs[i] == 0) return i;
     return @call(tail, scan, .{ xs, i + 1 });
+}
+```
+
+### overrun
+
+A pointer to a few bytes is cast to a pointer to a vector of as many, or
+given to `std.mem.bytesAsValue` or `bytesToValue` for one. LLVM moves what
+the vector's lanes hold. Zig's own x86_64 backend, the Debug default on
+x86_64 Linux, moves 16 bytes for a vector of fewer, and 32 for one of 24:
+a store overwrites what comes after its memory, a load faults where a
+mapping ends, and the vectors of a `[]V` lie 16 apart. No safety check sees
+it, and tests on a Mac and in every release mode pass. Not reported after a
+test in its function of `builtin.zig_backend` or of the vector's `@sizeOf`.
+
+```zig
+pub fn store(dst: []u8, v: @Vector(8, u8)) void {
+    @as(*align(1) @Vector(8, u8), @ptrCast(dst[0..8])).* = v;
+}
+```
+
+Go through an array, which is as long as it says everywhere. A vector is
+stored to one as it is, and one is loaded as a vector where that type is
+given. Where the array is a slice's own there is nothing to cast
+(`dst[0..8].* = v;`); for other numbers `@bitCast` the vector or the array.
+
+```zig
+pub fn store(dst: []u8, v: @Vector(8, u8)) void {
+    @as(*align(1) [8]u8, @ptrCast(dst[0..8])).* = v;
 }
 ```
 
