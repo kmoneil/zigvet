@@ -525,7 +525,7 @@ const Rule = struct {
     /// another call in a function whose error set is written out (#271).
     fn renamed(r: *Rule, taken: Taken, callee: Node.Index, wait: bool, instead: []const u8) Allocator.Error!void {
         const tree = r.tree;
-        const promise = if (r.types.enclosingFn(taken.node)) |function| Promise.of(r.types, function) else null;
+        const promise = if (r.types.enclosingFn(taken.node)) |function| try Promise.of(r.arena, r.types, function) else null;
         if (!wait and promise == null) return;
         const gains = if (promise) |set| try set.gains(r.arena) else "; the function's error set gains error.Canceled";
         try r.findings.append(r.arena, .{
@@ -553,7 +553,7 @@ const Rule = struct {
         const tree = r.tree;
         const t = r.types;
         const function = t.enclosingFn(taken.node) orelse return;
-        const promise = Promise.of(t, function);
+        const promise = try Promise.of(r.arena, t, function);
         if (!wait and promise == null) return;
         if (try r.isHanded(function)) return;
         if (std.mem.eql(u8, answer, "null") and try r.endsTasks(function)) return;
@@ -1196,10 +1196,10 @@ const Promise = struct {
     /// Null where the set does not say: an inferred one (`!T`), no error
     /// at all, and a set from elsewhere, alone or in a merge that does not
     /// name error.Canceled in another part, as it may hold it.
-    fn of(t: Types, fn_decl: Node.Index) ?Promise {
+    fn of(arena: Allocator, t: Types, fn_decl: Node.Index) Allocator.Error!?Promise {
         const written = errors.setOf(t.tree, fn_decl) orelse return null;
         const canceled = errors.holds(t, written, .canceled);
-        if (!canceled and !isKnown(t, written, 0)) return null;
+        if (!canceled and !try errors.lacks(arena, .{ .t = t, .across = null, .node = written }, .canceled)) return null;
         return .{ .set = t.tree.getNodeSource(written), .canceled = canceled };
     }
 
@@ -1213,27 +1213,6 @@ fn returnsVoid(tree: *const Ast, fn_decl: Node.Index) bool {
     var buffer: [1]Node.Index = undefined;
     const proto = tree.fullFnProto(&buffer, tree.nodeData(fn_decl).node_and_node[0]).?;
     return syntax.isName(tree, proto.ast.return_type.unwrap() orelse return false, "void");
-}
-
-/// Whether `set`, an error set as written, is known whole: an
-/// `error{...}`, a name the file declares as such a set, std's
-/// `Allocator.Error`, which is OutOfMemory alone, or a merge of these
-/// (#425): most functions that allocate are declared `error{...} ||
-/// Allocator.Error`. A part from elsewhere leaves the whole unknown.
-fn isKnown(t: Types, set: Node.Index, depth: u8) bool {
-    const tree = t.tree;
-    if (depth > 8) return false;
-    switch (tree.nodeTag(set)) {
-        .grouped_expression => return isKnown(t, tree.nodeData(set).node_and_token[0], depth + 1),
-        .error_set_decl => return true,
-        .merge_error_sets => {
-            const lhs, const rhs = tree.nodeData(set).node_and_node;
-            return isKnown(t, lhs, depth + 1) and isKnown(t, rhs, depth + 1);
-        },
-        .identifier => return isKnown(t, t.declaredValue(set) orelse return false, depth + 1),
-        .field_access => return t.namesStd(set, &.{ "std", "mem", "Allocator", "Error" }, 0),
-        else => return false,
-    }
 }
 
 /// The loop a bare `break` in its body leaves: the innermost around it.
@@ -1940,6 +1919,30 @@ test "a merge of sets known whole, none with Canceled, is a set written out (#42
         \\5:139 file.writePositionalAll mapped: return error.SpoolFailed
         \\6:144 file.writePositionalAll mapped: return error.SpoolFailed
         \\11:103 file.writePositionalAll mapped: return error.SpoolFailed
+        \\
+    );
+}
+
+test "a set named through the type of the file that declares it is a set written out (#566)" {
+    try expectDropped(
+        \\const Allocator = @import("std").mem.Allocator;
+        \\const Extractor = struct {
+        \\    const Error = error{ Unavailable, OutOfMemory };
+        \\    const Inner = struct { const Error = error{Late}; };
+        \\    fn open(dir: Io.Dir, io: Io) Extractor.Error!Io.File { return dir.openFile(io, "a", .{}) catch return error.Unavailable; }
+        \\};
+        \\fn merged(dir: Io.Dir, io: Io) (Extractor.Error || Allocator.Error)!Io.File { return dir.openFile(io, "a", .{}) catch return error.Unavailable; }
+        \\fn exists(dir: Io.Dir, io: Io) Extractor.Error!bool { dir.access(io, "a", .{}) catch return false; return true; }
+        // One the type does not declare, one of a type another file declares, and one a type names of another file.
+        \\const Far = @import("far.zig");
+        \\const Near = struct { const Error = Far.Error; };
+        \\fn missing(dir: Io.Dir, io: Io) Extractor.Missing!Io.File { return dir.openFile(io, "a", .{}) catch return error.Unavailable; }
+        \\fn far(dir: Io.Dir, io: Io) Far.Error!Io.File { return dir.openFile(io, "a", .{}) catch return error.Unavailable; }
+        \\fn near(dir: Io.Dir, io: Io) Near.Error!Io.File { return dir.openFile(io, "a", .{}) catch return error.Unavailable; }
+    ,
+        \\5:94 dir.openFile mapped: return error.Unavailable
+        \\7:113 dir.openFile mapped: return error.Unavailable
+        \\8:80 dir.access answered: return false
         \\
     );
 }

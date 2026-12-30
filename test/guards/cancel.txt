@@ -4,13 +4,13 @@
 file src/cancel.zig
 
 == a wait, or another Io call only in a set written out (#271)
--        const promise = if (r.types.enclosingFn(taken.node)) |function| Promise.of(r.types, function) else null;
+-        const promise = if (r.types.enclosingFn(taken.node)) |function| try Promise.of(r.arena, r.types, function) else null;
 -        if (!wait and promise == null) return;
-+        const promise = if (r.types.enclosingFn(taken.node)) |function| Promise.of(r.types, function) else null;
++        const promise = if (r.types.enclosingFn(taken.node)) |function| try Promise.of(r.arena, r.types, function) else null;
 
 == a set that does not say, and may hold Canceled (#271, #524)
--        if (!canceled and !isKnown(t, written, 0)) return null;
-+        if (false and !canceled and !isKnown(t, written, 0)) return null;
+-        if (!canceled and !try errors.lacks(arena, .{ .t = t, .across = null, .node = written }, .canceled)) return null;
++        if (false and !canceled and !try errors.lacks(arena, .{ .t = t, .across = null, .node = written }, .canceled)) return null;
 
 == a set that names Canceled, which is not to be added to it (#524)
 -        return if (p.canceled) "" else arena.print(", and add Canceled to `{s}`", .{p.set});
@@ -19,20 +19,6 @@ file src/cancel.zig
 == concurrent, which fails only for want of a thread (#271)
 -            if (!wait and std.mem.eql(u8, name, "concurrent")) continue;
 +            if (false and !wait and std.mem.eql(u8, name, "concurrent")) continue;
-
-== a name the file does not declare is a set from elsewhere (#271)
--        .identifier => return isKnown(t, t.declaredValue(set) orelse return false, depth + 1),
-+        .identifier => return isKnown(t, t.declaredValue(set) orelse return true, depth + 1),
-
-== of the sets from outside the file, std's Allocator.Error alone is known (#425)
--        .field_access => return t.namesStd(set, &.{ "std", "mem", "Allocator", "Error" }, 0),
-+        .field_access => return true,
-
-== a part that is anything else may hold Canceled (#425)
--        .field_access => return t.namesStd(set, &.{ "std", "mem", "Allocator", "Error" }, 0),
--        else => return false,
-+        .field_access => return t.namesStd(set, &.{ "std", "mem", "Allocator", "Error" }, 0),
-+        else => return true,
 
 == an Io in a struct literal only when a field's value is one (#426)
 -        for (init.ast.fields) |value| if (namesIo(tree, value)) return true;
@@ -49,14 +35,6 @@ file src/cancel.zig
 == never a cancel or an await of the file's own (#426)
 -        if (std.mem.eql(u8, name, "cancel") or std.mem.eql(u8, name, "await")) return false;
 +        if (false and (std.mem.eql(u8, name, "cancel") or std.mem.eql(u8, name, "await"))) return false;
-
-== a merge is known whole only when its first part is (#425)
--            return isKnown(t, lhs, depth + 1) and isKnown(t, rhs, depth + 1);
-+            return (true or isKnown(t, lhs, depth + 1)) and isKnown(t, rhs, depth + 1);
-
-== and its second (#425)
--            return isKnown(t, lhs, depth + 1) and isKnown(t, rhs, depth + 1);
-+            return isKnown(t, lhs, depth + 1) and (true or isKnown(t, rhs, depth + 1));
 
 == a bare error value only where the catch is returned (#271)
 -            const instead = returnedFor(tree, handler, taken.capture, returned.contains(node)) orelse continue;
@@ -79,9 +57,9 @@ file src/cancel.zig
 +        if (true) return returnedFor(tree, prong.ast.target_expr, capture, returned);
 
 == a value for a wait, or for another Io call only in a set written out (#284, #428)
--        const promise = Promise.of(t, function);
+-        const promise = try Promise.of(r.arena, t, function);
 -        if (!wait and promise == null) return;
-+        const promise = Promise.of(t, function);
++        const promise = try Promise.of(r.arena, t, function);
 
 == a value written out, not one computed (#284)
 -            } else if (isAnswer(tree, instead)) {
@@ -321,15 +299,23 @@ file src/errors.zig
 -            for (std.enums.values(Known)) |one| if (t.namesStd(set.node, one.set(), 0)) return one != known;
 +            for (std.enums.values(Known)) |one| if (t.namesStd(set.node, one.set(), 0)) return true or one != known;
 
-== the first part of a merge may hold Canceled (#295)
+== a part that is anything else, a call, may hold Canceled (#425)
+-            return lacksWithin(arena, set.with(declaredSet(t, set.node) orelse return false), known, within + 1);
+-        },
+-        else => return false,
++            return lacksWithin(arena, set.with(declaredSet(t, set.node) orelse return false), known, within + 1);
++        },
++        else => return true,
+
+== the first part of a merge may hold Canceled (#295, #425)
 -            return try lacksWithin(arena, set.with(lhs), known, within + 1) and try lacksWithin(arena, set.with(rhs), known, within + 1);
 +            return (true or try lacksWithin(arena, set.with(lhs), known, within + 1)) and try lacksWithin(arena, set.with(rhs), known, within + 1);
 
-== and its second (#563)
+== and its second (#425, #563)
 -            return try lacksWithin(arena, set.with(lhs), known, within + 1) and try lacksWithin(arena, set.with(rhs), known, within + 1);
 +            return try lacksWithin(arena, set.with(lhs), known, within + 1) and (true or try lacksWithin(arena, set.with(rhs), known, within + 1));
 
-== a name nothing shows may be a set with Canceled, as std's others are (#563)
+== a name nothing shows may be a set with Canceled, as std's others are (#271, #425, #563)
 -            return lacksWithin(arena, set.with(declaredSet(t, set.node) orelse return false), known, within + 1);
 +            return lacksWithin(arena, set.with(declaredSet(t, set.node) orelse return true), known, within + 1);
 
