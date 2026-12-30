@@ -287,9 +287,13 @@ first built in, and `if (n > 9) s = try gpa.dupe(u8, s); return s;` is.
 Comptime-known memory is static and never reported: literals, `comptime`
 expressions, container-level constants, the address of a container-level
 `var` (not its value, `&.{counter}`), `comptime` parameters, what an `if`
-or a `switch` captures from something comptime-known (`@typeInfo(T)`), and
-calls to an `inline fn` (or one returning a comptime-only type) with
-comptime-known arguments. The check reads the syntax alone, so
+or a `switch` captures from something comptime-known (`@typeInfo(T)`),
+calls to an `inline fn` with comptime-known arguments, and any call to a
+function returning a type only comptime has (below), such as the function
+that `fn arm(comptime k: u64) fn (u64) u64` makes for each `k`: `&arm(3)`
+points into the program's code
+([#561](https://github.com/kmoneil/zigvet/issues/561)). The check reads
+the syntax alone, so
 it knows a callee only by name: the file's own functions,
 `std.fmt.comptimePrint`, `std.math.maxInt` and `minInt`, and as returning
 part of an argument, `std.fmt`'s `bufPrint` and `bufPrintSentinel` and
@@ -354,9 +358,11 @@ chaining); and a function declared in another file. A type is known only when th
 declares it, by name or as `@This()`, and a method only through its
 receiver's written type: `const p = &id; return p.slice();` is not
 followed, `const p: *const Id = &id;` is. A function whose
-return type only comptime has (`type`, `comptime_int`, `comptime_float`, or
-a pointer, slice, array, optional or error union of one, such as
-`[]const type`) runs only at compile time, and is not checked. Nor is one
+return type only comptime has (`type`, `comptime_int`, `comptime_float`, a
+function's own type, `fn (u64) u64`, or a pointer, slice, array, optional
+or error union of one, such as `[]const type`) runs only at compile time,
+and is not checked. A pointer to a function, `*const fn (u64) u64`, is an
+address that run time has, and does not count. Nor is one
 the file shows runs only then: one with a `var` only comptime allows
 (`var count = 0;`), or one the file uses at least once and only ever calls
 at compile time, under `comptime`, in container-level code

@@ -122,7 +122,8 @@ fn checkWalking(arena: Allocator, t: Types, findings: *std.ArrayList(Finding), w
         const proto = tree.fullFnProto(&buffer, tree.nodeData(node).node_and_node[0]).?;
         const name = tree.tokenSlice(proto.name_token orelse continue);
         const gop = try rule.comptime_result_fns.getOrPut(arena, name);
-        gop.value_ptr.* = hasComptimeResult(tree, proto) and (!gop.found_existing or gop.value_ptr.*);
+        const evaluated = evaluatedAs(t, proto);
+        if (!gop.found_existing or @backingInt(evaluated) < @backingInt(gop.value_ptr.*)) gop.value_ptr.* = evaluated;
     }
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
@@ -193,9 +194,9 @@ const Rule = struct {
     /// calls (`callSource`).
     answers: std.HashMapUnmanaged(Question, Answer, Question.Context, std.hash_map.default_max_load_percentage) = .empty,
     calls: std.AutoHashMapUnmanaged(struct { Node.Index, u8 }, ?Source) = .empty,
-    /// Function name to whether every function of that name in the file
-    /// gives a comptime-known result for comptime-known arguments.
-    comptime_result_fns: std.StringHashMapUnmanaged(bool) = .empty,
+    /// Function name to when a call of it is evaluated, the first of
+    /// `Evaluated` that a function of that name in the file has.
+    comptime_result_fns: std.StringHashMapUnmanaged(Evaluated) = .empty,
     /// The structs and unions the file declares, by where a type is named.
     types: Types,
     /// The file's functions that only ever run at compile time, found at
@@ -317,7 +318,7 @@ const Rule = struct {
         const proto_node, const body = tree.nodeData(fn_decl).node_and_node;
         var buffer: [1]Node.Index = undefined;
         const proto = tree.fullFnProto(&buffer, proto_node).?;
-        if (proto.ast.return_type.unwrap()) |t| if (isComptimeType(tree, t)) return true;
+        if (proto.ast.return_type.unwrap()) |type_expr| if (isComptimeType(r.types, type_expr, 0)) return true;
         return !isExported(tree, fn_decl) and try countsAtComptime(r.arena, tree, body);
     }
 
@@ -415,7 +416,7 @@ const Rule = struct {
         while (params.next()) |param| {
             const name_token = param.name_token orelse continue;
             const declared_comptime = if (param.comptime_noalias) |t| tree.tokenTag(t) == .keyword_comptime else false;
-            const is_comptime = declared_comptime or (if (param.type_expr) |t| isComptimeType(tree, t) else false);
+            const is_comptime = declared_comptime or (if (param.type_expr) |t| isComptimeType(r.types, t, 0) else false);
             r.comptime_params = r.comptime_params or is_comptime;
             const type_expr: ?Node.Index = if (param.type_expr) |t| r.types.aliased(t) else null;
             try r.declare(.{
@@ -808,7 +809,7 @@ const Rule = struct {
             .name = tree.tokenSlice(decl.ast.mut_token + 1),
             .kind = .local,
             .mutable = mutable,
-            .is_comptime = decl.comptime_token != null or (if (decl.ast.type_node.unwrap()) |t| isComptimeType(tree, t) else false),
+            .is_comptime = decl.comptime_token != null or (if (decl.ast.type_node.unwrap()) |t| isComptimeType(r.types, t, 0) else false),
             // Decided here, once: what it names was declared before it, so
             // no chain of constants is followed (#459).
             .known = if (mutable) false else if (decl.ast.init_node.unwrap()) |init| r.isComptime(init) else false,
@@ -2685,11 +2686,11 @@ const Rule = struct {
     }
 
     /// A call is evaluated at run time, so its result is runtime, unless
-    /// the callee is known to give a comptime-known result for
-    /// comptime-known arguments (an `inline fn`, or one returning a
-    /// comptime-only type) and every argument, receiver included, is
-    /// comptime-known. Callees are known by name: the file's own functions,
-    /// and a few from `std`.
+    /// the callee returns a comptime-only type, or is known to give a
+    /// comptime-known result for comptime-known arguments (an `inline fn`)
+    /// and every argument is comptime-known. The receiver has to be, for
+    /// either. Callees are known by name: the file's own functions, and a
+    /// few from `std`.
     fn isComptimeCall(r: *Rule, node: Node.Index) bool {
         const tree = r.tree;
         var buffer: [1]Node.Index = undefined;
@@ -2704,8 +2705,14 @@ const Rule = struct {
             },
             else => return false,
         };
-        const known = std_comptime_result_fns.has(name) or (r.comptime_result_fns.get(name) orelse false);
-        if (!known) return false;
+        const evaluated: Evaluated = if (std_comptime_result_fns.has(name)) .as_its_arguments else r.comptime_result_fns.get(name) orelse .at_run_time;
+        switch (evaluated) {
+            .at_run_time => return false,
+            .as_its_arguments => {},
+            // Nothing it is given can be a runtime value, whether or not
+            // the syntax shows that: `arm(double(3))` (#561).
+            .at_compile_time => return true,
+        }
         for (call.ast.params) |param| if (!r.isComptime(param)) return false;
         return true;
     }
@@ -2858,14 +2865,21 @@ pub const ViewFn = struct {
     alone: bool = true,
 };
 
-/// An `inline fn`, whose result is comptime-known when its arguments are
-/// and its body allows, or one returning a type only comptime has.
-fn hasComptimeResult(tree: *const Ast, proto: Ast.full.FnProto) bool {
-    if (proto.extern_export_inline_token) |t| {
-        if (tree.tokenTag(t) == .keyword_inline) return true;
-    }
-    const return_type = proto.ast.return_type.unwrap() orelse return false;
-    return isComptimeType(tree, return_type);
+/// When a call of a function is evaluated, the least that says of its
+/// result first.
+const Evaluated = enum {
+    at_run_time,
+    /// At compile time when its arguments are known then: an `inline fn`
+    /// whose body allows it.
+    as_its_arguments,
+    /// Always at compile time: it returns a type only comptime has.
+    at_compile_time,
+};
+
+fn evaluatedAs(t: Types, proto: Ast.full.FnProto) Evaluated {
+    if (proto.ast.return_type.unwrap()) |return_type| if (isComptimeType(t, return_type, 0)) return .at_compile_time;
+    const token = proto.extern_export_inline_token orelse return .at_run_time;
+    return if (t.tree.tokenTag(token) == .keyword_inline) .as_its_arguments else .at_run_time;
 }
 
 const Binding = struct {
@@ -3189,21 +3203,42 @@ fn blockLabel(tree: *const Ast, block: Node.Index) ?[]const u8 {
     return tree.tokenSlice(lbrace - 2);
 }
 
-/// A type only comptime has: `type`, `comptime_int`, `comptime_float`, or
-/// a pointer, slice, array, optional or error union of one. A parameter or
-/// local of one is comptime whether or not it says so, and a function
-/// returning one runs only at compile time.
-fn isComptimeType(tree: *const Ast, type_expr: Node.Index) bool {
+/// A type only comptime has: `type`, `comptime_int`, `comptime_float`, a
+/// function's own type (`fn (u64) u64`, #561), or a pointer, slice, array,
+/// optional or error union of one, by itself or by a name the file gives
+/// it. A pointer to a function (`*const fn (u64) u64`) is not: it is an
+/// address, which run time has. A parameter or local of one is comptime
+/// whether or not it says so, and a function returning one runs only at
+/// compile time.
+fn isComptimeType(t: Types, type_expr: Node.Index, depth: u8) bool {
+    const tree = t.tree;
+    if (depth > 8) return false;
     return switch (tree.nodeTag(type_expr)) {
         .identifier => {
             const name = tree.tokenSlice(tree.nodeMainToken(type_expr));
-            return std.mem.eql(u8, name, "type") or std.mem.eql(u8, name, "comptime_int") or std.mem.eql(u8, name, "comptime_float");
+            if (std.mem.eql(u8, name, "type") or std.mem.eql(u8, name, "comptime_int") or std.mem.eql(u8, name, "comptime_float")) return true;
+            return isComptimeType(t, t.declaredValue(type_expr) orelse return false, depth + 1);
         },
-        .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => isComptimeType(tree, tree.fullPtrType(type_expr).?.ast.child_type),
-        .array_type, .array_type_sentinel => isComptimeType(tree, tree.fullArrayType(type_expr).?.ast.elem_type),
-        .optional_type => isComptimeType(tree, tree.nodeData(type_expr).node),
-        .error_union => isComptimeType(tree, tree.nodeData(type_expr).node_and_node[1]),
-        .grouped_expression => isComptimeType(tree, tree.nodeData(type_expr).node_and_token[0]),
+        .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => true,
+        .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
+            const child = tree.fullPtrType(type_expr).?.ast.child_type;
+            return !isFunctionType(t, child, depth + 1) and isComptimeType(t, child, depth + 1);
+        },
+        .array_type, .array_type_sentinel => isComptimeType(t, tree.fullArrayType(type_expr).?.ast.elem_type, depth + 1),
+        .optional_type => isComptimeType(t, tree.nodeData(type_expr).node, depth + 1),
+        .error_union => isComptimeType(t, tree.nodeData(type_expr).node_and_node[1], depth + 1),
+        .grouped_expression => isComptimeType(t, tree.nodeData(type_expr).node_and_token[0], depth + 1),
+        else => false,
+    };
+}
+
+/// A function's own type, `fn (u64) u64`, or a name the file gives one.
+fn isFunctionType(t: Types, type_expr: Node.Index, depth: u8) bool {
+    if (depth > 8) return false;
+    return switch (t.tree.nodeTag(type_expr)) {
+        .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => true,
+        .grouped_expression => isFunctionType(t, t.tree.nodeData(type_expr).node_and_token[0], depth + 1),
+        .identifier => isFunctionType(t, t.declaredValue(type_expr) orelse return false, depth + 1),
         else => false,
     };
 }
@@ -3679,6 +3714,49 @@ test "a function returning a type only comptime has runs only at compile time" {
         \\fn sizes(comptime ts: []const type) []const usize { var a: [ts.len]usize = undefined; const f = a; return &f; }
     ,
         \\5:107 address of local 'f' -> sizes through return
+        \\
+    );
+}
+
+test "a function's own type is one only comptime has, and a pointer to a function is not (#561)" {
+    try expectEscapes(
+        \\var arms: [8]*const fn (u64) u64 = undefined;
+        \\var one: *const fn (u64) u64 = undefined;
+        \\const Fn = fn (u64) u64;
+        \\const Named = Fn;
+        \\fn arm(comptime k: u64) fn (u64) u64 { return struct { fn f(x: u64) u64 { return x +% k; } }.f; }
+        \\fn named(comptime k: u64) Named { return arm(k); }
+        \\fn tried(comptime k: u64) error{Zero}!fn (u64) callconv(.c) u64 { return if (k == 0) error.Zero else other(k); }
+        \\fn double(k: u64) u64 { return k * 2; }
+        \\fn set() void { inline for (0..8) |k| arms[k] = &arm(k); one = &named(4); one = &arm(double(3)); one = &(arm(3)); }
+        \\fn local() *const fn (u64) u64 { const f = arm(double(3)); const g: Named = f; return if (one == &f) &f else &g; }
+        \\fn pointerTo(f: fn (u64) u64) *const fn (u64) u64 { return &f; }
+        \\fn namedTo(f: Named) *const Named { return &f; }
+        // A pointer to a function is a value run time has: what is returned is a temporary, and so is where it is held.
+        \\fn pick(k: u64) *const fn (u64) u64 { return arms[k]; }
+        \\fn picked(k: u64) *const Named { return arms[k]; }
+        \\const Pointer = *const (Fn);
+        \\fn byName(k: u64) Pointer { return arms[k]; }
+        \\var held: *const Pointer = undefined;
+        \\fn keep(k: u64) void { held = &pick(k); held = &picked(k); held = &byName(k); }
+        \\fn holds(f: Pointer) *const Pointer { return &f; }
+        // One of two functions of a name, the other's result a value.
+        \\const Other = struct { fn make(k: u64) u64 { return k; } };
+        \\fn make(comptime k: u64) fn (u64) u64 { return arm(k); }
+        \\var number: *const u64 = undefined;
+        \\fn both(k: u64) void { number = &Other.make(k); }
+        // Names that go round are no type.
+        \\const Round = Around;
+        \\const Around = Round;
+        \\fn round(k: u64) Round { return k; }
+        \\fn around() void { number = &round(1); }
+    ,
+        \\18:31 result of a call -> keep through global
+        \\18:48 result of a call -> keep through global
+        \\18:67 result of a call -> keep through global
+        \\19:46 address of parameter 'f' -> holds through return
+        \\23:33 result of a call -> both through global
+        \\27:29 result of a call -> around through global
         \\
     );
 }

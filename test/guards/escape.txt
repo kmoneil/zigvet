@@ -206,3 +206,17 @@ file src/escape.zig
 == a list reached through a parameter, not the function's own (#411)
 -        return if (r.bindings.items[holder].kind == .parameter) .outward_container else null;
 +        return if (true or r.bindings.items[holder].kind == .parameter) .outward_container else null;
+
+== a function's own type, which only comptime has (#561)
+-        .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => true,
+-        .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
++        .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => false,
++        .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
+
+== a name the file gives such a type (#561)
+-            return isComptimeType(t, t.declaredValue(type_expr) orelse return false, depth + 1);
++            return false and isComptimeType(t, t.declaredValue(type_expr) orelse return false, depth + 1);
+
+== a call that returns one, whatever the syntax shows of what it is given (#561)
+-            .at_compile_time => return true,
++            .at_compile_time => {},
