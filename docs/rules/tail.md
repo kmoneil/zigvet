@@ -66,8 +66,9 @@ The `@call` whose modifier is written as `.always_tail`, or as
 `CallModifier.always_tail` by any path, when nothing in its function before
 it tests the backend: `builtin.zig_backend`, by itself or through a
 declaration of the file whose value reads it (`const llvm =
-builtin.zig_backend == .stage2_llvm;`), read in the function's body from
-its start to the call. The function is the innermost one around the call.
+builtin.zig_backend == .stage2_llvm;`), or a function of it that returns a
+`bool` and does, read in the function's body from its start to the call. The
+function is the innermost one around the call.
 
 ```zig
 const Handler = *const fn (vm: *Vm, ip: usize) void;
@@ -87,7 +88,8 @@ Not reported:
   of it in its function, such as
   `if (builtin.zig_backend == .stage2_x86_64) @compileError("needs LLVM");`;
 - every call in a file that refuses a backend at the top of a container,
-  in a `comptime` block that tests the backend and calls `@compileError`;
+  in a `comptime` block that tests the backend and calls `@compileError` or
+  `assert`;
 - a call in a function that is not `pub` and is named only inside branches
   on the backend, as `const run = if (llvm) runTail else runLoop;` names
   `runTail`. A `pub` function is reported, since a consumer may call it

@@ -1,0 +1,152 @@
+# overrun's guards: each what keeps a report out, or in, and the edit that
+# takes it away. Run with scripts/guardcheck.sh; with any one of them gone,
+# a test must fail. Where a file tests the backend is backend.zig's, whose
+# guards are in tail.txt.
+
+file src/overrun.zig
+
+== not in a file at its top, where comptime moves it
+-        if (!cast.overruns(t) or t.bodyAround(node) == null) continue;
++        if (!cast.overruns(t)) continue;
+
+== not in a GPU's code
+-            if (isForGpu(tree)) return;
++            if (false and isForGpu(tree)) return;
+
+== nothing tests it
+-        if (try tests.?.guard(arena, node, tree.lastToken(node))) continue;
++        if (false and try tests.?.guard(arena, node, tree.lastToken(node))) continue;
+
+== up to the end of the cast, what is cast included
+-        if (try tests.?.guard(arena, node, tree.lastToken(node))) continue;
++        if (try tests.?.guard(arena, node, tree.nodeMainToken(node))) continue;
+
+== a vector through a name
+-        const named = meant(t, type_expr);
++        const named = ints.unparen(t.tree, type_expr);
+
+== a vector of more than 32 bytes is as the CPU has it
+-        if (v.held >= 2 * register or v.held == v.moved()) return false;
++        if (v.held > 1 << 40 or v.held == v.moved()) return false;
+
+== a vector as long as what is moved
+-        if (v.held >= 2 * register or v.held == v.moved()) return false;
++        if (v.held >= 2 * register) return false;
+
+== vectors as far apart under LLVM
+-        if (c.use == .steps and v.step() == v.moved()) return false;
++        if (false and c.use == .steps and v.step() == v.moved()) return false;
+
+== a load of memory that is long enough
+-            .value, .loads => long.of < v.moved(),
++            .value, .loads => long.of > 0,
+
+== a store to it is not one
+-            .stores, .steps => true,
++            .stores, .steps => long.of < v.moved(),
+
+== a const pointer is only loaded through
+-        const loads = full.const_token != null or isOnlyLoaded(t, whole);
++        const loads = isOnlyLoaded(t, whole);
+
+== a pointer loaded through at once
+-        const loads = full.const_token != null or isOnlyLoaded(t, whole);
++        const loads = full.const_token != null;
+
+== a pointer std makes, loaded through at once
+-            .use = if (value) .value else if (isOnlyLoaded(t, node)) .loads else .stores,
++            .use = if (value) .value else if (false and isOnlyLoaded(t, node)) .loads else .stores,
+
+== a pointer stored to where it is made
+-        if (tree.nodeTag(parent) == .deref) return !isChanged(t, parent);
++        if (tree.nodeTag(parent) == .deref) return true;
+
+== a lane stored to
+-        .array_access => if (tree.nodeData(parent).node_and_node[0] != n) return false,
++        .array_access => return false,
+
+== a load is no store for being an index
+-        .array_access => if (tree.nodeData(parent).node_and_node[0] != n) return false,
++        .array_access => {},
+
+== a load is no store for being what is stored
+-            return changes.len > 0 and (tree.nodeTag(parent) == .address_of or tree.firstToken(parent) == tree.firstToken(n));
++            return changes.len > 0;
+
+== std by its two names
+-        if (!value and !syntax.lastNameIs(tree, full.ast.fn_expr, "bytesAsValue")) return null;
++        if (false and !value and !syntax.lastNameIs(tree, full.ast.fn_expr, "bytesAsValue")) return null;
+
+== memory that is a vector's own, or is not shown
+-            return .{ .size = numberSize(t, type_expr) orelse return null, .count = 1 };
++            return .{ .size = numberSize(t, type_expr) orelse 1, .count = 1 };
+
+== a slice of vectors is their own
+-        const each = at(t, of, 0) orelse return null;
+-        return .{ .size = each.size, .count = each.times(count) };
++        const each = at(t, of, 0) orelse return .{ .size = null, .count = count };
++        return .{ .size = each.size, .count = each.times(count) };
+
+== a slice of what is not shown, unless it is as long as the vector
+-        return if (count > 1 and (count == v.lanes or count == v.held)) .{ .of = v.held } else null;
++        return if (count > 1 and count > 1) .{ .of = v.held } else null;
+
+== one of what is not shown says nothing
+-        return if (count > 1 and (count == v.lanes or count == v.held)) .{ .of = v.held } else null;
++        return if ((count == v.lanes or count == v.held)) .{ .of = v.held } else null;
+
+== as many as it has lanes
+-        return if (count > 1 and (count == v.lanes or count == v.held)) .{ .of = v.held } else null;
++        return if (count > 1 and (count == v.held)) .{ .of = v.held } else null;
+
+== as many as it has bytes
+-        return if (count > 1 and (count == v.lanes or count == v.held)) .{ .of = v.held } else null;
++        return if (count > 1 and (count == v.lanes)) .{ .of = v.held } else null;
+
+== less is left past the start
+-                return .{ .size = memory.size, .count = null };
++                return .{ .size = memory.size, .count = memory.count };
+
+== what comes after an element of an array
+-        return .{ .size = each.size, .count = each.times(leftOf(t, indexed, index)) };
++        return .{ .size = each.size, .count = each.times(if (leftOf(t, indexed, index) != null) 1 else null) };
+
+== less of it is left there
+-    return std.math.sub(u64, count, ints.constant(t, index, 0) orelse return null) catch null;
++    return std.math.sub(u64, count, 0 * (ints.constant(t, index, 0) orelse return null)) catch null;
+
+== a pointer to many says not how many
+-        return if (full.size == .one) each else .{ .size = each.size, .count = null };
++        return if (full.size == .one) each else .{ .size = each.size, .count = 1 << 20 };
+
+== numbers through a name
+-    const n = meant(t, type_expr);
++    const n = ints.unparen(t.tree, type_expr);
+
+== a size of a vector, not of anything
+-    return Vector.call(t, params[0]) != null or isBuiltin(t.tree, meant(t, params[0]), "@TypeOf");
++    return true;
+
+== the size of a vector
+-    return Vector.call(t, params[0]) != null or isBuiltin(t.tree, meant(t, params[0]), "@TypeOf");
++    return isBuiltin(t.tree, meant(t, params[0]), "@TypeOf");
+
+== the size of what a value is
+-    return Vector.call(t, params[0]) != null or isBuiltin(t.tree, meant(t, params[0]), "@TypeOf");
++    return Vector.call(t, params[0]) != null;
+
+== the name of another CPU
+-        if (other_cpus.has(tree.tokenSlice(token))) try signs.append(arena, token);
++        if (false and other_cpus.has(tree.tokenSlice(token))) try signs.append(arena, token);
+
+== a cast within casts
+-        if (t.tree.nodeTag(parent) != .grouped_expression and throughCast(t.tree, parent) == null) break;
++        if (t.tree.nodeTag(parent) != .grouped_expression) break;
+
+== what is cast through a cast
+-            else => if (throughCast(tree, n)) |cast| return behind(t, cast, depth + 1),
++            else => {},
+
+== what a function returns
+-    if (tree.nodeTag(parent) == .@"return") return types.returned(tree, t.enclosingFn(parent) orelse return null);
++    if (false and tree.nodeTag(parent) == .@"return") return types.returned(tree, t.enclosingFn(parent) orelse return null);
