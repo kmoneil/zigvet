@@ -169,9 +169,10 @@ fn load(io: Io, gpa: Allocator) error{ OutOfMemory, Bad }![]u8 {
 ```
 
 A set is written out when it is an `error{...}`, a name the file declares
-as one, or a merge of sets known whole
-([#425](https://github.com/kmoneil/zigvet/issues/425)), which is how most
-functions that allocate are declared:
+as one, by itself or in a type (`Extractor.Error`,
+[#566](https://github.com/kmoneil/zigvet/issues/566)), or a merge of sets
+known whole ([#425](https://github.com/kmoneil/zigvet/issues/425)), which
+is how most functions that allocate are declared:
 
 ```zig
 pub const SpoolError = error{SpoolFailed} || Allocator.Error;
@@ -464,6 +465,10 @@ the issue's three among them: a spool file created, written and read
 back, each failure renamed to the module's own error, a cancel with
 them. Five are in Roc's command line and file watcher, and three in
 Flow's configuration and terminal profile writers.
+
+With a set named through its type read so (#566), it adds six more over
+the same code, all in Roc's reader of bundles, whose functions rename
+whatever a file's opening, its size and its path fail with.
 
 A call that is no wait, answered with a value under a set written out,
 and an `else` read as a `catch` (#428), add ten. Five are in the Zig
