@@ -16,10 +16,6 @@ file src/cancel.zig
 -        return if (p.canceled) "" else arena.print(", and add Canceled to `{s}`", .{p.set});
 +        return if (false) "" else arena.print(", and add Canceled to `{s}`", .{p.set});
 
-== a callee of the file's own whose set names Canceled can cancel (#295, #524)
--        return !set.canceled;
-+        return true or !set.canceled;
-
 == concurrent, which fails only for want of a thread (#271)
 -            if (!wait and std.mem.eql(u8, name, "concurrent")) continue;
 +            if (false and !wait and std.mem.eql(u8, name, "concurrent")) continue;
@@ -222,10 +218,32 @@ file src/cancel.zig
 -            if (!takesIo(tree, function)) continue;
 +            if (false and !takesIo(tree, function)) continue;
 
-== not a wait of the file's own whose written-out set has no Canceled (#427)
--            if (!takesIo(tree, function)) continue;
--            if (try r.cannotCancel(callee) or try r.returnsNext(node)) continue;
-+            if (!takesIo(tree, function)) continue;
+== not a drop of what a call returns whose written-out set has no Canceled (#427, #563)
+-        const callee = try r.ioCall(lhs) orelse return;
+-        if (try r.cannotCancel(callee)) return;
++        const callee = try r.ioCall(lhs) orelse return;
+
+== a function of another file checked (#563)
+-            .declared => |declared| declared,
+-            .unchecked => return true,
++            .declared => return false,
++            .unchecked => return true,
+
+== a function of a file that is not checked, which cannot be read (#563)
+-            .unchecked => return true,
++            .unchecked => return false,
+
+== a handler that switches over every error the call has (#563)
+-            if (namesEveryError(r.types, taken)) continue;
++            if (false and namesEveryError(r.types, taken)) continue;
+
+== a switch with an else, which takes a cancel with the rest (#563)
+-            if (tree.fullSwitchCase(case).?.ast.values.len == 0) break true;
++            if (false and tree.fullSwitchCase(case).?.ast.values.len == 0) break true;
+
+== a switch on the error caught, not on something else or a part of it (#563)
+-        if (!syntax.isName(tree, full.ast.condition, capture)) continue;
++        if (false and !syntax.isName(tree, full.ast.condition, capture)) continue;
 
 == a task's loop, which its walk comes to again, is reported once (#427)
 -        if (!drops(tree, node) or r.waited.contains(node)) return;
@@ -264,8 +282,8 @@ file src/cancel.zig
 +            try r.dropped(node, null);
 
 == a wait dropped in a loop the function returns from next (#501)
--            if (try r.cannotCancel(callee) or try r.returnsNext(node)) continue;
-+            if (try r.cannotCancel(callee)) continue;
+-            if (try r.returnsNext(node)) continue;
++            if (false and try r.returnsNext(node)) continue;
 
 == another wait on the way to the return may be for good (#501)
 -                if (try r.goesOn(next)) return false;
@@ -294,3 +312,47 @@ file src/errors.zig
 == a Cancelable only std's (#426)
 -            if (t.namesStd(set, known.set(), 0)) return true;
 +            if (true or t.namesStd(set, known.set(), 0)) return true;
+
+== a callee whose set names Canceled can cancel (#295, #524)
+-        .error_set_decl => return !holds(t, set.node, known),
++        .error_set_decl => return true or !holds(t, set.node, known),
+
+== a set of std's that is Canceled alone (#295)
+-            for (std.enums.values(Known)) |one| if (t.namesStd(set.node, one.set(), 0)) return one != known;
++            for (std.enums.values(Known)) |one| if (t.namesStd(set.node, one.set(), 0)) return true or one != known;
+
+== the first part of a merge may hold Canceled (#295)
+-            return try lacksWithin(arena, set.with(lhs), known, within + 1) and try lacksWithin(arena, set.with(rhs), known, within + 1);
++            return (true or try lacksWithin(arena, set.with(lhs), known, within + 1)) and try lacksWithin(arena, set.with(rhs), known, within + 1);
+
+== and its second (#563)
+-            return try lacksWithin(arena, set.with(lhs), known, within + 1) and try lacksWithin(arena, set.with(rhs), known, within + 1);
++            return try lacksWithin(arena, set.with(lhs), known, within + 1) and (true or try lacksWithin(arena, set.with(rhs), known, within + 1));
+
+== a name nothing shows may be a set with Canceled, as std's others are (#563)
+-            return lacksWithin(arena, set.with(declaredSet(t, set.node) orelse return false), known, within + 1);
++            return lacksWithin(arena, set.with(declaredSet(t, set.node) orelse return true), known, within + 1);
+
+== names that go round (#563)
+-    const tree = t.tree;
+-    if (within > 8) return false;
+-    switch (tree.nodeTag(set.node)) {
++    const tree = t.tree;
++    if (within > 8) return true;
++    switch (tree.nodeTag(set.node)) {
+
+== a set another file checked declares (#563)
+-                .declared => |there| lacksWithin(arena, there, known, within + 1),
++                .declared => false,
+
+== a set of a file that is not checked, which cannot be read (#563)
+-                .unchecked => true,
++                .unchecked => false,
+
+== a method of a type another file checked declares (#563)
+-        const type_expr = t.typeOf(receiver, 0) orelse return null;
++        const type_expr = t.typeOf(receiver, 9) orelse return null;
+
+== a file that does not parse shows nothing (#563)
+-        return if (tree.errors.len > 0) null else try .init(f.arena, tree);
++        return if (false and tree.errors.len > 0) null else try .init(f.arena, tree);

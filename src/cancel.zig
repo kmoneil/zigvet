@@ -48,8 +48,8 @@
 //! `errdefer`, where the function is leaving anyway, or in a loop with a
 //! `return` next, no loop or Io call on the way to it (#501); and handlers that use
 //! the error or leave (`catch return`, `catch null`), which only the caller
-//! can judge. Whether the callee's error set holds error.Canceled is beyond
-//! the syntax; the hint says how to tell.
+//! can judge. Where the syntax does not show whether the callee's error set
+//! holds error.Canceled, the hint says how to tell.
 //!
 //! A function a task calls inside one of its loops is where a handler that
 //! leaves can drop it too: `catch |err| { if (err == error.Canceled) return;
@@ -92,12 +92,18 @@
 //! Not reported: an inferred set (`!T`), or one from elsewhere, alone or
 //! in a merge (`||`) no other part of which names error.Canceled, as it
 //! may hold it; a test; and `concurrent`, which fails only for want of a
-//! thread. The set comes from the syntax, the call's from its name. Nor,
-//! of a wait or any other Io call, one to a function of the file's own
-//! whose error set is written out without error.Canceled (`fn connect(io:
-//! Io) ConnectError!u32`, #295): no cancel comes back through it, and the
-//! hint would not compile. One declared in another file is beyond the
-//! syntax, and reported.
+//! thread. The set comes from the syntax, the call's from its name.
+//!
+//! Nor is any call, a wait's or another's, dropped, renamed or answered,
+//! that goes to a function whose error set is written out without
+//! error.Canceled (`fn connect(io: Io) ConnectError!u32`, #295): no cancel
+//! comes back through it, and the hint would not compile. The function and
+//! the set may each be in another file checked in the same run (#563),
+//! which `errors.Elsewhere` reads; one in a file imported by path that was
+//! not given cannot be read, and the call is left alone. Of a function in a
+//! module nothing is known, and the call is reported, unless its handler
+//! has a `switch` on the error with no `else` and no error.Canceled: that
+//! compiles only where the set has none.
 //!
 //! A handler calls `recancel` when it calls it itself or calls a function
 //! of the file's own whose body does, one call deep (#313): a helper every
@@ -159,13 +165,15 @@ const report = @import("report.zig");
 const Finding = report.Finding;
 const syntax = @import("syntax.zig");
 const types = @import("types.zig");
+const unrun = @import("unrun.zig");
 const Types = types.Types;
 
 /// Appends a finding for every Io call whose error is dropped in a task's
-/// loop. Everything is allocated with `arena`.
-pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
+/// loop. Everything is allocated with `arena`. `across` holds what the
+/// other files checked declare.
+pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding), across: ?errors.Elsewhere) Allocator.Error!void {
     const tree = t.tree;
-    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .types = t };
+    var rule: Rule = .{ .arena = arena, .tree = tree, .findings = findings, .types = t, .across = across };
 
     // Where tasks start: every function handed to `async` or `concurrent`.
     var started: std.ArrayList(Node.Index) = .empty;
@@ -305,6 +313,8 @@ const Rule = struct {
     findings: *std.ArrayList(Finding),
     /// The file's types, for the calls that need them: `fileTypes`.
     types: Types,
+    /// For a function another file declares: `cannotCancel`.
+    across: ?errors.Elsewhere,
     /// The file's functions by name: null for a name more than one has.
     functions: std.StringHashMapUnmanaged(?Node.Index) = .empty,
     /// Whether the file writes `Cancel` anywhere: `returnsCanceled`.
@@ -340,7 +350,7 @@ const Rule = struct {
             if (!isWait(syntax.lastName(tree, callee) orelse "")) continue;
             const function = loopedIn(r.types, node) orelse continue;
             if (!takesIo(tree, function)) continue;
-            if (try r.cannotCancel(callee) or try r.returnsNext(node)) continue;
+            if (try r.returnsNext(node)) continue;
             try r.dropped(node, null);
             try r.waited.put(r.arena, node, {});
         }
@@ -372,6 +382,7 @@ const Rule = struct {
             if (try r.rearmsThrough(handler)) continue;
             if (try r.passesUp(taken, instead)) continue;
             if (try r.cannotCancel(callee)) continue;
+            if (namesEveryError(r.types, taken)) continue;
             if (tree.nodeTag(instead) == .error_value) {
                 try r.renamed(taken, callee, wait, tree.getNodeSource(instead));
             } else if (isAnswer(tree, instead)) {
@@ -454,14 +465,20 @@ const Rule = struct {
         return false;
     }
 
-    /// Whether `callee` names a function of the file's own whose error set,
-    /// written out, has no error.Canceled: no cancel comes back through it
-    /// to be renamed or answered for (#295).
+    /// Whether `callee` names a function whose error set, written out, has
+    /// no error.Canceled: no cancel comes back through it to be dropped,
+    /// renamed or answered for. A function of the file's own (#295), or of
+    /// another file checked (#563). One of a file imported by path that is
+    /// not checked cannot be read, and is taken for one that has none.
     fn cannotCancel(r: *Rule, callee: Node.Index) Allocator.Error!bool {
-        const t = r.types;
-        const fn_decl, _ = t.callee(callee) orelse return false;
-        const set = Promise.of(t, fn_decl) orelse return false;
-        return !set.canceled;
+        const function = if (r.types.callee(callee)) |own|
+            errors.Declared{ .t = r.types, .across = r.across, .node = own[0] }
+        else switch (try (r.across orelse return false).function(r.arena, r.types, callee) orelse return false) {
+            .declared => |declared| declared,
+            .unchecked => return true,
+        };
+        const set = errors.setOf(function.t.tree, function.node) orelse return false;
+        return errors.lacks(r.arena, function.with(set), .canceled);
     }
 
     /// The callee of `node` if it is an Io call: one `ioCallee` knows by
@@ -832,6 +849,7 @@ const Rule = struct {
         const catch_token = tree.nodeMainToken(node);
         if (!drops(tree, node) or r.waited.contains(node)) return;
         const callee = try r.ioCall(lhs) orelse return;
+        if (try r.cannotCancel(callee)) return;
         const last = tree.lastToken(rhs);
         const end = tree.tokenStart(last) + tree.tokenSlice(last).len;
         try r.findings.append(r.arena, .{
@@ -875,6 +893,25 @@ const Taken = struct {
         };
     }
 };
+
+/// Whether the handler of `taken`, which does not name error.Canceled, has a
+/// `switch` on the error caught with no `else` (#563). It compiles only where
+/// its prongs name every error the call can return, so a cancel is none of
+/// them, whatever file or module declares the call.
+fn namesEveryError(t: Types, taken: Taken) bool {
+    const tree = t.tree;
+    const capture = taken.capture orelse return false;
+    var nodes = t.within(taken.handler, .and_defers);
+    while (nodes.next()) |node| {
+        const full = tree.fullSwitch(node) orelse continue;
+        if (!syntax.isName(tree, full.ast.condition, capture)) continue;
+        const has_else = for (full.ast.cases) |case| {
+            if (tree.fullSwitchCase(case).?.ast.values.len == 0) break true;
+        } else false;
+        if (!has_else) return true;
+    }
+    return false;
+}
 
 /// What `statement` tries whatever else it does: `f(err)` of
 /// `try f(err);`, `_ = try f(err);`, `const skip = try f(err);` and
@@ -1332,7 +1369,7 @@ fn expectDropped(source: [:0]const u8, expected: []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings, null);
     std.mem.sort(Finding, findings.items, {}, Finding.before);
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -1354,7 +1391,7 @@ fn expectHints(source: [:0]const u8, expected: []const []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var findings: std.ArrayList(Finding) = .empty;
-    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings);
+    try check(arena_state.allocator(), try .init(arena_state.allocator(), &tree), &findings, null);
     std.mem.sort(Finding, findings.items, {}, Finding.before);
     try std.testing.expectEqual(expected.len, findings.items.len);
     for (expected, findings.items) |hint, finding| try std.testing.expectEqualStrings(hint, finding.hint);
@@ -1916,6 +1953,8 @@ test "not reported: a merge with a part that may hold Canceled: from elsewhere, 
         \\const Pool = @import("pool.zig").Allocator;
         \\fn pooled(io: Io, dir: Io.Dir) (error{Missing} || Pool.Error)!Io.File { return dir.openFile(io, "a", .{}) catch return error.Missing; }
         \\fn generic(io: Io, dir: Io.Dir) (error{Missing} || Errors(Io.File))!Io.File { return dir.openFile(io, "a", .{}) catch return error.Missing; }
+        // A name the file does not declare: a parameter's.
+        \\fn given(comptime E: type, io: Io, dir: Io.Dir) E!Io.File { return dir.openFile(io, "a", .{}) catch return error.Missing; }
         \\const Round = Around || error{Missing};
         \\const Around = Round;
         \\fn round(io: Io, dir: Io.Dir) Round!Io.File { return dir.openFile(io, "a", .{}) catch return error.Missing; }
@@ -2000,6 +2039,189 @@ test "not reported: a callee of the file's own whose error set, written out, has
     , "");
 }
 
+test "not reported: dropped in a task's loop, or in what it calls there, with no Canceled in the callee's set (#563)" {
+    try expectDropped(
+        \\const E = error{Bad};
+        \\const Client = struct { const Error = error{Down} || E; };
+        \\fn step(io: Io) E!void { _ = io; }
+        \\fn dial(io: Io) Client.Error!void { _ = io; }
+        \\fn helper(io: Io) void { step(io) catch {}; dial(io) catch {}; }
+        \\fn task(io: Io) void { while (true) { step(io) catch {}; dial(io) catch continue; helper(io); } }
+        \\fn start(io: Io) !void { _ = try io.concurrent(task, .{io}); }
+        \\fn sleep(io: Io) E!void { _ = io; }
+        \\fn poll(io: Io) void { while (true) sleep(io) catch {}; }
+    , "");
+}
+
+test "a handler that switches over every error the call has, and names no Canceled, shows that it has none (#563)" {
+    try expectDropped(
+        \\const lib = @import("lib");
+        \\fn all(io: Io) error{OutOfMemory}![]const u8 { return lib.read(io) catch |err| { switch (err) { error.NoHome => {}, error.OutOfMemory => return error.OutOfMemory } return ""; }; }
+        \\fn waited(io: Io) bool { lib.sleep(io) catch |err| { log(switch (err) { error.Late, error.Early => 1 }); return false; }; return true; }
+        // An `else`, which takes a cancel with the rest; a switch on something else; and one on some of the errors.
+        \\fn some(io: Io) error{OutOfMemory}![]const u8 { return lib.read(io) catch |err| { switch (err) { error.NoHome => {}, else => log(err) } return ""; }; }
+        \\fn other(io: Io, mode: Mode) error{OutOfMemory}![]const u8 { return lib.read(io) catch |err| { switch (mode) { .a => log(err), .b => {} } return ""; }; }
+        \\fn narrowed(io: Io) error{OutOfMemory}![]const u8 { return lib.read(io) catch |err| { switch (err) { error.A, error.B => |e| switch (e) { error.A => {}, error.B => {} }, else => {} } return ""; }; }
+    ,
+        \\4:69 lib.read answered: return ""
+        \\5:82 lib.read answered: return ""
+        \\6:73 lib.read answered: return ""
+        \\
+    );
+}
+
+/// Runs the rule over `sources`, each a path and its source, checked
+/// together as one run checks them, and compares one line per finding, as
+/// `expectDropped` with the path before it. One that does not parse is
+/// among those checked, and not checked itself.
+fn expectDroppedAcross(sources: []const [2][:0]const u8, expected: []const u8) !void {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const summaries = try arena.alloc(unrun.Summary, sources.len);
+    const texts = try arena.alloc(?[:0]const u8, sources.len);
+    for (sources, summaries, texts) |file, *summary, *text| {
+        var tree = try Ast.parse(gpa, file[1], .{});
+        defer tree.deinit(gpa);
+        summary.* = try unrun.summarize(gpa, arena, try std.Io.Dir.path.resolveAlloc(arena, &.{file[0]}), &tree);
+        text.* = file[1];
+    }
+    var resolver: unrun.Resolver = try .init(arena, summaries);
+    var files: errors.Files = try .init(arena, texts);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for (sources, 0..) |file, f| {
+        var tree = try Ast.parse(gpa, file[1], .{});
+        defer tree.deinit(gpa);
+        if (tree.errors.len > 0) continue;
+        var findings: std.ArrayList(Finding) = .empty;
+        try check(arena, try .init(arena, &tree), &findings, .{ .files = &files, .resolver = &resolver, .file = f });
+        std.mem.sort(Finding, findings.items, {}, Finding.before);
+        for (findings.items) |finding| {
+            const loc = report.location(file[1], finding.offset);
+            const c = finding.detail.cancel;
+            try out.writer.print("{s}:{d}:{d} {s} {s}\n", .{ file[0], loc.line + 1, loc.column + 1, c.callee, c.handler });
+        }
+    }
+    try expect.findings(@src(), expected, out.written());
+}
+
+const paths_source =
+    \\const std = @import("std");
+    \\const sets = @import("sets.zig");
+    \\pub const PathError = error{ NoHome, Unreadable, OutOfMemory };
+    \\pub fn read(io: std.Io) PathError![]const u8 { _ = io; return ""; }
+    \\pub fn inferred(io: std.Io) ![]const u8 { _ = io; return ""; }
+    \\pub fn listed(io: std.Io) (PathError || std.Io.Cancelable)![]const u8 { _ = io; return ""; }
+    \\pub fn merged(io: std.Io) (PathError || std.mem.Allocator.Error)![]const u8 { _ = io; return ""; }
+    \\pub fn third(io: std.Io) sets.Bad![]const u8 { _ = io; return ""; }
+    \\pub fn thirdOf(io: std.Io) (sets.Of.Error || sets.Bad)![]const u8 { _ = io; return ""; }
+    \\pub fn thirdCanceled(io: std.Io) (sets.Bad || sets.Stop)![]const u8 { _ = io; return ""; }
+    \\pub fn round(io: std.Io) sets.Round![]const u8 { _ = io; return ""; }
+    \\pub fn system(io: std.Io) std.Io.File.OpenError![]const u8 { _ = io; return ""; }
+    \\pub const Store = struct {
+    \\    const Error = PathError;
+    \\    pub fn read(s: *Store, io: std.Io) Store.Error![]const u8 { _ = s; _ = io; return ""; }
+    \\    pub fn load(s: *Store, io: std.Io) ![]const u8 { _ = s; _ = io; return ""; }
+    \\};
+    \\
+;
+
+const sets_source =
+    \\const std = @import("std");
+    \\const paths = @import("paths.zig");
+    \\pub const Bad = error{Bad};
+    \\pub const Stop = std.Io.Cancelable;
+    \\pub const Of = struct { pub const Error = error{ Worse, Worst }; };
+    \\pub const Round = Around;
+    \\const Around = Round;
+    \\
+;
+
+test "not reported: a callee of another file checked whose error set, written out, has no Canceled (#563)" {
+    try expectDroppedAcross(&.{
+        .{ "src/paths.zig", paths_source },
+        .{ "src/sets.zig", sets_source },
+        .{
+            "src/main.zig",
+            \\const paths = @import("paths.zig");
+            \\const read = paths.read;
+            \\const Store = paths.Store;
+            \\fn a(io: Io) error{Down}![]const u8 { return paths.read(io) catch return ""; }
+            \\fn b(io: Io) error{Down}![]const u8 { return paths.merged(io) catch return error.Down; }
+            \\fn c(io: Io) error{Down}![]const u8 { return paths.third(io) catch return error.Down; }
+            \\fn d(io: Io) error{Down}![]const u8 { return paths.thirdOf(io) catch return error.Down; }
+            \\fn e(io: Io) error{Down}![]const u8 { return read(io) catch return error.Down; }
+            // A method, the type written as the file's own name for it, or through the import.
+            \\fn f(io: Io, s: *Store) error{Down}![]const u8 { return s.read(io) catch return error.Down; }
+            \\fn g(io: Io, s: paths.Store) error{Down}![]const u8 { return s.read(io) catch return error.Down; }
+            // A function of this file whose set is another's.
+            \\fn own(io: Io) paths.PathError!void { _ = io; }
+            \\fn h(io: Io) error{Down}!void { return own(io) catch return error.Down; }
+            // Dropped in a task's loop.
+            \\fn task(io: Io, s: *Store) void { while (true) { _ = paths.read(io) catch {}; _ = s.read(io) catch continue; } }
+            \\fn start(io: Io, s: *Store) !void { _ = try io.concurrent(task, .{ io, s }); }
+            \\
+        },
+    }, "");
+}
+
+test "a callee of another file that may return Canceled, or that nothing shows (#563)" {
+    try expectDroppedAcross(&.{
+        .{ "src/paths.zig", paths_source },
+        .{ "src/sets.zig", sets_source },
+        .{ "src/broken.zig", "pub fn read(io: Io) error{Bad}!void { _ = io; }\nconst broken = ;\n" },
+        .{
+            "src/main.zig",
+            \\const paths = @import("paths.zig");
+            \\const broken = @import("broken.zig");
+            \\const lib = @import("lib");
+            \\fn a(io: Io) error{Down}![]const u8 { return paths.inferred(io) catch return error.Down; }
+            \\fn b(io: Io) error{Down}![]const u8 { return paths.listed(io) catch return error.Down; }
+            \\fn c(io: Io) error{Down}![]const u8 { return paths.thirdCanceled(io) catch return error.Down; }
+            \\fn d(io: Io) error{Down}![]const u8 { return paths.round(io) catch return error.Down; }
+            \\fn e(io: Io) error{Down}![]const u8 { return paths.system(io) catch return error.Down; }
+            \\fn f(io: Io, s: *paths.Store) error{Down}![]const u8 { return s.load(io) catch return error.Down; }
+            // A function the file does not have, one of a file that does not parse, and one of a module.
+            \\fn g(io: Io) error{Down}![]const u8 { return paths.missing(io) catch return error.Down; }
+            \\fn h(io: Io) error{Down}!void { broken.read(io) catch return error.Down; }
+            \\fn i(io: Io) error{Down}!void { lib.read(io) catch return error.Down; }
+            \\
+        },
+    },
+        \\src/main.zig:4:65 paths.inferred return error.Down
+        \\src/main.zig:5:63 paths.listed return error.Down
+        \\src/main.zig:6:70 paths.thirdCanceled return error.Down
+        \\src/main.zig:7:62 paths.round return error.Down
+        \\src/main.zig:8:63 paths.system return error.Down
+        \\src/main.zig:9:74 s.load return error.Down
+        \\src/main.zig:10:64 paths.missing return error.Down
+        \\src/main.zig:11:49 broken.read return error.Down
+        \\src/main.zig:12:46 lib.read return error.Down
+        \\
+    );
+}
+
+test "not reported: a callee, or its set, of a file imported by path that is not checked (#563)" {
+    try expectDroppedAcross(&.{.{
+        "src/main.zig",
+        \\const paths = @import("paths.zig");
+        \\const Store = @import("Store.zig");
+        \\fn a(io: Io) error{Down}![]const u8 { return paths.read(io) catch return ""; }
+        \\fn b(io: Io, s: *Store) error{Down}![]const u8 { return s.read(io) catch return error.Down; }
+        \\fn own(io: Io) (paths.PathError || error{Bad})!void { _ = io; }
+        \\fn c(io: Io) error{Down}!void { own(io) catch return error.Down; }
+        // A part that names Canceled tells, whatever the other is.
+        \\fn both(io: Io) (paths.PathError || error{Canceled})!void { _ = io; }
+        \\fn d(io: Io) error{Down}!void { both(io) catch return error.Down; }
+        \\
+    }},
+        \\src/main.zig:8:42 both return error.Down
+        \\
+    );
+}
+
 test "a callee of the file's own whose error set may hold Canceled (#295)" {
     try expectDropped(
         \\fn inferred(io: Io) !u32 { _ = io; return 1; }
@@ -2010,11 +2232,17 @@ test "a callee of the file's own whose error set may hold Canceled (#295)" {
         \\fn c(io: Io) error{Bad}!u32 { return any(io) catch return error.Bad; }
         \\fn merged(io: Io) (Io.Cancelable || error{Refused})!u32 { _ = io; return 1; }
         \\fn d(io: Io) error{Bad}!u32 { return merged(io) catch return error.Bad; }
+        // Names that go round, which show nothing.
+        \\const Round = Around;
+        \\const Around = Round;
+        \\fn round(io: Io) Round!u32 { _ = io; return 1; }
+        \\fn e(io: Io) error{Bad}!u32 { return round(io) catch return error.Bad; }
     ,
         \\2:51 inferred mapped: return error.Bad
         \\4:49 listed mapped: return error.Bad
         \\6:46 any mapped: return error.Bad
         \\8:49 merged mapped: return error.Bad
+        \\12:48 round mapped: return error.Bad
         \\
     );
 }

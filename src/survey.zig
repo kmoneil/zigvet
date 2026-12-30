@@ -7,6 +7,7 @@ const std = @import("std");
 const Io = std.Io;
 
 const depth = @import("depth.zig");
+const errors = @import("errors.zig");
 const hoard = @import("hoard.zig");
 const narrow = @import("narrow.zig");
 const orphan = @import("orphan.zig");
@@ -81,6 +82,9 @@ pub const Survey = struct {
     /// For unset: the functions each file declares that fill what a
     /// parameter points at, in a loop an error can leave part way.
     fillers: [][]const unset.Filler,
+    /// For cancel: the files, each parsed again when a call leads to what
+    /// it declares.
+    files: errors.Files,
     /// Whether any file declares a wrapper: most runs have none, and
     /// hoard then has no call to look for.
     wraps: bool,
@@ -144,6 +148,7 @@ pub const Survey = struct {
             .parameters = parameters,
             .fields = fields,
             .fillers = fillers,
+            .files = try .init(arena, try Source.texts(arena, sources)),
             .wraps = any,
             .resolver = try .init(arena, summaries),
         };
@@ -159,6 +164,7 @@ pub const Survey = struct {
             .takers = .{ .takers = s.takers, .resolver = &s.resolver, .file = f },
             .parameters = .{ .params = s.parameters, .fields = s.fields, .resolver = &s.resolver, .file = f },
             .fillers = .{ .fillers = s.fillers, .resolver = &s.resolver, .file = f },
+            .declared = .{ .files = &s.files, .resolver = &s.resolver, .file = f },
         };
     }
 };
@@ -184,6 +190,16 @@ pub const Source = union(enum) {
             read += 1;
         }
         return sources;
+    }
+
+    /// The text of each of `sources`, null for one that could not be read.
+    fn texts(arena: std.mem.Allocator, sources: []const Source) std.mem.Allocator.Error![]const ?[:0]const u8 {
+        const all = try arena.alloc(?[:0]const u8, sources.len);
+        for (all, sources) |*each, source| each.* = switch (source) {
+            .text => |text| text,
+            .failed => null,
+        };
+        return all;
     }
 
     /// Frees the first `read` of `sources`, and the list.

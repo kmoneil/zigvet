@@ -12,6 +12,7 @@ const allow = @import("allow.zig");
 const cached = @import("cached.zig");
 const cancel = @import("cancel.zig");
 const copy = @import("copy.zig");
+const errors = @import("errors.zig");
 const escape = @import("escape.zig");
 const fit = @import("fit.zig");
 const flush = @import("flush.zig");
@@ -92,6 +93,9 @@ pub const Across = struct {
     /// parameter points at in a loop an error can leave, and how this
     /// file's names reach them.
     fillers: ?unset.Elsewhere = null,
+    /// For cancel: the functions and the error sets the files declare, and
+    /// how this file's names reach them.
+    declared: ?errors.Elsewhere = null,
 };
 
 /// `vetTree` of text that is our own, in a test or the guide. A file is
@@ -141,7 +145,7 @@ pub fn findings(arena: Allocator, tree: *const Ast, across: Across) Allocator.Er
     const t: Types = try .init(arena, tree);
     try escape.check(arena, t, &all);
     try alias.check(arena, t, &all);
-    try cancel.check(arena, t, &all);
+    try cancel.check(arena, t, &all, across.declared);
     try fit.check(arena, t, &all);
     try refill.check(arena, t, &all);
     try owner.check(arena, t, &all);
