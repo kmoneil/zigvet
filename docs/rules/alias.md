@@ -71,6 +71,39 @@ const combined = try alloc(arena, .{ .left = left, .right = right });
 left = .{ .pair = combined };
 ```
 
+## What holds the place
+
+The place may be a field, and what its initializer reads the whole value
+that holds it ([#573](https://github.com/kmoneil/zigvet/issues/573)):
+
+```zig
+const Size = union(enum) { auto, px: f64 };
+const Axis = struct { size: Size = .auto, edge: f64 = 1 };
+
+fn height(a: Axis) f64 {
+    return switch (a.size) {
+        .auto => 6 + a.edge,
+        .px => |h| h,
+    };
+}
+
+fn fix(v: *Axis) void {
+    v.size = .{ .px = height(v.*) };
+}
+```
+
+`.px` is stored as the tag of `v.size` before `height` is called, so the
+copy of `v.*` it is given says `.px` where the field was `.auto`, and
+`height` returns a payload nobody has written. In Debug that is a filler
+that as an `f64` is about -4e-103, so it acts as a 0 and tests can pass;
+a release build uses whatever the memory held. An optional or error union
+field is marked first in the same way. A struct field's first element
+reads what was there, and only a later one what was stored. Measured on
+0.17.1, in Debug and ReleaseSafe.
+
+The fix is the same: `const h = height(v.*);`, then
+`v.size = .{ .px = h };`.
+
 ## What alias reports
 
 An element of an anonymous initializer assigned with `=`, in parentheses or
@@ -101,6 +134,13 @@ local copied from a name or a field whose type the file shows has that type
 (`var reply = last;` with `last: anyerror!Reply`,
 [#327](https://github.com/kmoneil/zigvet/issues/327)).
 
+What holds the place counts as read where all of it is handed on, as an
+argument of a call or an element of an initializer: `v.*` for a place
+reached through `v`, or `v` itself where the file shows that it is a
+struct, a union or an array and no pointer to one. So does a wider one
+(`f(b.*)` for `b.axis.size = ...`), as far as the file shows no pointer
+between it and the place.
+
 A test of whether the place is null, made in its own initializer
 (`label == null`, `label != null`, `label orelse d`, `if (label) |l|`,
 `while (label) |l|`), is reported whatever the file declares, as only an
@@ -128,14 +168,22 @@ Not reported: an element reading the slot it is about to store, which is
 fine and common (`lo = .{ .x = @min(lo.x, q.x), .y = @min(lo.y, q.y) }`);
 an index that is not a literal, which could be either; and reads of no
 memory of the place: its address (`&p.step`), the pointer it is reached
-through (`.owner = b` in `b.* = .{...}`), anything shorter than it, which
-may be such a pointer, a `return`, and compile-time builtins such as
+through (`.owner = b` in `b.* = .{...}`), anything shorter than it that may
+be such a pointer, a `return`, and compile-time builtins such as
 `@sizeOf`. Nor, for a union, its own field (`t = .{ .leaf = t.leaf + 1 }`
 reads the payload before it is written), nor for an optional its payload
 (`o.?`), nor a struct the file declares given one field: its omitted
 fields are given their defaults after the fields named, so
 `c = .{ .a = sum(c) }` reads `c` as it was. Two names for the same memory
 are out of reach.
+
+Nor, for what holds the place: a pointer to it (`height(v)` with
+`v: *Axis`) or a method called on it (`v.height()`), which may read the
+place, but only the callee shows; a call of a function of the file that
+uses only other fields of its parameter (`a.edge`); a part of it
+(`if (b.maybe) |m| m.edge else 0`), or a slice of an array, which copies
+nothing; and an initializer of one field into a place whose type the file
+does not show, which may be a struct.
 
 Nor are two shapes that read what was stored on purpose: a slot stored with
 what it holds already (`.superblock = self.superblock`), which reads the

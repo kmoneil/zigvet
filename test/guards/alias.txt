@@ -52,3 +52,41 @@ file src/alias.zig
 == of what a read reaches, the first stored is named (#465)
 -        return @min(a orelse return b, b orelse return a);
 +        return @max(a orelse return b, b orelse return a);
+
+# What holds the place, handed on whole (#573).
+
+== no pointer between what is read and the place
+-                if (!r.isValue(n)) return from;
++                if (false and !r.isValue(n)) return from;
+
+== what is read is no pointer itself
+-        if (!read.deref and !r.isValue(node)) return null;
++        if (false and !read.deref and !r.isValue(node)) return null;
+
+== a tag only an initializer of one field shows, which may be a struct's
+-                if (what.isGuess() or parts < target.held_from orelse return null) return null;
++                if (parts < target.held_from orelse return null) return null;
+
+== all of it handed on, not a part read or an address taken
+-        return if (r.handsOn(node, target.parts[read.parts.len])) stored else null;
++        return if (r.handsOn(node, target.parts[read.parts.len]) or true) stored else null;
+
+== a function of the file that leaves the place alone
+-            return !r.leavesAlone(call.ast.fn_expr, index, part);
++            return true or !r.leavesAlone(call.ast.fn_expr, index, part);
+
+== one that reads the place
+-            if (std.mem.eql(u8, field, part.field) or r.types.fieldTypeOf(container, field) == null) return false;
++            if (r.types.fieldTypeOf(container, field) == null) return false;
+
+== one that calls a method on what it is given
+-            if (std.mem.eql(u8, field, part.field) or r.types.fieldTypeOf(container, field) == null) return false;
++            if (std.mem.eql(u8, field, part.field) or (false and r.types.fieldTypeOf(container, field) == null)) return false;
+
+== one that hands it on again
+-            if (tree.tokenTag(word.token + 1) != .period or tree.tokenTag(word.token + 2) != .identifier) return false;
++            if (tree.tokenTag(word.token + 1) != .period or tree.tokenTag(word.token + 2) != .identifier) continue;
+
+== more uses than are looked at
+-        if (words.len > most_uses) return false;
++        if (false and words.len > most_uses) return false;

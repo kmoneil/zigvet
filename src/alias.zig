@@ -26,9 +26,20 @@
 //! and common (`lo = .{ .x = @min(lo.x, q.x), .y = @min(lo.y, q.y) }`), and
 //! an index that is not a literal could be either, so neither is reported.
 //! Nor is what reads no memory of the place: its address (`&p.step`), the
-//! pointer it is reached through (`.owner = b` in `b.* = .{...}`), anything
-//! shorter than it, which may be such a pointer, and a `return`, whose value
-//! is not stored. Two names for the same memory are out of reach.
+//! pointer it is reached through (`.owner = b` in `b.* = .{...}`), and a
+//! `return`, whose value is not stored. Two names for the same memory are
+//! out of reach.
+//!
+//! What holds the place is read whole where it is handed on by value, and
+//! what was stored goes with it (#573): `v.size = .{ .px = height(v.*) }`
+//! gives `height` an axis whose size is `.px` already, its payload not
+//! written (measured on 0.17.1, in Debug and ReleaseSafe). So is a `v` the
+//! file shows to be no pointer, and a wider one, `b` for `b.axis.size`, as
+//! far as no pointer is between. Handed on is a call's argument and an
+//! initializer's element; not one to a function of the file that reads only
+//! other fields of it, nor a tag taken for one from an initializer of one
+//! field, which may be a struct's. A pointer to it, and a method called on
+//! it, may read the place as well, which only the callee shows.
 //!
 //! Two shapes read what was stored on purpose, and are not reported
 //! either. A slot stored with what it holds already (`.superblock =
@@ -110,6 +121,10 @@ const Path = struct {
     parts: []const Part,
     deref: bool = false,
     unwrap: bool = false,
+    /// For a place assigned to, how many of its parts name what holds it in
+    /// its own memory, at the fewest: none of `v.size` where `v` is a
+    /// struct, or a pointer to one, read as `v.*` (`Rule.heldFrom`).
+    held_from: ?usize = null,
 
     const Part = union(enum) {
         field: []const u8,
@@ -221,6 +236,12 @@ const Stored = union(enum) {
         }
     };
 
+    /// Whether it is a tag only as far as an initializer of one field shows.
+    /// It may be a struct's, whose one field is read before it is stored.
+    fn isGuess(s: Stored) bool {
+        return s == .header and s.header.field != null and !s.header.others;
+    }
+
     pub fn format(s: Stored, w: *Writer) Writer.Error!void {
         switch (s) {
             .slot => |slot| try slot.path.format(w),
@@ -261,6 +282,21 @@ const Memory = struct {
         /// The first of each kind stored in a part of the place that
         /// reading the place reads.
         inside: std.EnumArray(Kind, Inside) = .initFill(.{}),
+        /// The first of each kind stored in a place assigned to that this
+        /// one holds: what reading all of this one reads (#573).
+        held: std.EnumArray(Kind, ?u32) = .initFill(null),
+
+        /// Where the first of `what`'s kind is kept here, at the place that
+        /// the first `parts` of its path name, for `target`, the place
+        /// assigned to: null where reading this one does not read it.
+        fn firstOf(p: *Place, what: Stored, target: Path, parts: usize) ?*?u32 {
+            if (parts < target.parts.len) {
+                if (what.isGuess() or parts < target.held_from orelse return null) return null;
+                return p.held.getPtr(what);
+            }
+            const inside = p.inside.getPtr(what);
+            return if (parts == target.parts.len and target.deref) &inside.deref else &inside.any;
+        }
     };
 
     /// `deref` is one stored into `b.*`, which a read of `b`, the pointer,
@@ -298,11 +334,9 @@ const Memory = struct {
         const hits = what == .slot or what.header.declared;
         var place = try m.partOf(arena, top, .{ .field = path.root });
         for (path.parts, 0..) |part, i| {
-            if (hits and i >= target.parts.len) {
-                const inside = m.places.items[place].inside.getPtr(what);
-                const first = if (i == target.parts.len and target.deref) &inside.deref else &inside.any;
+            if (hits) if (m.places.items[place].firstOf(what, target, i)) |first| {
                 if (first.* == null) first.* = index;
-            }
+            };
             place = try m.partOf(arena, place, part);
         }
         const at = &m.places.items[place];
@@ -335,6 +369,20 @@ const Memory = struct {
         return m.held.items[found orelse return null].what;
     }
 
+    /// The first of kind `kind` stored in a place assigned to that the
+    /// place `read` names holds.
+    fn heldBy(m: *const Memory, read: Path, kind: Kind) ?Stored {
+        const place = m.placeOf(read) orelse return null;
+        return m.held.items[m.places.items[place].held.get(kind) orelse return null].what;
+    }
+
+    /// The place `read` names, when something is stored at it or in it.
+    fn placeOf(m: *const Memory, read: Path) ?u32 {
+        var place = m.parts.get(.{ .from = top, .part = .{ .field = read.root } }) orelse return null;
+        for (read.parts) |part| place = m.parts.get(.{ .from = place, .part = part }) orelse return null;
+        return place;
+    }
+
     /// The first of kind `kind` stored at `place` itself, which `read` is
     /// or is inside, that reading `read` reads.
     fn hitAt(m: *const Memory, place: u32, read: Path, kind: Kind) ?u32 {
@@ -357,8 +405,7 @@ const Memory = struct {
     /// of `target`. An earlier destructuring target has been stored whole,
     /// so a test of it reads what was stored, not the mark.
     fn markOf(m: *const Memory, read: Path, mark: Mark, target: Path) ?Stored {
-        var place = m.parts.get(.{ .from = top, .part = .{ .field = read.root } }) orelse return null;
-        for (read.parts) |part| place = m.parts.get(.{ .from = place, .part = part }) orelse return null;
+        const place = m.placeOf(read) orelse return null;
         var next = m.places.items[place].first;
         while (next) |i| : (next = m.held.items[i].next) {
             const s = m.held.items[i].what;
@@ -424,7 +471,7 @@ const Rule = struct {
         const lhs, const written = tree.nodeData(node).node_and_node;
         const rhs = ints.unparen(tree, written);
         if (!isAnonymousInit(tree.nodeTag(rhs))) return;
-        const target = try r.path(lhs) orelse return;
+        const target = try r.assigned(lhs) orelse return;
         try r.begin(tree.getNodeSource(lhs));
         r.target = target;
         try r.initializer(target, r.placeType(lhs), rhs);
@@ -453,7 +500,7 @@ const Rule = struct {
         try r.begin(tree.source[tree.tokenStart(tree.firstToken(variables[0]))..end]);
         for (variables, init.ast.elements) |variable, value| {
             // A target declared here is not in scope, so nothing reads it.
-            const target = if (tree.fullVarDecl(variable) == null) try r.path(variable) else null;
+            const target = if (tree.fullVarDecl(variable) == null) try r.assigned(variable) else null;
             if (target) |t| {
                 r.target = t;
                 try r.element(t, r.placeType(variable), value);
@@ -561,25 +608,28 @@ const Rule = struct {
         }
         const tests = tested(tree, node);
         if (tests) |t| try r.markTest(t);
-        if (try r.path(node)) |read| {
-            const header = r.memory.hitBy(read, .header);
-            // A tag is never read back on purpose: the read means what the
-            // place held, so the place is not being made afresh.
-            if (header != null) r.reads_old = true;
-            // A slot is named over a header, as what the syntax proves.
-            if (r.memory.hitBy(read, .slot) orelse header) |s| {
-                try r.report(node, s);
-            } else if (read.inside(r.target)) {
-                r.reads_old = true;
-            }
-            return r.indexReads(node);
-        }
+        if (try r.path(node)) |read| return r.placeRead(node, read);
         var nodes: std.ArrayList(Node.Index) = .empty;
         try children.append(r.arena, tree, node, &nodes);
         for (nodes.items) |child| {
             if (tests != null and child == tests.?.operand) continue;
             try r.reads(child);
         }
+    }
+
+    /// Reports `node`, the path `read`, when it reads what was stored.
+    fn placeRead(r: *Rule, node: Node.Index, read: Path) Allocator.Error!void {
+        const header = r.memory.hitBy(read, .header) orelse r.held(node, read, .header);
+        // A tag is never read back on purpose: the read means what the
+        // place held, so the place is not being made afresh.
+        if (header != null) r.reads_old = true;
+        // A slot is named over a header, as what the syntax proves.
+        if (r.memory.hitBy(read, .slot) orelse r.held(node, read, .slot) orelse header) |s| {
+            try r.report(node, s);
+        } else if (read.inside(r.target)) {
+            r.reads_old = true;
+        }
+        return r.indexReads(node);
     }
 
     /// Reads the operand of `t`, a test of a mark. A place being
@@ -660,6 +710,100 @@ const Rule = struct {
             .deref = deref orelse false,
             .unwrap = endsInUnwrap(tree, node),
         };
+    }
+
+    /// `node`, a place assigned to, with what holds it.
+    fn assigned(r: *Rule, node: Node.Index) Allocator.Error!?Path {
+        var place = try r.path(node) orelse return null;
+        place.held_from = r.heldFrom(node, place.parts.len);
+        return place;
+    }
+
+    /// How many of the `parts` of `node`'s path name, at the fewest, what
+    /// holds it in its own memory: each shorter path does as long as it is
+    /// a value itself, and the first that may be a pointer does when it is
+    /// read through (`v.*`).
+    fn heldFrom(r: *Rule, node: Node.Index, parts: usize) usize {
+        const tree = r.tree;
+        var from = parts;
+        var n = node;
+        while (true) switch (tree.nodeTag(n)) {
+            .grouped_expression, .unwrap_optional => n = tree.nodeData(n).node_and_token[0],
+            .field_access, .array_access => |tag| {
+                n = if (tag == .field_access) tree.nodeData(n).node_and_token[0] else tree.nodeData(n).node_and_node[0];
+                from -= 1;
+                if (!r.isValue(n)) return from;
+            },
+            else => return from,
+        };
+    }
+
+    /// Whether the file shows that reading `node` reads all that it holds:
+    /// its type is a struct, a union or an array, or an optional or an error
+    /// union of one, and no pointer to it.
+    fn isValue(r: *Rule, node: Node.Index) bool {
+        const tree = r.tree;
+        var type_expr = r.placeType(node) orelse return false;
+        for (0..8) |_| type_expr = optionalChild(tree, type_expr) orelse errorPayload(tree, type_expr) orelse break;
+        return tree.fullArrayType(type_expr) != null or r.containerOf(type_expr) != null;
+    }
+
+    /// The first of kind `kind` stored in a place assigned to that `node`,
+    /// the path `read`, holds and hands on whole: `v.*`, or a `v` that is no
+    /// pointer, for `v.size = .{...}`.
+    fn held(r: *Rule, node: Node.Index, read: Path, kind: Memory.Kind) ?Stored {
+        const stored = r.memory.heldBy(read, kind) orelse return null;
+        if (!read.deref and !r.isValue(node)) return null;
+        const target = switch (stored) {
+            .slot => |slot| slot.target,
+            .header => |h| h.target,
+        };
+        return if (r.handsOn(node, target.parts[read.parts.len])) stored else null;
+    }
+
+    /// Whether all that `node` names is given to something: it is an
+    /// element of an initializer, or an argument of a call, and not of a
+    /// function of the file that leaves `part` of it alone. Anything else
+    /// may read no more than a part (`if (b.maybe) |m| m.edge else 0`), or
+    /// take an address (`sizes[0..2]`, of an array).
+    fn handsOn(r: *Rule, node: Node.Index, part: Path.Part) bool {
+        const tree = r.tree;
+        var given = node;
+        var around = r.types.parents[@backingInt(node)].unwrap() orelse return false;
+        while (tree.nodeTag(around) == .grouped_expression) {
+            given = around;
+            around = r.types.parents[@backingInt(around)].unwrap() orelse return false;
+        }
+        var one: [1]Node.Index = undefined;
+        if (tree.fullCall(&one, around)) |call| {
+            const index = std.mem.findScalar(Node.Index, call.ast.params, given) orelse return false;
+            return !r.leavesAlone(call.ast.fn_expr, index, part);
+        }
+        var two: [2]Node.Index = undefined;
+        return tree.fullStructInit(&two, around) != null or tree.fullArrayInit(&two, around) != null;
+    }
+
+    /// The uses of a parameter that are looked at. A function with more is
+    /// taken to read all of it.
+    const most_uses = 64;
+
+    /// Whether the function of the file that `fn_expr` names reads only
+    /// other fields than `part` of its parameter for the argument `index`.
+    fn leavesAlone(r: *Rule, fn_expr: Node.Index, index: usize, part: Path.Part) bool {
+        const tree = r.tree;
+        if (part != .field) return false;
+        const fn_decl, const receiver = r.types.callee(fn_expr) orelse return false;
+        const name = tree.tokenSlice(types.paramName(tree, fn_decl, index + receiver) orelse return false);
+        const container = r.containerOf((types.parameter(tree, fn_decl, name) orelse return false).type_expr orelse return false) orelse return false;
+        const words = r.types.mentionsIn(tree.nodeData(fn_decl).node_and_node[1], name);
+        if (words.len > most_uses) return false;
+        for (words) |word| {
+            // `a.edge`, and not `a` itself, nor a method called on it.
+            if (tree.tokenTag(word.token + 1) != .period or tree.tokenTag(word.token + 2) != .identifier) return false;
+            const field = tree.tokenSlice(word.token + 2);
+            if (std.mem.eql(u8, field, part.field) or r.types.fieldTypeOf(container, field) == null) return false;
+        }
+        return true;
     }
 
     /// The type the file declares for place `node`, or null if it does not
@@ -989,6 +1133,103 @@ test "not reported in a destructuring assignment: own target, built aside, the p
         \\fn declared(x: u8, y: u8) [2]u8 { const a, const b = .{ y, x }; return .{ a, b }; }
         \\fn first(b: *u8, c: u8) u8 { const t, b.* = .{ b.*, c }; return t; }
     , "");
+}
+
+test "what holds the place assigned to, read whole: all of it holds what was stored (#573)" {
+    try expectAliases(
+        \\const Size = union(enum) { auto, px: f64 };
+        \\const Note = struct { n: u32, m: u32 = 0 };
+        \\const Axis = struct { size: Size = .auto, note: ?Note = null, err: anyerror!Note, sizes: [2]Size, list: []Size, pair: Note, edge: f64 = 1 };
+        \\const Box = struct { axis: Axis, maybe: ?Axis, far: *Axis };
+        \\fn pointer(v: *Axis) void { v.size = .{ .px = height(v.*) }; }
+        \\fn local() Axis { var v: Axis = .{}; v.size = .{ .px = height(v) }; return v; }
+        \\fn wider(b: *Box) void { b.axis.size = .{ .px = f(b.*) + height(b.axis) }; }
+        \\fn through(b: *Box) void { b.far.size = .{ .px = height(b.far.*) }; }
+        \\fn written(b: *Box) void { b.far.*.size = .{ .px = height(b.far.*) }; }
+        \\fn unwrapped(b: *Box) void { b.maybe.?.size = .{ .px = f(b.maybe) }; }
+        \\fn optional(v: *Axis) void { v.note = .{ .n = noted(v.*) }; }
+        \\fn failed(v: *Axis) void { v.err = .{ .n = noted(v.*) }; }
+        \\fn array(v: *Axis, i: usize) void { v.sizes[i] = .{ .px = height(v.*) }; }
+        \\fn slice(s: []Axis) void { s[0].size = .{ .px = height(s[0]) }; }
+        \\fn later(v: *Axis) void { v.pair = .{ .n = 1, .m = noted(v.*) }; }
+        \\fn imported(v: *other.Axis) void { v.pair = .{ .n = 1, .m = noted(v.*) }; }
+        \\fn targets(v: *Axis) void { v.edge, v.size = .{ 2, .{ .px = height(v.*) } }; }
+        \\fn earlier(v: *Axis, n: *f64) void { v.edge, n.* = .{ 2, height(v.*) }; }
+        \\fn kept(v: *Axis) void { v.size = .{ .px = put(.{ .was = v.* }) + put(.{ 1, v.* }) + put(Was{ .was = (v.*) }) }; }
+        \\fn called(v: *Axis) void { v.size = .{ .px = reads(v.*) + passes(1, v.*) + asks(v.*) + Axis.total(v.*) }; }
+        \\fn reads(a: Axis) f64 { return switch (a.size) { .auto => a.edge, .px => |h| h }; }
+        \\fn passes(n: f64, a: Axis) f64 { return n * a.edge + reads(a); }
+        \\fn asks(a: Axis) f64 { return a.edge + a.total(); }
+    ,
+        \\5:54 v.* -> v.size, v.size's tag, .px
+        \\6:63 v -> v.size, v.size's tag, .px
+        \\7:51 b.* -> b.axis.size, b.axis.size's tag, .px
+        \\7:65 b.axis -> b.axis.size, b.axis.size's tag, .px
+        \\8:57 b.far.* -> b.far.size, b.far.size's tag, .px
+        \\9:59 b.far.* -> b.far.*.size, b.far.size's tag, .px
+        \\10:58 b.maybe -> b.maybe.?.size, b.maybe.size's tag, .px
+        \\11:53 v.* -> v.note, v.note as not null
+        \\12:50 v.* -> v.err, v.err as not an error
+        \\13:66 v.* -> v.sizes[i], v.sizes[i]'s tag, .px
+        \\14:56 s[0] -> s[0].size, s[0].size's tag, .px
+        \\15:58 v.* -> v.pair, v.pair.n
+        \\16:67 v.* -> v.pair, v.pair.n
+        \\17:68 v.* -> v.edge, v.size, v.edge
+        \\18:65 v.* -> v.edge, n.*, v.edge
+        \\19:58 v.* -> v.size, v.size's tag, .px
+        \\19:77 v.* -> v.size, v.size's tag, .px
+        \\19:102 (v.*) -> v.size, v.size's tag, .px
+        \\20:52 v.* -> v.size, v.size's tag, .px
+        \\20:69 v.* -> v.size, v.size's tag, .px
+        \\20:81 v.* -> v.size, v.size's tag, .px
+        \\20:99 v.* -> v.size, v.size's tag, .px
+        \\
+    );
+}
+
+test "not reported: what holds no more than a pointer to the place, or may (#573)" {
+    try expectAliases(
+        \\const Size = union(enum) { auto, px: f64 };
+        \\const Note = struct { n: u32, m: u32 = 0 };
+        \\const Axis = struct { size: Size = .auto, list: []Size, pair: Note, edge: f64 = 1 };
+        \\const Box = struct { axis: Axis, far: *Axis };
+        \\const Ref = *Axis;
+        \\fn pointer(v: *Axis) void { v.size = .{ .px = height(v) }; }
+        \\fn address(v: *Axis) void { v.size = .{ .px = height(&v.*) }; }
+        \\fn named(v: Ref) void { v.size = .{ .px = height(v) }; }
+        \\fn method(v: *Axis) void { v.size = .{ .px = v.height() }; }
+        \\fn through(b: *Box) void { b.far.size = .{ .px = f(b.*) + f(b.far) }; }
+        \\fn written(b: *Box) void { b.far.*.size = .{ .px = f(b.*) }; }
+        \\fn slice(v: *Axis) void { v.list[0] = .{ .px = f(v.*) + f(v.list) }; }
+        \\fn first(v: *Axis) void { v.pair = .{ .n = noted(v.*), .m = 1 }; }
+        \\fn one(v: *Axis) void { v.pair = .{ .n = noted(v.*) }; }
+        \\fn beside(v: *Axis) void { v.size = .{ .px = v.edge }; }
+        \\fn typed(v: *Axis) void { v.size = Size{ .px = height(v.*) }; }
+        \\fn another(v: *Axis, w: *Axis) void { v.size = .{ .px = height(w.*) }; }
+        \\fn captured(xs: []Axis) void { for (xs) |*v| v.size = .{ .px = height(v) }; }
+        \\fn unknown(v: *other.Axis) void { v.size = .{ .px = height(v.*) }; }
+        \\fn unknownLocal() void { var v = other.axis(); v.pair = .{ .n = 1, .m = noted(v) }; }
+        \\fn sliced(sizes: *[3]Size) void { var s = sizes.*; s[0] = .{ .px = f(s[1..3]) + f(sizes.*[1..3]) }; }
+        \\const Held = struct { maybe: ?Axis };
+        \\fn captured2(h: *Held) void { h.maybe.?.size = .{ .px = if (h.maybe) |m| m.edge else 0 }; }
+        \\fn orElse(h: *Held, d: Axis) void { h.maybe.?.size = .{ .px = (h.maybe orelse d).edge }; }
+        \\fn called(v: *Axis) void { v.size = .{ .px = scaled(v.*) + second(1, v.*) + nothing(v.*) }; }
+        \\fn scaled(a: Axis) f64 { return a.edge * 2; }
+        \\fn second(n: f64, a: Axis) f64 { return n * a.edge; }
+        \\fn nothing(a: Axis) f64 { _ = a.pair; return 1; }
+    , "");
+}
+
+test "a function with more uses of its parameter than are looked at is taken to read all of it (#573)" {
+    const start =
+        \\const Axis = struct { size: union(enum) { auto, px: f64 }, edge: f64 };
+        \\fn fix(v: *Axis) void { v.size = .{ .px = sum(v.*) }; }
+        \\fn sum(a: Axis) f64 { return 0
+    ;
+    inline for (.{ Rule.most_uses, Rule.most_uses + 1 }, .{ "", "2:47 v.* -> v.size, v.size's tag, .px\n" }) |count, expected| {
+        const uses: [count][9]u8 = @splat(" + a.edge".*);
+        try expectAliases(start ++ @as(*const [count * 9]u8, @ptrCast(&uses)) ++ "; }", expected);
+    }
 }
 
 test "an initializer in parentheses is written in place, as without them" {
