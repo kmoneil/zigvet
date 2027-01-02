@@ -102,12 +102,12 @@ tested: the first trips its rule, and the fix reports nothing.
 - counter: a `u8` or `u16` counter stepped while under a slice's `.len`.
 - remainder: a remainder by hand, `x - @divFloor(x, d) * d`, whose
   product overflows near the type's minimum.
-- parsed: an `i64` from `parseInt` in a plain `-` or `+` with nothing
-  bounding it first, which the text's writer can overflow.
+- parsed: an `i64` from `parseInt` in a plain `-` or `+`, not bounded
+  first.
 - digits: `n = n * 10 + (c - '0')` over text of any length.
 - backward: `for (1..s.len)` where `s` may be empty: `1..0` panics.
-- capped: arithmetic on `@min(x, N)` past the narrow type it gives
-  (`u4` for 11).
+- capped: `@min(x, 11) * 2` overflows the `u4` it gives, and
+  `@max(signed, 0) - 1` an unsigned type.
 - moot: `x -| 1` after `assert(x != 0)`, which wraps in ReleaseFast.
 - mixed: `a | b & c`, which Zig groups as `(a | b) & c`.
 - lenient: a Content-Length read with `parseInt`, which takes `+5`.
@@ -1470,6 +1470,9 @@ result or an `anytype` may be one. An array's `.len` is a bound too:
 `@min(t, max_threads - 1)` with `max_threads = 16` is a `u4`.
 A local set to the call with no type written has that type too, a `var`
 for good: `var i = @min(4, xs.len);` is a `u3`, and `i += 4` overflows.
+`@max` of a signed integer and a bound of 0 or more is unsigned in the
+same way: `@max(len, 1) - 16` of an `i64` is computed in a `u63` and
+overflows for every `len` under 16; write `@as(i64, @max(len, 1)) - 16`.
 
 ```zig
 pub fn weigh(histogram: *[256]u32) void {

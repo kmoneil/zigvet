@@ -633,37 +633,57 @@ pub const Finding = struct {
         line: usize,
     };
 
-    pub const Capped = struct {
-        /// The arithmetic, as written: `2 * @min(h.*, 11)`.
-        expression: []const u8,
-        /// The `@min` call, as written: `@min(h.*, 11)`.
-        call: []const u8,
-        /// Its first argument that is not a constant: `h.*`.
-        operand: []const u8,
-        /// The local the arithmetic is on, when it is not straight on the
-        /// call: a `const` set to the call with no type written, which
-        /// takes the call's type (#350).
-        local: ?[]const u8 = null,
-        /// The bits of the call's type: 4 for `u4`.
-        bits: u16,
-        /// The most the call can return: 11.
-        largest: u64,
-        /// The least the call returns for which the arithmetic is past its
-        /// type: 8.
-        from: u64,
-        /// Whether that arithmetic is a shift, which drops bits in every
-        /// build mode rather than overflowing.
-        shifted: bool,
-        /// An operand taken at the least it can be, when one is: `from` is
-        /// then the most the overflow can wait for (#365).
-        least: ?Least = null,
+    pub const Capped = union(enum) {
+        /// Past what the narrow type of a `@min` call holds.
+        min: OnMin,
+        /// Below zero, from a `@max` call, which is unsigned (#574).
+        max: OnMax,
 
-        pub const Least = struct {
-            /// The operand, as written: `@sizeOf(Info)`.
+        pub const OnMin = struct {
+            /// The arithmetic, as written: `2 * @min(h.*, 11)`.
+            expression: []const u8,
+            /// The `@min` call, as written: `@min(h.*, 11)`.
+            call: []const u8,
+            /// Its first argument that is not a constant: `h.*`.
             operand: []const u8,
-            /// The least it can be, where the target or padding can make
-            /// it more: 6.
-            value: u64,
+            /// The local the arithmetic is on, when it is not straight on the
+            /// call: a `const` set to the call with no type written, which
+            /// takes the call's type (#350).
+            local: ?[]const u8 = null,
+            /// The bits of the call's type: 4 for `u4`.
+            bits: u16,
+            /// The most the call can return: 11.
+            largest: u64,
+            /// The least the call returns for which the arithmetic is past its
+            /// type: 8.
+            from: u64,
+            /// Whether that arithmetic is a shift, which drops bits in every
+            /// build mode rather than overflowing.
+            shifted: bool,
+            /// An operand taken at the least it can be, when one is: `from` is
+            /// then the most the overflow can wait for (#365).
+            least: ?Least = null,
+
+            pub const Least = struct {
+                /// The operand, as written: `@sizeOf(Info)`.
+                operand: []const u8,
+                /// The least it can be, where the target or padding can make
+                /// it more: 6.
+                value: u64,
+            };
+        };
+
+        pub const OnMax = struct {
+            /// The arithmetic, as written: `@max(len, 1) - 16`.
+            expression: []const u8,
+            /// The `@max` call, as written: `@max(len, 1)`.
+            call: []const u8,
+            /// The local the arithmetic is on, when it is not straight on the
+            /// call: one set to the call with no type written.
+            local: ?[]const u8 = null,
+            /// The least the call returns for which the arithmetic does not
+            /// overflow: 16.
+            enough: u64,
         };
     };
 
@@ -1145,7 +1165,10 @@ fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .orphan => |o| try writeOrphan(w, o),
         .nameless => |n| try writeNameless(w, n),
         .gone => |g| try w.print("`{s}` reads through `{s}` after `{s}` on line {d} released it: Debug's allocator writes over freed memory or unmaps it, and a release build reads whatever was put there since", .{ g.read, g.place, g.release, g.line }),
-        .capped => |c| try writeCapped(w, c),
+        .capped => |c| switch (c) {
+            .min => |m| try writeCapped(w, m),
+            .max => |m| try writeFloored(w, m),
+        },
         .lenient => |l| try writeLenient(w, l),
         .unclosed => |u| try w.print("`{s}` is opened with `{s}` and never closed, returned, stored or handed on: {s} leaks a descriptor, and once enough are open an open fails with `error.ProcessFdQuotaExceeded`, far from here", .{ u.local, u.opener, if (u.looped) "each turn of the loop" else "each call" }),
         .stale => |s| try writeStale(w, s),
@@ -1448,7 +1471,7 @@ fn writeNarrow(w: *Writer, n: Finding.Narrow) Writer.Error!void {
 
 /// capped's message: a shift drops bits in every build mode, and a sum or
 /// a product overflows.
-fn writeCapped(w: *Writer, c: Finding.Capped) Writer.Error!void {
+fn writeCapped(w: *Writer, c: Finding.Capped.OnMin) Writer.Error!void {
     if (c.local) |local| {
         try w.print("`{s}` is computed in u{d}, the type `{s}` takes from `{s}` with none written, the narrowest that holds the {d} the call can return, and ", .{ c.expression, c.bits, local, c.call, c.largest });
     } else {
@@ -1465,8 +1488,18 @@ fn writeCapped(w: *Writer, c: Finding.Capped) Writer.Error!void {
     }
 }
 
+/// capped's message on `@max`, whose result is unsigned.
+fn writeFloored(w: *Writer, f: Finding.Capped.OnMax) Writer.Error!void {
+    if (f.local) |local| {
+        try w.print("`{s}` is computed unsigned, the type `{s}` takes from `{s}` with none written, as the call never returns less than zero, ", .{ f.expression, local, f.call });
+    } else {
+        try w.print("`{s}` is computed unsigned, the type `{s}` has as it never returns less than zero, ", .{ f.expression, f.call });
+    }
+    try w.print("and overflows when the call returns less than {d}: a panic in Debug and ReleaseSafe, a wrong value in ReleaseFast", .{f.enough});
+}
+
 /// What a capped finding adds when an operand was taken at its least.
-fn writeLeast(w: *Writer, least: ?Finding.Capped.Least) Writer.Error!void {
+fn writeLeast(w: *Writer, least: ?Finding.Capped.OnMin.Least) Writer.Error!void {
     const l = least orelse return;
     try w.print(" (from less, where padding or the target makes `{s}` more than {d})", .{ l.operand, l.value });
 }
@@ -1700,7 +1733,7 @@ test "Out: code over several lines, on one in the message and in the hint (#507)
     const finding: Finding = .{
         .offset = 0,
         .hint = "write `@as(u16, " ++ code ++ ")`",
-        .detail = .{ .capped = .{ .expression = code ++ " *\n    4", .call = code, .operand = "a", .bits = 8, .largest = 200, .from = 64, .shifted = false } },
+        .detail = .{ .capped = .{ .min = .{ .expression = code ++ " *\n    4", .call = code, .operand = "a", .bits = 8, .largest = 200, .from = 64, .shifted = false } } },
     };
     const message = "`@min(a, 200) * 4` is computed in u8, the narrowest type that holds the 200 `@min(a, 200)` can return, and overflows when the call returns 64 or more: a panic in Debug and ReleaseSafe, a wrong value in ReleaseFast";
     const hint = "write `@as(u16, @min(a, 200))`";

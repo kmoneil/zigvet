@@ -1,4 +1,4 @@
-# capped's guards (#314, #350, #359, #364, #365, #516): each what keeps a report out, and the edit that
+# capped's guards (#314, #350, #359, #364, #365, #516, #574): each what keeps a report out, and the edit that
 # takes it away. Run with scripts/guardcheck.sh; with any one of them
 # gone, a test must fail.
 file src/capped.zig
@@ -228,3 +228,102 @@ file src/ints.zig
 == below zero, not wrapped round
 -        .sub => std.math.sub(u64, x, y) catch null,
 +        .sub => x -% y,
+
+# A constant taken from a @max of a signed integer (#574).
+file src/floored.zig
+
+== @max not at comptime, nor in @TypeOf
+-        if (capped.atComptime(z.t, node)) continue;
++        if (false and capped.atComptime(z.t, node)) continue;
+
+== a use of its local not in @TypeOf
+-        if (capped.atComptime(t, use) or stored(t, changes.items, use)) continue;
++        if (stored(t, changes.items, use)) continue;
+
+== a var stored to, or its address taken, before the use
+-        if (capped.atComptime(t, use) or stored(t, changes.items, use)) continue;
++        if (capped.atComptime(t, use)) continue;
+
+== a comptime var of it
+-    if (decl.comptime_token != null) return;
++    if (false and decl.comptime_token != null) return;
+
+== a use of that local, not of another of its name, from @max
+-    return own.ast.mut_token == decl.ast.mut_token;
++    return own.ast.mut_token == decl.ast.mut_token or true;
+
+== an argument known when the code is compiled, whose value may be the bound
+-            if (isFixed(t, param)) return null;
++            if (false and isFixed(t, param)) return null;
+
+== an argument not shown signed
+-            const one = signed(t, param, 0) orelse return null;
++            const one = signed(t, param, 0) orelse Signed{ .type = null };
+
+== a declared type that is not a signed integer
+-        return if (ints.isSignedInt(tree, meant)) .{ .type = declared } else null;
++        return if (true or ints.isSignedInt(tree, meant)) .{ .type = declared } else null;
+
+== arithmetic with no side shown signed
+-    if (x == null and y == null) return null;
++    if (false and x == null and y == null) return null;
+
+== a sum's type is the widest of its sides', or not named
+-        return .{ .type = if (ints.noWider(tree, y, x)) x else if (ints.noWider(tree, x, y)) y else null };
++        return .{ .type = if (true or ints.noWider(tree, y, x)) x else y };
+
+== a constant taken from the call, not the call from a constant
+-                if (lhs != child) return null;
++                if (false and lhs != child) return null;
+
+== enough left
+-                if (scale *| least +| plus >= 0) continue;
++                if (false and scale *| least +| plus >= 0) continue;
+
+== times nothing
+-                if (k == 0) return null;
++                if (false and k == 0) return null;
+
+== a comparison before the use, not after it
+-            if (tree.nodeMainToken(comparison) >= tree.nodeMainToken(use)) break;
++            if (false and tree.nodeMainToken(comparison) >= tree.nodeMainToken(use)) break;
+
+== more comparisons than are looked at
+-            if (asked == most) return null;
++            if (false and asked == most) return null;
+
+== a comparison that holds at the use
+-                if (paths.holdsAt(t, comparison, when, use)) break when;
++                if (false and paths.holdsAt(t, comparison, when, use)) break when;
+
+== a comparison that is not of it, but of a part of it or of arithmetic on it
+-        if (!is_left and !isPlace(t, floor, local, rhs)) return if (speaksOf(t, floor, local, comparison)) null else from;
++        if (!is_left and !isPlace(t, floor, local, rhs)) return from;
+
+== a comparison on its other side, turned round
+-        return atLeast(if (is_left) rel else rel.flip(), against, from);
++        return atLeast(rel, against, from);
+
+== more than what the file does not show to be a constant
+-                .gt, .ge, .eq => null,
++                .gt, .ge, .eq => from,
+
+== more than a constant
+-            .gt => @max(from, value +| 1),
++            .gt => from,
+
+== a constant or more, or equal to it
+-            .ge, .eq => @max(from, value),
++            .ge, .eq => from,
+
+== not the least it can be
+-            .ne => if (value == from) from +| 1 else from,
++            .ne => from,
+
+== what @max was given, compared
+-        for (floor.operands) |operand| if (syntax.sameTokens(t.tree, n, ints.unparen(t.tree, operand))) return true;
++        for (floor.operands) |operand| if (false and syntax.sameTokens(t.tree, n, ints.unparen(t.tree, operand))) return true;
+
+== a part of what @max was given, compared
+-            for (floor.operands) |operand| if (isPart(t, operand, node)) return true;
++            for (floor.operands) |operand| if (false and isPart(t, operand, node)) return true;

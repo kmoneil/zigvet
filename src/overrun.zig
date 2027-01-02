@@ -346,12 +346,7 @@ const number_sizes: std.StaticStringMap(u64) = .initComptime(.{
     .{ "f64", 8 }, .{ "usize", 8 }, .{ "isize", 8 }, .{ "u128", 16 }, .{ "i128", 16 },
 });
 
-fn isBuiltin(tree: *const Ast, node: Node.Index, name: []const u8) bool {
-    return switch (tree.nodeTag(node)) {
-        .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name),
-        else => false,
-    };
-}
+const isBuiltin = syntax.isBuiltin;
 
 /// What `node` casts, when it is a cast that leaves where a pointer points
 /// as it is, and what it points at: `p` of `@alignCast(p)`.

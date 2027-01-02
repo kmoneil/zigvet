@@ -718,6 +718,7 @@ test {
     _ = @import("escape.zig");
     _ = @import("expect.zig");
     _ = @import("fit.zig");
+    _ = @import("floored.zig");
     _ = @import("flush.zig");
     _ = @import("freed.zig");
     _ = @import("grow.zig");

@@ -6,7 +6,8 @@ parent: Rules
 # capped
 
 Arithmetic straight on `@min(x, N)`, computed in the narrow type `@min`
-gives its result, past what that type holds.
+gives its result, past what that type holds; and a constant taken from
+`@max(x, N)` of a signed `x`, computed unsigned, past zero.
 
 ```zig
 pub fn weigh(histogram: *[256]u32) u64 {
@@ -78,6 +79,35 @@ pub fn sum(items: []const u32) u32 {
 ReleaseFast the loop never ends. `var i: usize = @min(4, items.len);` is
 the fix.
 
+### The same of `@max`
+
+`@max` has the mirror of this
+([#574](https://github.com/kmoneil/zigvet/issues/574)):
+
+```zig
+/// Meant to be negative for a short text.
+pub fn room(len: i64) i64 {
+    return @max(len, 1) - 16;
+}
+```
+
+`@max` of a signed integer and a comptime-known bound of 0 or more is
+never negative, and Zig types it unsigned: `@max(len, 1)` is a `u63`. The
+constant takes that type, so `5 - 16` overflows in it before the `i64` of
+the return type is asked, though every type written here is signed: a
+panic in Debug and ReleaseSafe, and 9223372036854775797 in ReleaseFast.
+
+The fix is the signed type, written before the arithmetic:
+`@as(i64, @max(len, 1)) - 16`, or `const least: i64 = @max(len, 1);` and
+then `least - 16`. As with `@min`, a local with no type written takes the
+call's. A counter set to one never ends its loop, as `i >= 0` is true of
+every unsigned number, and `i -= 1` overflows at 0:
+
+```zig
+var i = @max(last, 0);
+while (i >= 0) : (i -= 1) total += items[@intCast(i)];
+```
+
 ## What capped reports
 
 A `@min` call with one argument a bound, a number literal, a `const` the
@@ -134,6 +164,15 @@ from `@min(s.len, 4)`, is [counter](counter.md)'s to report.
 `<<` does not panic: the bits shifted out are dropped in every build mode,
 so `@min(n, 100) << 2` is 400 truncated to 7 bits, 16, for `n` of 100.
 
+Of `@max`, a constant taken from it with `-` or `-=`, a number literal or
+a `const` the file sets to one without a type, that leaves less than zero
+when the call returns its bound, through parentheses and `+`, `-` and `*`
+by more such constants (`2 * @max(n, 1) - 15`). Every argument that is not
+a constant has to be shown a signed integer: by the type it is declared
+with, or by arithmetic, `@min`, `@mod`, `@rem`, `@divTrunc` or `@divFloor`
+on one that is (`@max(width - used, 0) - 2`). The same on a use of a local
+set to the call with no type written.
+
 Not reported:
 
 - an argument the file shows signed or a float: `@min` keeps an `i32`
@@ -185,10 +224,21 @@ Not reported:
   array type's length, a container-level declaration, or with an
   argument that is a `comptime` parameter or a `comptime_int`; and
   arithmetic in `@TypeOf`, which is never run;
-- `@max`, which never gives a type narrower than its widest argument. It
-  makes a signed argument unsigned (`@max(d, 0)` of `d: i32` is a `u31`),
-  so `@max(d, 0) - 5` panics for `d` under 5; written as
-  `@max(x, 1) - 1`, as it is everywhere in the corpus, it cannot.
+- `+`, `*` or `<<` on `@max`, which never gives a type more than a bit
+  narrower than its widest argument;
+- of `@max`, what cannot go below zero (`@max(page, 1) - 1`), a negative
+  bound or none, which leaves the result signed, and a constant with a
+  type written (`const margin: i64 = 16;`), which makes the arithmetic
+  signed;
+- an argument of `@max` that is unsigned, where the type written says as
+  much, a float, or one the file does not show;
+- a use of `@max` where a comparison holds its result, or what it was
+  given, high enough (`if (len < 16) return 0;`), or may: one with
+  something that is no constant (`if (len > n)`), or of a part of what it
+  was given (`if (end > start)`, for `@max(end - start, 0) - 1`). After 64
+  comparisons in the function, any use is taken to be held;
+- a use of a `var` set to `@max` after anything is stored to it, or its
+  address is taken.
 
 ## The report
 
@@ -213,6 +263,14 @@ declaration with the type written, `var` for a `var`:
 ```
 path:line:col: capped: `<expression>` is computed in u<bits>, the type `<local>` takes from `<call>` with none written, the narrowest that holds the <largest> the call can return, and overflows when the call returns <from> or more: a panic in Debug and ReleaseSafe, a wrong value in ReleaseFast
     hint: write the local's type, which widens the call's result before the arithmetic: `const <local>: <type> = <call>;`
+```
+
+For `@max`, the report says what makes the type unsigned, and the hint
+writes the signed one, `T` where the file does not show it:
+
+```
+path:line:col: capped: `<expression>` is computed unsigned, the type `<call>` has as it never returns less than zero, and overflows when the call returns less than <n>: a panic in Debug and ReleaseSafe, a wrong value in ReleaseFast
+    hint: keep it signed before the arithmetic, `@as(<type>, <call>)`, or give it a local declared so
 ```
 
 ## Found in real code
@@ -244,5 +302,9 @@ The `var` came from a loop that summed four lanes at a time
 ([#516](https://github.com/kmoneil/zigvet/issues/516)), found when its
 ReleaseFast build never ended. It adds no report over the corpus either:
 most of the `var`s there set to a `@min` count down.
+
+Nor does `@max` ([#574](https://github.com/kmoneil/zigvet/issues/574)):
+nearly every constant taken from one there is the 1 of
+`@max(page, 1) - 1`, which is right.
 
 [All rules](index.md)

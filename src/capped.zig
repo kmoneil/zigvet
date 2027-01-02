@@ -55,6 +55,9 @@
 //! type `@Int`, `@Type` or `@Vector` makes, an array type's length, a
 //! container-level declaration, or with an argument that is a `comptime`
 //! parameter; and in `@TypeOf`, which is never run.
+//!
+//! `@max(x, N)` has the mirror of this, a constant taken from it past zero
+//! though `x` is signed (#574): floored.zig.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -62,6 +65,7 @@ const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
 const expect = @import("expect.zig");
+const floored = @import("floored.zig");
 const ints = @import("ints.zig");
 const paths = @import("paths.zig");
 const report = @import("report.zig");
@@ -71,8 +75,9 @@ const types = @import("types.zig");
 const Types = types.Types;
 
 /// Appends a finding for every sum, product or shift of a constant and a
-/// `@min` call that its narrow type cannot hold. Everything is allocated
-/// with `arena`.
+/// `@min` call that its narrow type cannot hold, and for every constant
+/// taken from a `@max` call past zero. Everything is allocated with
+/// `arena`.
 pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
     const tree = t.tree;
     var sizer: Sizer = .{ .arena = arena, .t = t };
@@ -87,6 +92,7 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         }
         try onLocal(&sizer, min, findings);
     }
+    try floored.check(&sizer, findings);
 }
 
 /// Appends a finding for every sum, product or shift of a constant and a
@@ -276,7 +282,7 @@ const Local = struct {
 
 /// Whether `parent`, the node around `use`, stores to it or takes its
 /// address.
-fn changes(tree: *const Ast, parent: Node.Index, use: Node.Index) bool {
+pub fn changes(tree: *const Ast, parent: Node.Index, use: Node.Index) bool {
     return switch (tree.nodeTag(parent)) {
         .address_of, .assign_destructure => true,
         .assign, .assign_add, .assign_sub, .assign_mul, .assign_div, .assign_mod, .assign_shl, .assign_shl_sat, .assign_shr, .assign_bit_and, .assign_bit_or, .assign_bit_xor, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .assign_add_sat, .assign_sub_sat, .assign_mul_sat => tree.nodeData(parent).node_and_node[0] == use,
@@ -287,7 +293,7 @@ fn changes(tree: *const Ast, parent: Node.Index, use: Node.Index) bool {
 /// Whether `change` can have run when `use` first does: it is written
 /// before it and does not hold it (`i = i + 4`), but a loop's continue
 /// expression, written before the body, runs after it.
-fn runsBefore(t: Types, change: Node.Index, use: Node.Index) bool {
+pub fn runsBefore(t: Types, change: Node.Index, use: Node.Index) bool {
     const tree = t.tree;
     if (paths.inside(tree, change, use)) return false;
     if (continues(t, change, use)) return false;
@@ -326,7 +332,7 @@ fn found(arena: Allocator, tree: *const Ast, min: Min, past: Past, local: ?Ast.f
     return .{
         .offset = tree.tokenStart(tree.firstToken(past.node)),
         .hint = try hint(arena, tree, min, past.most, local),
-        .detail = .{ .capped = .{
+        .detail = .{ .capped = .{ .min = .{
             .expression = tree.getNodeSource(past.node),
             .call = tree.getNodeSource(min.call),
             .operand = tree.getNodeSource(min.operand),
@@ -336,7 +342,7 @@ fn found(arena: Allocator, tree: *const Ast, min: Min, past: Past, local: ?Ast.f
             .from = past.from,
             .shifted = past.shifted,
             .least = if (past.least) |step| .{ .operand = tree.getNodeSource(step.least.?), .value = step.k } else null,
-        } },
+        } } },
     };
 }
 
@@ -373,7 +379,7 @@ fn holding(tree: *const Ast, declared: Node.Index, most: u128) []const u8 {
 /// The declaration `call` is the whole initializer of, through
 /// parentheses, when it writes no type: the local then has the call's
 /// narrow type, a `var` for good. A typed one widens.
-fn inferredLocal(t: Types, call: Node.Index) ?Node.Index {
+pub fn inferredLocal(t: Types, call: Node.Index) ?Node.Index {
     const tree = t.tree;
     var child = call;
     var up = t.parents[@backingInt(call)].unwrap();
@@ -409,10 +415,7 @@ pub fn typedByMin(arena: Allocator, t: Types, use: Node.Index) Allocator.Error!?
 
 /// Whether `node` is a call of `@min`.
 fn isMin(tree: *const Ast, node: Node.Index) bool {
-    return switch (tree.nodeTag(node)) {
-        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@min"),
-        else => false,
-    };
+    return syntax.isBuiltin(tree, node, "@min");
 }
 
 /// A `@min` call with a constant bound, and what it can return.
@@ -632,7 +635,7 @@ pub fn atComptime(t: Types, node: Node.Index) bool {
 /// it is a `comptime` parameter of the function around it. One that names
 /// `comptime_int` (`math.divCeil(comptime_int, 64, 8)`, `n: comptime_int`)
 /// is not shown unsigned, and `Args.add` leaves it out before this.
-fn comptimeKnown(t: Types, param: Node.Index) bool {
+pub fn comptimeKnown(t: Types, param: Node.Index) bool {
     const tree = t.tree;
     const n = ints.unparen(tree, param);
     if (tree.nodeTag(n) != .identifier) return false;
@@ -645,7 +648,7 @@ fn comptimeKnown(t: Types, param: Node.Index) bool {
 }
 
 /// What `constant` finds a node to be.
-const Constant = union(enum) {
+pub const Constant = union(enum) {
     /// Not a constant.
     none,
     /// A whole number that fits 64 bits.
@@ -671,7 +674,7 @@ const Constant = union(enum) {
 /// container around it declares `const` with one, typed (only when
 /// `typed`, and only as an unsigned integer) or not, or arithmetic on
 /// constants (`max_threads - 1`).
-fn constant(z: *Sizer, node: Node.Index, typed: bool, depth: u8) Allocator.Error!Constant {
+pub fn constant(z: *Sizer, node: Node.Index, typed: bool, depth: u8) Allocator.Error!Constant {
     const t = z.t;
     const tree = t.tree;
     if (depth > 4) return .none;
@@ -752,7 +755,7 @@ const Size = struct { bytes: u64, exact: bool };
 /// What sizes the file's types: a struct is sized once at each depth, not
 /// for every field of its type, which made three of n fields each, one in
 /// another, n * n * n (#465).
-const Sizer = struct {
+pub const Sizer = struct {
     arena: Allocator,
     t: Types,
     structs: std.AutoHashMapUnmanaged(struct { Node.Index, u8 }, ?Size) = .empty,
@@ -889,7 +892,7 @@ fn expectCapped(source: [:0]const u8, expected: []const u8) !void {
     defer out.deinit();
     for (findings.items) |finding| {
         const loc = report.location(source, finding.offset);
-        const c = finding.detail.capped;
+        const c = finding.detail.capped.min;
         try out.writer.print("{d}:{d} {s} (u{d} of {d}, past from {d}{s}", .{ loc.line + 1, loc.column + 1, c.expression, c.bits, c.largest, c.from, if (c.shifted) ", shifted" else "" });
         if (c.least) |least| try out.writer.print(", {s} at least {d}", .{ least.operand, least.value });
         try out.writer.writeAll(")\n");

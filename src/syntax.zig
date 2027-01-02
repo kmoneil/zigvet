@@ -38,6 +38,14 @@ pub fn isPlace(tree: *const Ast, node: Node.Index) bool {
     return tree.nodeTag(n) == .identifier;
 }
 
+/// Whether `node` is a call of the builtin `name`, its `@` included.
+pub fn isBuiltin(tree: *const Ast, node: Node.Index, name: []const u8) bool {
+    return switch (tree.nodeTag(node)) {
+        .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), name),
+        else => false,
+    };
+}
+
 /// `node` through `&`, `.*` and parentheses.
 pub fn stripped(tree: *const Ast, node: Node.Index) Node.Index {
     var n = node;
