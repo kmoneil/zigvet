@@ -760,6 +760,7 @@ test {
     _ = @import("lost.zig");
     _ = @import("seeded.zig");
     _ = @import("overrun.zig");
+    _ = @import("apart.zig");
     _ = @import("calls.zig");
     _ = @import("errors.zig");
     _ = @import("leak.zig");

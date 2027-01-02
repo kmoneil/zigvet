@@ -28,12 +28,15 @@
 //! `builtin.zig_backend` or of the vector's `@sizeOf`, the lengths' own
 //! sign, or the other places `backend.zig` finds one; and code for another
 //! CPU, which names it (`.aarch64`), or is a GPU's.
+//!
+//! The cast the other way, of vectors to their numbers, is in `apart.zig`.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
 
+const Taken = @import("apart.zig").Taken;
 const backend = @import("backend.zig");
 const expect = @import("expect.zig");
 const ints = @import("ints.zig");
@@ -51,7 +54,8 @@ const register = 16;
 const deepest = 6;
 
 /// Appends a finding for every pointer to a vector that moves more than the
-/// vector's lanes hold. Everything is allocated with `arena`.
+/// vector's lanes hold, and for vectors with padding taken for their
+/// numbers. Everything is allocated with `arena`.
 pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allocator.Error!void {
     const tree = t.tree;
     // Few files write a vector.
@@ -59,9 +63,9 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
     var tests: ?backend.Tests = null;
     for (0..tree.nodes.len) |i| {
         const node: Node.Index = @fromBackingInt(@intCast(i));
-        const cast = Cast.at(t, node) orelse continue;
+        const found = Found.at(t, node) orelse continue;
         // At the top of a file it is comptime's, which moves what is there.
-        if (!cast.overruns(t) or t.bodyAround(node) == null) continue;
+        if (t.bodyAround(node) == null) continue;
         if (tests == null) {
             if (isForGpu(tree)) return;
             tests = try .init(arena, t, try otherSigns(arena, t));
@@ -69,20 +73,29 @@ pub fn check(arena: Allocator, t: Types, findings: *std.ArrayList(Finding)) Allo
         if (try tests.?.guard(arena, node, tree.lastToken(node))) continue;
         try findings.append(arena, .{
             .offset = tree.tokenStart(tree.firstToken(node)),
-            .hint = try cast.hint(arena, tree),
-            .detail = .{ .overrun = .{
-                .cast = tree.getNodeSource(node),
-                .vector = tree.getNodeSource(cast.vector.written),
-                .held = cast.vector.held,
-                .moved = cast.vector.moved(),
-                .use = cast.use,
+            .hint = switch (found) {
+                inline else => |one| try one.hint(arena, tree),
+            },
+            .detail = .{ .overrun = switch (found) {
+                inline else => |one| one.detail(tree, node),
             } },
         });
     }
 }
 
+/// What the rule reports of a node.
+const Found = union(enum) {
+    cast: Cast,
+    taken: Taken,
+
+    fn at(t: Types, node: Node.Index) ?Found {
+        if (Cast.at(t, node)) |cast| if (cast.overruns(t)) return .{ .cast = cast };
+        return .{ .taken = Taken.at(t, node) orelse return null };
+    }
+};
+
 /// A vector's type, whose size the file shows.
-const Vector = struct {
+pub const Vector = struct {
     /// `@Vector(8, u8)`.
     written: Node.Index,
     lanes: u64,
@@ -107,13 +120,19 @@ const Vector = struct {
     }
 
     /// The bytes Zig's own backend moves for it.
-    fn moved(v: Vector) u64 {
+    pub fn moved(v: Vector) u64 {
         return std.mem.alignForward(u64, v.held, register);
     }
 
     /// The bytes from one to the next in LLVM's array of them.
-    fn step(v: Vector) u64 {
+    pub fn step(v: Vector) u64 {
         return std.math.ceilPowerOfTwoAssert(u64, v.held);
+    }
+
+    /// The array of its numbers: `[8]u8`.
+    pub fn array(v: Vector, arena: Allocator, tree: *const Ast) Allocator.Error![]const u8 {
+        var buffer: [2]Node.Index = undefined;
+        return arena.print("[{d}]{s}", .{ v.lanes, tree.getNodeSource(tree.builtinCallParams(&buffer, v.written).?[1]) });
     }
 };
 
@@ -125,7 +144,7 @@ const Cast = struct {
     /// The type of the pointer it is cast to, where one is written:
     /// `*align(1) V`.
     pointer: ?Node.Index,
-    use: Finding.Overrun.Use,
+    use: Finding.ToVector.Use,
 
     /// The cast that `node` is, when it is to a pointer to a vector.
     fn at(t: Types, node: Node.Index) ?Cast {
@@ -169,6 +188,7 @@ const Cast = struct {
         if (v.held >= 2 * register or v.held == v.moved()) return false;
         if (c.use == .steps and v.step() == v.moved()) return false;
         const memory = Memory.behind(t, c.from, 0) orelse return false;
+        if (memory.vector != null) return false;
         const long = memory.length(v) orelse return false;
         return switch (c.use) {
             .value, .loads => long.of < v.moved(),
@@ -176,13 +196,21 @@ const Cast = struct {
         };
     }
 
+    pub fn detail(c: Cast, tree: *const Ast, node: Node.Index) Finding.Overrun {
+        return .{ .vector = .{
+            .cast = tree.getNodeSource(node),
+            .vector = tree.getNodeSource(c.vector.written),
+            .held = c.vector.held,
+            .moved = c.vector.moved(),
+            .use = c.use,
+        } };
+    }
+
     /// The same pointer at an array, which is as long as it says.
     fn hint(c: Cast, arena: Allocator, tree: *const Ast) Allocator.Error![]const u8 {
         const held = c.vector.held;
         const bytes = try arena.print("{d} byte{s}", .{ held, if (held == 1) "" else "s" });
-        var buffer: [2]Node.Index = undefined;
-        const number = tree.getNodeSource(tree.builtinCallParams(&buffer, c.vector.written).?[1]);
-        const array = try arena.print("[{d}]{s}", .{ c.vector.lanes, number });
+        const array = try c.vector.array(arena, tree);
         const loaded = "what is loaded is a vector where that type is given";
         const then = switch (c.use) {
             .value, .loads => loaded,
@@ -197,16 +225,20 @@ const Cast = struct {
 };
 
 /// What the file shows of the memory behind a pointer.
-const Memory = struct {
+pub const Memory = struct {
     /// The bytes of one of its numbers; null when the file does not show
-    /// what they are.
+    /// what they are, or it is of vectors.
     size: ?u64,
     /// How many there are, where that is shown.
     count: ?u64,
+    /// For memory that is vectors' own, what each is.
+    vector: ?Vector = null,
+    /// Whether it is that of an element, `&x[i]`, and `count` how many
+    /// there are with those after it.
+    indexed: bool = false,
 
-    /// The memory `pointer` points at, null where it may be a vector's own
-    /// or the file does not show it.
-    fn behind(t: Types, pointer: Node.Index, depth: u8) ?Memory {
+    /// The memory `pointer` points at, null where the file does not show it.
+    pub fn behind(t: Types, pointer: Node.Index, depth: u8) ?Memory {
         const tree = t.tree;
         if (depth > deepest) return null;
         const n = ints.unparen(tree, pointer);
@@ -216,7 +248,7 @@ const Memory = struct {
             // `p + i`: further into the same, with less of it left.
             .add, .sub => {
                 const memory = behind(t, tree.nodeData(n).node_and_node[0], depth + 1) orelse return null;
-                return .{ .size = memory.size, .count = null };
+                return memory.with(null);
             },
             .field_access => if (syntax.lastNameIs(tree, n, "ptr")) return behind(t, tree.nodeData(n).node_and_token[0], depth + 1),
             else => if (throughCast(tree, n)) |cast| return behind(t, cast, depth + 1),
@@ -231,7 +263,7 @@ const Memory = struct {
         const count = widthOf(t, full);
         const of = elementOf(t, full.ast.sliced, depth) orelse return .{ .size = null, .count = count };
         const each = at(t, of, 0) orelse return null;
-        return .{ .size = each.size, .count = each.times(count) };
+        return each.with(each.times(count));
     }
 
     /// That of `place`, whose address is taken: for `x[i]`, it and what
@@ -240,26 +272,38 @@ const Memory = struct {
         const each = at(t, valueType(t, place, depth) orelse return null, 0) orelse return null;
         if (t.tree.nodeTag(place) != .array_access) return each;
         const indexed, const index = t.tree.nodeData(place).node_and_node;
-        return .{ .size = each.size, .count = each.times(leftOf(t, indexed, index)) };
+        var memory = each.with(each.times(leftOf(t, indexed, index)));
+        memory.indexed = true;
+        return memory;
     }
 
     /// The memory behind a pointer of the type `type_expr`.
     fn pointedAt(t: Types, type_expr: Node.Index) ?Memory {
         const full = t.tree.fullPtrType(t.aliased(type_expr)) orelse return null;
         const each = at(t, full.ast.child_type, 0) orelse return null;
-        return if (full.size == .one) each else .{ .size = each.size, .count = null };
+        return if (full.size == .one) each else each.with(null);
     }
 
-    /// A value of the type `type_expr`: a number, or an array of them.
-    fn at(t: Types, type_expr: Node.Index, depth: u8) ?Memory {
+    /// A value of the type `type_expr`: a number or a vector, or an array
+    /// of them.
+    pub fn at(t: Types, type_expr: Node.Index, depth: u8) ?Memory {
         if (depth > deepest) return null;
-        const array = t.tree.fullArrayType(t.aliased(type_expr)) orelse
-            return .{ .size = numberSize(t, type_expr) orelse return null, .count = 1 };
+        const array = t.tree.fullArrayType(t.aliased(type_expr)) orelse {
+            if (numberSize(t, type_expr)) |size| return .{ .size = size, .count = 1 };
+            return .{ .size = null, .count = 1, .vector = Vector.of(t, type_expr) orelse return null };
+        };
         const each = at(t, array.ast.elem_type, depth + 1) orelse return null;
-        return .{ .size = each.size, .count = each.times(ints.constant(t, array.ast.elem_count, 0)) };
+        return each.with(each.times(ints.constant(t, array.ast.elem_count, 0)));
     }
 
-    fn times(m: Memory, count: ?u64) ?u64 {
+    /// The same, `count` of them.
+    fn with(m: Memory, count: ?u64) Memory {
+        var memory = m;
+        memory.count = count;
+        return memory;
+    }
+
+    pub fn times(m: Memory, count: ?u64) ?u64 {
         return std.math.mul(u64, m.count orelse return null, count orelse return null) catch null;
     }
 
@@ -361,7 +405,7 @@ fn throughCast(tree: *const Ast, node: Node.Index) ?Node.Index {
 }
 
 /// `node` with the parentheses and such casts around it.
-fn outermost(t: Types, node: Node.Index) Node.Index {
+pub fn outermost(t: Types, node: Node.Index) Node.Index {
     var n = node;
     while (t.parents[@backingInt(n)].unwrap()) |parent| {
         if (t.tree.nodeTag(parent) != .grouped_expression and throughCast(t.tree, parent) == null) break;
@@ -373,7 +417,7 @@ fn outermost(t: Types, node: Node.Index) Node.Index {
 /// The type the cast `node` is given by where it is: of an `@as`, a
 /// declaration, what a function returns, or a parameter of one of the
 /// file's own functions.
-fn destination(t: Types, node: Node.Index) ?Node.Index {
+pub fn destination(t: Types, node: Node.Index) ?Node.Index {
     const tree = t.tree;
     const parent = t.parents[@backingInt(node)].unwrap() orelse return null;
     if (tree.fullVarDecl(parent)) |decl| return decl.ast.type_node.unwrap();
@@ -486,7 +530,7 @@ fn expectOverruns(source: [:0]const u8, expected: []const u8) !void {
     defer out.deinit();
     for (findings.items) |finding| {
         const loc = report.location(source, finding.offset);
-        const o = finding.detail.overrun;
+        const o = finding.detail.overrun.vector;
         try out.writer.print("{d}:{d} {t} {d} > {d} {s}\n", .{ loc.line + 1, loc.column + 1, o.use, o.moved, o.held, o.cast });
     }
     try expect.findings(@src(), expected, out.written());
@@ -596,6 +640,8 @@ test "not reported: memory as long as what is moved, a vector's own, or not show
         \\fn ofMany(xs: []V, i: usize) *const V { return @ptrCast(&xs[i]); }
         \\fn part(xs: []V) *const V { return @ptrCast(xs[0..1]); }
         \\fn eight(xs: []V) *const V { return @ptrCast(xs[0..8]); }
+        \\const Pixel = extern struct { rgba: [4]u8 };
+        \\fn pixels(xs: []Pixel) *align(1) const V { return @ptrCast(xs[0..8]); }
         \\fn context(x: *anyopaque) V { return @as(*V, @ptrCast(@alignCast(x))).*; }
         \\fn notShown(img: anytype, i: usize) V { return @as(*align(1) const V, @ptrCast(&img.data[i])).*; }
         \\fn otherCount(img: anytype) V { return @as(*align(1) const V, @ptrCast(img.data[0..2])).*; }

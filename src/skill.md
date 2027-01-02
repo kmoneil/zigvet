@@ -1721,6 +1721,12 @@ stored to one as it is, and one is loaded as a vector where that type is
 given. Where the array is a slice's own there is nothing to cast
 (`dst[0..8].* = v;`); for other numbers `@bitCast` the vector or the array.
 
+The other way round, `@as([]const f32, @ptrCast(points))` of a
+`[]const @Vector(2, f32)` has 8 bytes of padding after each pair there, and
+of a `[]const @Vector(3, f32)` 4 in every build. So have the bytes of
+`std.mem.sliceAsBytes(points)`, where they are written, read, hashed,
+compared or sent. Keep them as arrays, `[]const [2]f32`, or go through the vectors.
+
 ```zig
 pub fn store(dst: []u8, v: @Vector(8, u8)) void {
     @as(*align(1) [8]u8, @ptrCast(dst[0..8])).* = v;
