@@ -964,7 +964,9 @@ union not an error, before any element is evaluated, so even the only
 element can read what was stored:
 `left = .{ .pair = try alloc(arena, .{ .left = left, .right = right }) }`
 copies `left` into the new node already tagged `.pair`, its payload not
-yet written. A test of whether the place is null, made in its own
+yet written. So does a copy of what holds the place, handed to a call:
+`v.size = .{ .px = height(v.*) }` gives `height` a `v` whose size is
+`.px`. A test of whether the place is null, made in its own
 initializer, always finds a value: `label = .{ .text = t, .wrap = if
 (label) |l| l.wrap else null }` takes the branch with `label` null, and
 reads a `wrap` nothing has written, and a test of whether it holds an
