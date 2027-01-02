@@ -104,6 +104,19 @@ reads what was there, and only a later one what was stored. Measured on
 The fix is the same: `const h = height(v.*);`, then
 `v.size = .{ .px = h };`.
 
+A method of the file that takes its receiver by value reads all of it too,
+so `v.size = .{ .px = v.height() }` is the same bug, called on a pointer
+or not ([#582](https://github.com/kmoneil/zigvet/issues/582)). It is as
+easily written of the place itself:
+
+```zig
+pace = .{ .speed = speed, .ours = pace.at(now), .real = now };
+```
+
+With `fn at(pace: Pace, now: u64) u64`, `at` is given a `pace` with the new
+speed and the old `ours`, and the clock this came from jumped back.
+Measured on 0.17.1, in every build mode.
+
 ## What alias reports
 
 An element of an anonymous initializer assigned with `=`, in parentheses or
@@ -177,10 +190,14 @@ fields are given their defaults after the fields named, so
 `c = .{ .a = sum(c) }` reads `c` as it was. Two names for the same memory
 are out of reach.
 
+Nor is the place, or what holds it, handed to a function of the file that
+uses only fields of its parameter that nothing has been stored in yet:
+with `fn half(pace: Pace) u64 { return pace.ours / 2; }`,
+`pace = .{ .speed = speed, .ours = pace.half() }` reads the old `ours`.
+
 Nor, for what holds the place: a pointer to it (`height(v)` with
-`v: *Axis`) or a method called on it (`v.height()`), which may read the
-place, but only the callee shows; a call of a function of the file that
-uses only other fields of its parameter (`a.edge`); a part of it
+`v: *Axis`), or a method called on it that takes one or that the file does
+not show, which may read the place, but only the callee shows; a part of it
 (`if (b.maybe) |m| m.edge else 0`), or a slice of an array, which copies
 nothing; and an initializer of one field into a place whose type the file
 does not show, which may be a struct.
@@ -192,7 +209,14 @@ read from what it held, which is being made afresh, so that
 `self.* = .{ .arena = .init(gpa), .allocator = self.arena.allocator() }`
 reads back the field it has just set because that is the one it means. A
 swap or shift reads what the place held, by position, by name, or into
-part of a struct, and is still reported.
+part of a struct, and is still reported. So is a whole struct handed to a
+function of the file that reads a field not stored yet, and a value read
+back from a variable, local or global, that is declared with one:
+`pace = .{ .speed = speed, .ours = pace.speed }` gives `.ours` the new
+speed, where the one `pace` held is what it means. One declared
+`undefined` held nothing, and what a pointer points to may be memory just
+allocated, as it was in all 33 such places found in public code, so
+`p.* = .{ .speed = speed, .ours = p.speed }` is not reported, a bug or not.
 
 ## Found in real code
 

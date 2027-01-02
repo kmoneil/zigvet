@@ -68,28 +68,58 @@ file src/alias.zig
 +                if (parts < target.held_from orelse return null) return null;
 
 == all of it handed on, not a part read or an address taken
--        return if (r.handsOn(node, target.parts[read.parts.len])) stored else null;
-+        return if (r.handsOn(node, target.parts[read.parts.len]) or true) stored else null;
+-        return if (r.handsOn(node)) stored else null;
++        return if (r.handsOn(node) or true) stored else null;
 
 == a function of the file that leaves the place alone
--            return !r.leavesAlone(call.ast.fn_expr, index, part);
-+            return true or !r.leavesAlone(call.ast.fn_expr, index, part);
+-            if (!use.stored) return .{ .slot = null, .header = null };
++            if (false and !use.stored) return .{ .slot = null, .header = null };
 
 == one that reads the place
--            if (std.mem.eql(u8, field, part.field) or r.types.fieldTypeOf(container, field) == null) return false;
-+            if (r.types.fieldTypeOf(container, field) == null) return false;
+-            if (r.memory.reaches(.{ .root = read.root, .parts = parts })) use.stored = true else use.old = true;
++            if (false and r.memory.reaches(.{ .root = read.root, .parts = parts })) use.stored = true else use.old = true;
 
 == one that calls a method on what it is given
--            if (std.mem.eql(u8, field, part.field) or r.types.fieldTypeOf(container, field) == null) return false;
-+            if (std.mem.eql(u8, field, part.field) or (false and r.types.fieldTypeOf(container, field) == null)) return false;
+-            if (r.types.fieldTypeOf(container, field) == null) return null;
++            if (false and r.types.fieldTypeOf(container, field) == null) return null;
 
 == one that hands it on again
--            if (tree.tokenTag(word.token + 1) != .period or tree.tokenTag(word.token + 2) != .identifier) return false;
+-            if (tree.tokenTag(word.token + 1) != .period or tree.tokenTag(word.token + 2) != .identifier) return null;
 +            if (tree.tokenTag(word.token + 1) != .period or tree.tokenTag(word.token + 2) != .identifier) continue;
 
 == more uses than are looked at
--        if (words.len > most_uses) return false;
-+        if (false and words.len > most_uses) return false;
+-        if (words.len > most_uses) return null;
++        if (false and words.len > most_uses) return null;
+
+# A whole variable that held a value, and a method by value (#582).
+
+== a variable declared undefined held nothing
+-        return !syntax.isName(tree, decl.ast.init_node.unwrap() orelse return false, "undefined");
++        return true or !syntax.isName(tree, decl.ast.init_node.unwrap() orelse return false, "undefined");
+
+== a pointer may be to memory just allocated
+-        const fresh = whole and !r.reads_old and !(r.reads_back and r.hadValue(lhs));
++        const fresh = whole and !r.reads_old and !r.reads_back;
+
+== a method called on what was stored is given its address
+-        if (hit.slot != null and !r.isCalled(node)) r.reads_back = true;
++        if (hit.slot != null) r.reads_back = true;
+
+== what a function reads that is stored is not what the place held
+-            if (use.old) r.reads_old = true;
++            r.reads_old = true;
+
+== a method that takes a pointer may read the place, which only it shows
+-        _ = r.containerOf((types.parameter(tree, fn_decl, name) orelse return null).type_expr orelse return null) orelse return null;
++        _ = (types.parameter(tree, fn_decl, name) orelse return null).type_expr orelse return null;
+
+== nor one that takes anything
+-        _ = r.containerOf((types.parameter(tree, fn_decl, name) orelse return null).type_expr orelse return null) orelse return null;
++        if ((types.parameter(tree, fn_decl, name) orelse return null).type_expr) |given| _ = r.containerOf(given) orelse return null;
+
+== a parameter with no name is not read
+-        if (std.mem.eql(u8, name, "_")) return .{};
++        if (false and std.mem.eql(u8, name, "_")) return .{};
 
 == a target as long as the file is not named whole (#578)
 -        r.target_text = quoted.short(try r.arena.dupe(u8, target_text));
