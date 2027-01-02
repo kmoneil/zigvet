@@ -35,11 +35,13 @@
 //! gives `height` an axis whose size is `.px` already, its payload not
 //! written (measured on 0.17.1, in Debug and ReleaseSafe). So is a `v` the
 //! file shows to be no pointer, and a wider one, `b` for `b.axis.size`, as
-//! far as no pointer is between. Handed on is a call's argument and an
-//! initializer's element; not one to a function of the file that reads only
-//! other fields of it, nor a tag taken for one from an initializer of one
-//! field, which may be a struct's. A pointer to it, and a method called on
-//! it, may read the place as well, which only the callee shows.
+//! far as no pointer is between. Handed on is a call's argument, an
+//! initializer's element, and what a method of the file that takes its
+//! receiver by value is called on (`v.height()`, #582); not one to a
+//! function of the file that reads only other fields of it, nor a tag taken
+//! for one from an initializer of one field, which may be a struct's. A
+//! pointer to it, and any other method called on it, may read the place as
+//! well, which only the callee shows.
 //!
 //! Two shapes read what was stored on purpose, and are not reported
 //! either. A slot stored with what it holds already (`.superblock =
@@ -49,7 +51,12 @@
 //! self.arena.allocator() }` reads back a field it has just set because
 //! that is the field it means. Over fourteen public Zig projects these
 //! were all 22 of alias's reports. A swap or a shift reads what the place
-//! held, by position or into part of a struct, and is still reported.
+//! held, by position or into part of a struct, and is still reported. So is
+//! a value read back from a variable declared with one, `pace = .{ .speed =
+//! n, .ours = pace.speed }`: what was there is what it means, where a
+//! pointer may be to memory just allocated (#582, every one of 33 such
+//! places in public code being through a pointer). And so is a struct
+//! handed to a function of the file that reads a field not stored yet.
 //!
 //! A union is given its tag, and an optional is marked not null, before
 //! any element is evaluated, so the first element can read what was
@@ -377,6 +384,14 @@ const Memory = struct {
         return m.held.items[m.places.items[place].held.get(kind) orelse return null].what;
     }
 
+    /// Whether reading `read` reads anything stored.
+    fn reaches(m: *const Memory, read: Path) bool {
+        for (std.enums.values(Kind)) |kind| {
+            if (m.hitBy(read, kind) != null or m.heldBy(read, kind) != null) return true;
+        }
+        return false;
+    }
+
     /// The place `read` names, when something is stored at it or in it.
     fn placeOf(m: *const Memory, read: Path) ?u32 {
         var place = m.parts.get(.{ .from = top, .part = .{ .field = read.root } }) orelse return null;
@@ -465,6 +480,10 @@ const Rule = struct {
     /// Whether the initializer reads any of what the place held before it
     /// stored to it.
     reads_old: bool = false,
+    /// Whether it reads the value of something it has stored. A method
+    /// called on it (`b.arena.allocator()`) is given its address, which
+    /// only what is there now has.
+    reads_back: bool = false,
 
     /// Checks `node`, an assignment, if it assigns an anonymous initializer.
     fn assign(r: *Rule, node: Node.Index, findings: *std.ArrayList(Finding)) Allocator.Error!void {
@@ -479,9 +498,28 @@ const Rule = struct {
         // A whole struct given its fields by name, none of them read from
         // what it held, is being made afresh, and reading back a field it
         // has just set (`.allocator = self.arena.allocator()`) is how that
-        // is written on purpose.
-        const fresh = target.parts.len == 0 and isStructInit(tree.nodeTag(rhs)) and !r.reads_old;
+        // is written on purpose. A variable declared with a value is not,
+        // and a value read back from it is the one it held (#582).
+        const whole = target.parts.len == 0 and isStructInit(tree.nodeTag(rhs));
+        const fresh = whole and !r.reads_old and !(r.reads_back and r.hadValue(lhs));
         if (!fresh) try findings.appendSlice(r.arena, r.found.items);
+    }
+
+    /// Whether `node`, a place assigned to, is a variable declared with a
+    /// value, which it held until the assignment: not one through a
+    /// pointer, which may be to memory just allocated, nor one declared
+    /// `undefined`.
+    fn hadValue(r: *Rule, node: Node.Index) bool {
+        const tree = r.tree;
+        var n = node;
+        while (true) switch (tree.nodeTag(n)) {
+            .grouped_expression, .unwrap_optional => n = tree.nodeData(n).node_and_token[0],
+            .identifier => break,
+            else => return false,
+        };
+        const name = tree.tokenSlice(tree.nodeMainToken(n));
+        const decl = r.types.localDecl(n, name) orelse tree.fullVarDecl(r.types.declaredVariable(n, name) orelse return false).?;
+        return !syntax.isName(tree, decl.ast.init_node.unwrap() orelse return false, "undefined");
     }
 
     /// Checks `node`, a destructuring assignment, if it assigns an
@@ -516,6 +554,7 @@ const Rule = struct {
     fn begin(r: *Rule, target_text: []const u8) Allocator.Error!void {
         r.target_text = quoted.short(try r.arena.dupe(u8, target_text));
         r.reads_old = false;
+        r.reads_back = false;
         r.memory = .{};
         r.found.clearRetainingCapacity();
     }
@@ -609,6 +648,11 @@ const Rule = struct {
         }
         const tests = tested(tree, node);
         if (tests) |t| try r.markTest(t);
+        // A method that takes its receiver by value reads all of it,
+        // through a pointer to it too.
+        if (r.receiver(node)) |given| if (try r.path(given)) |read| {
+            return r.placeRead(given, .{ .root = read.root, .parts = read.parts, .deref = true, .unwrap = read.unwrap });
+        };
         if (try r.path(node)) |read| return r.placeRead(node, read);
         var nodes: std.ArrayList(Node.Index) = .empty;
         try children.append(r.arena, tree, node, &nodes);
@@ -620,17 +664,33 @@ const Rule = struct {
 
     /// Reports `node`, the path `read`, when it reads what was stored.
     fn placeRead(r: *Rule, node: Node.Index, read: Path) Allocator.Error!void {
-        const header = r.memory.hitBy(read, .header) orelse r.held(node, read, .header);
+        const hit = try r.hits(node, read);
         // A tag is never read back on purpose: the read means what the
         // place held, so the place is not being made afresh.
-        if (header != null) r.reads_old = true;
+        if (hit.header != null) r.reads_old = true;
+        if (hit.slot != null and !r.isCalled(node)) r.reads_back = true;
         // A slot is named over a header, as what the syntax proves.
-        if (r.memory.hitBy(read, .slot) orelse r.held(node, read, .slot) orelse header) |s| {
+        if (hit.slot orelse hit.header) |s| {
             try r.report(node, s);
         } else if (read.inside(r.target)) {
             r.reads_old = true;
         }
         return r.indexReads(node);
+    }
+
+    /// The first of each kind stored that `node`, the path `read`, reads:
+    /// nothing, where all it does is hand it to a function of the file that
+    /// reads only what is not stored yet.
+    fn hits(r: *Rule, node: Node.Index, read: Path) Allocator.Error!struct { slot: ?Stored, header: ?Stored } {
+        const slot = r.memory.hitBy(read, .slot) orelse r.held(node, read, .slot);
+        const header = r.memory.hitBy(read, .header) orelse r.held(node, read, .header);
+        if (slot != null or header != null) if (try r.useOf(node, read)) |use| {
+            // That is what the place held, or what nothing has written, so
+            // the place is not being made afresh.
+            if (use.old) r.reads_old = true;
+            if (!use.stored) return .{ .slot = null, .header = null };
+        };
+        return .{ .slot = slot, .header = header };
     }
 
     /// Reads the operand of `t`, a test of a mark. A place being
@@ -760,56 +820,103 @@ const Rule = struct {
     fn held(r: *Rule, node: Node.Index, read: Path, kind: Memory.Kind) ?Stored {
         const stored = r.memory.heldBy(read, kind) orelse return null;
         if (!read.deref and !r.isValue(node)) return null;
-        const target = switch (stored) {
-            .slot => |slot| slot.target,
-            .header => |h| h.target,
-        };
-        return if (r.handsOn(node, target.parts[read.parts.len])) stored else null;
+        return if (r.handsOn(node)) stored else null;
     }
 
     /// Whether all that `node` names is given to something: it is an
-    /// element of an initializer, or an argument of a call, and not of a
-    /// function of the file that leaves `part` of it alone. Anything else
-    /// may read no more than a part (`if (b.maybe) |m| m.edge else 0`), or
-    /// take an address (`sizes[0..2]`, of an array).
-    fn handsOn(r: *Rule, node: Node.Index, part: Path.Part) bool {
+    /// element of an initializer, an argument of a call, or what a method
+    /// that takes it by value is called on. Anything else may read no more
+    /// than a part (`if (b.maybe) |m| m.edge else 0`), or take an address
+    /// (`sizes[0..2]`, of an array).
+    fn handsOn(r: *Rule, node: Node.Index) bool {
         const tree = r.tree;
-        var given = node;
-        var around = r.types.parents[@backingInt(node)].unwrap() orelse return false;
-        while (tree.nodeTag(around) == .grouped_expression) {
-            given = around;
-            around = r.types.parents[@backingInt(around)].unwrap() orelse return false;
-        }
+        const given, const around = r.ungrouped(node) orelse return false;
+        if (r.receiver(around) != null) return true;
         var one: [1]Node.Index = undefined;
-        if (tree.fullCall(&one, around)) |call| {
-            const index = std.mem.findScalar(Node.Index, call.ast.params, given) orelse return false;
-            return !r.leavesAlone(call.ast.fn_expr, index, part);
-        }
+        if (tree.fullCall(&one, around)) |call| return std.mem.findScalar(Node.Index, call.ast.params, given) != null;
         var two: [2]Node.Index = undefined;
         return tree.fullStructInit(&two, around) != null or tree.fullArrayInit(&two, around) != null;
+    }
+
+    /// `node` with the parentheses around it, and the node they are in.
+    fn ungrouped(r: *Rule, node: Node.Index) ?struct { Node.Index, Node.Index } {
+        var given = node;
+        var around = r.types.parents[@backingInt(node)].unwrap() orelse return null;
+        while (r.tree.nodeTag(around) == .grouped_expression) {
+            given = around;
+            around = r.types.parents[@backingInt(around)].unwrap() orelse return null;
+        }
+        return .{ given, around };
+    }
+
+    /// Whether `node` is what a call calls: `b.arena.allocator` in
+    /// `b.arena.allocator()`.
+    fn isCalled(r: *Rule, node: Node.Index) bool {
+        var one: [1]Node.Index = undefined;
+        const call = r.tree.fullCall(&one, r.types.parents[@backingInt(node)].unwrap() orelse return false) orelse return false;
+        return call.ast.fn_expr == node;
+    }
+
+    /// What `node` calls a method of the file on, when the method takes it
+    /// by value: `v` of `v.height` in `v.height()`, with `fn height(a:
+    /// Axis)`.
+    fn receiver(r: *Rule, node: Node.Index) ?Node.Index {
+        const tree = r.tree;
+        if (tree.nodeTag(node) != .field_access or !r.isCalled(node)) return null;
+        const fn_decl, _ = r.types.callee(node) orelse return null;
+        const name = tree.tokenSlice(types.paramName(tree, fn_decl, 0) orelse return null);
+        _ = r.containerOf((types.parameter(tree, fn_decl, name) orelse return null).type_expr orelse return null) orelse return null;
+        return tree.nodeData(node).node_and_token[0];
+    }
+
+    /// The function of the file that `node` is handed to, and which of its
+    /// parameters is given it.
+    fn taker(r: *Rule, node: Node.Index) ?struct { Node.Index, usize } {
+        const tree = r.tree;
+        const given, const around = r.ungrouped(node) orelse return null;
+        if (r.receiver(around) != null) {
+            const method, _ = r.types.callee(around) orelse return null;
+            return .{ method, 0 };
+        }
+        var one: [1]Node.Index = undefined;
+        const call = tree.fullCall(&one, around) orelse return null;
+        const index = std.mem.findScalar(Node.Index, call.ast.params, given) orelse return null;
+        const fn_decl, const receivers = r.types.callee(call.ast.fn_expr) orelse return null;
+        return .{ fn_decl, index + receivers };
     }
 
     /// The uses of a parameter that are looked at. A function with more is
     /// taken to read all of it.
     const most_uses = 64;
 
-    /// Whether the function of the file that `fn_expr` names reads only
-    /// other fields than `part` of its parameter for the argument `index`.
-    fn leavesAlone(r: *Rule, fn_expr: Node.Index, index: usize, part: Path.Part) bool {
+    /// What a function reads of a value it is handed: whether any of it is
+    /// what the assignment has stored, and whether any is what it has not.
+    const Use = struct { stored: bool = false, old: bool = false };
+
+    /// What the function of the file that `node`, the path `read`, is handed
+    /// to reads of it. Null where the file does not show the function, or it
+    /// may read all of it: it hands it on, or calls a method on it.
+    fn useOf(r: *Rule, node: Node.Index, read: Path) Allocator.Error!?Use {
         const tree = r.tree;
-        if (part != .field) return false;
-        const fn_decl, const receiver = r.types.callee(fn_expr) orelse return false;
-        const name = tree.tokenSlice(types.paramName(tree, fn_decl, index + receiver) orelse return false);
-        const container = r.containerOf((types.parameter(tree, fn_decl, name) orelse return false).type_expr orelse return false) orelse return false;
+        const fn_decl, const index = r.taker(node) orelse return null;
+        const name = tree.tokenSlice(types.paramName(tree, fn_decl, index) orelse return null);
+        const container = r.containerOf((types.parameter(tree, fn_decl, name) orelse return null).type_expr orelse return null) orelse return null;
+        // `_ = x` in its body is not a use of a parameter with no name.
+        if (std.mem.eql(u8, name, "_")) return .{};
         const words = r.types.mentionsIn(tree.nodeData(fn_decl).node_and_node[1], name);
-        if (words.len > most_uses) return false;
+        if (words.len > most_uses) return null;
+        const parts = try r.arena.alloc(Path.Part, read.parts.len + 1);
+        @memcpy(parts[0..read.parts.len], read.parts);
+        var use: Use = .{};
         for (words) |word| {
             // `a.edge`, and not `a` itself, nor a method called on it.
-            if (tree.tokenTag(word.token + 1) != .period or tree.tokenTag(word.token + 2) != .identifier) return false;
+            if (tree.tokenTag(word.token + 1) != .period or tree.tokenTag(word.token + 2) != .identifier) return null;
             const field = tree.tokenSlice(word.token + 2);
-            if (std.mem.eql(u8, field, part.field) or r.types.fieldTypeOf(container, field) == null) return false;
+            if (r.types.fieldTypeOf(container, field) == null) return null;
+            parts[read.parts.len] = .{ .field = field };
+            if (r.memory.reaches(.{ .root = read.root, .parts = parts })) use.stored = true else use.old = true;
         }
-        return true;
+        return use;
     }
 
     /// The type the file declares for place `node`, or null if it does not
@@ -1236,6 +1343,72 @@ test "a function with more uses of its parameter than are looked at is taken to 
         const uses: [count][9]u8 = @splat(" + a.edge".*);
         try expectAliases(start ++ @as(*const [count * 9]u8, @ptrCast(&uses)) ++ "; }", expected);
     }
+}
+
+/// A struct and its methods, for the tests of #582, on one line.
+const pace_decl =
+    \\const Pace = struct { speed: u32, ours: u64, fn at(pace: Pace) u64 { return pace.ours + pace.speed; } fn half(pace: Pace) u64 { return pace.ours / 2; } fn fast(pace: Pace) u64 { return pace.speed * 2; } fn one(_: Pace) u64 { _ = &shared; return 1; } fn live(pace: *const Pace) u64 { return pace.ours + pace.speed; } fn any(pace: anytype) u64 { return pace.ours + pace.speed; } };
+    \\
+;
+
+test "a whole variable that held a value is not made afresh (#582)" {
+    try expectAliases(pace_decl ++
+        \\fn field(start: Pace, n: u32) void { var pace = start; pace = .{ .speed = n, .ours = pace.speed }; }
+        \\fn passed(start: Pace, n: u32) void { var pace = start; pace = .{ .speed = n, .ours = Pace.at(pace) }; }
+        \\fn method(start: Pace, n: u32) void { var pace = start; pace = .{ .speed = n, .ours = pace.at() }; }
+        \\fn grouped(start: Pace, n: u32) void { var pace = start; (pace) = .{ .speed = n, .ours = (pace).at() }; }
+        \\fn elsewhere(start: Pace, n: u32) void { var pace = start; pace = .{ .speed = n, .ours = other.at(pace) }; }
+        \\fn untyped(n: u32) void { var pace = other.pace(); pace = .{ .speed = n, .ours = pace.speed }; }
+        \\fn payload(start: ?Pace, n: u32) void { var pace = start; pace.? = .{ .speed = n, .ours = pace.?.speed }; }
+        \\var shared: Pace = .{ .speed = 1, .ours = 1 };
+        \\fn global(n: u32) void { shared = .{ .speed = n, .ours = shared.speed }; }
+    ,
+        \\2:86 pace.speed -> pace, pace.speed
+        \\3:95 pace -> pace, pace.speed
+        \\4:87 pace -> pace, pace.speed
+        \\5:90 (pace) -> (pace), pace.speed
+        \\6:99 pace -> pace, pace.speed
+        \\7:82 pace.speed -> pace, pace.speed
+        \\8:91 pace.?.speed -> pace.?, pace.speed
+        \\10:58 shared.speed -> shared, shared.speed
+        \\
+    );
+}
+
+test "a method of the file that takes its receiver by value reads all of it (#582)" {
+    try expectAliases(pace_decl ++
+        \\const Size = union(enum) { auto, px: f64 };
+        \\const Axis = struct { size: Size, edge: f64, fn height(a: Axis) f64 { return switch (a.size) { .auto => a.edge, .px => |h| h }; } };
+        \\const Box = struct { pace: Pace, axis: Axis };
+        \\fn inField(b: *Box, n: u32) void { b.pace = .{ .speed = n, .ours = b.pace.at() }; }
+        \\fn holder(v: *Axis) void { v.size = .{ .px = v.height() }; }
+        \\fn local(start: Axis) void { var v = start; v.size = .{ .px = v.height() }; }
+        \\fn whole(p: *Pace, n: u32) void { p.* = .{ .speed = n, .ours = p.at() }; }
+        \\fn argument(p: *Pace, n: u32) void { p.* = .{ .speed = n, .ours = Pace.at(p.*) }; }
+    ,
+        \\5:68 b.pace -> b.pace, b.pace.speed
+        \\6:46 v -> v.size, v.size's tag, .px
+        \\7:63 v -> v.size, v.size's tag, .px
+        \\8:64 p -> p.*, p.speed
+        \\9:75 p.* -> p.*, p.speed
+        \\
+    );
+}
+
+test "not reported: a variable made afresh, and a function that reads what is not stored yet (#582)" {
+    try expectAliases(pace_decl ++
+        \\const Box = struct { pace: Pace, edge: f64, fn wide(b: Box) u64 { return b.edge; } };
+        \\const B = struct { arena: Arena, allocator: Allocator };
+        \\fn old(start: Pace, n: u32) void { var pace = start; pace = .{ .speed = n, .ours = pace.half() + Pace.half(pace) }; }
+        \\fn none(start: Pace, n: u32) void { var pace = start; pace = .{ .speed = n, .ours = pace.one() + Pace.one(pace) }; }
+        \\fn oldInField(b: *Box, n: u32) void { b.pace = .{ .speed = n, .ours = b.pace.half() + Pace.half(b.pace) }; }
+        \\fn beside(b: *Box, n: u32) void { b.pace = .{ .speed = n, .ours = b.wide() }; }
+        \\fn stored(p: *Pace, n: u32) void { p.* = .{ .speed = n, .ours = p.fast() + Pace.fast(p.*) + p.speed }; }
+        \\fn notYet(n: u32) void { var pace: Pace = undefined; pace = .{ .speed = n, .ours = pace.speed }; }
+        \\fn arena(start: B, a: Allocator) void { var b = start; b = .{ .arena = .init(a), .allocator = b.arena.allocator() }; }
+        \\fn pointer(start: Pace, n: u32) void { var pace = start; pace = .{ .speed = n, .ours = pace.live() + Pace.live(&pace) + pace.any() }; }
+        \\fn sole(start: other.Pace) void { var pace = start; pace = .{ .speed = Pace.fast(pace) }; }
+    , "");
 }
 
 test "a long target, and what is stored in it, are cut in their middle (#578)" {

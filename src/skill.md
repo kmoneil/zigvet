@@ -966,12 +966,13 @@ element can read what was stored:
 copies `left` into the new node already tagged `.pair`, its payload not
 yet written. So does a copy of what holds the place, handed to a call:
 `v.size = .{ .px = height(v.*) }` gives `height` a `v` whose size is
-`.px`. A test of whether the place is null, made in its own
-initializer, always finds a value: `label = .{ .text = t, .wrap = if
-(label) |l| l.wrap else null }` takes the branch with `label` null, and
-reads a `wrap` nothing has written, and a test of whether it holds an
-error (`if (r) |v| ... else |e| ...`, `r catch ...`, `try r`) never
-finds one. Build the value in a local first, then assign it.
+`.px`, as `v.height()` does when it takes `v` by value. A test of
+whether the place is null, made in its own initializer, always finds a
+value: `label = .{ .text = t, .wrap = if (label) |l| l.wrap else null }`
+takes the branch with `label` null, and reads a `wrap` nothing has
+written, and a test of whether it holds an error (`if (r) |v| ... else
+|e| ...`, `r catch ...`, `try r`) never finds one. Build the value in a
+local first, then assign it.
 
 ```zig
 fn sorted(a: u32, b: u32) [2]u32 {
