@@ -90,6 +90,7 @@ const children = @import("children.zig");
 const escape = @import("escape.zig");
 const expect = @import("expect.zig");
 const ints = @import("ints.zig");
+const quoted = @import("quoted.zig");
 const report = @import("report.zig");
 const Finding = report.Finding;
 const syntax = @import("syntax.zig");
@@ -513,7 +514,7 @@ const Rule = struct {
 
     /// Starts on an assignment to `target_text`.
     fn begin(r: *Rule, target_text: []const u8) Allocator.Error!void {
-        r.target_text = target_text;
+        r.target_text = quoted.short(try r.arena.dupe(u8, target_text));
         r.reads_old = false;
         r.memory = .{};
         r.found.clearRetainingCapacity();
@@ -648,13 +649,18 @@ const Rule = struct {
     /// Adds a finding for `node`, which reads `s`.
     fn report(r: *Rule, node: Node.Index, s: Stored) Allocator.Error!void {
         const tree = r.tree;
+        // What is read is in the file once for each finding, and the other
+        // two may be as long as the file, for every `v.*` it has (#578).
+        const whole = try r.arena.print("{f}", .{s});
+        const stored = quoted.short(whole);
+        if (stored.len < whole.len) _ = r.arena.resize(whole, stored.len);
         try r.found.append(r.arena, .{
             .offset = tree.tokenStart(tree.firstToken(node)),
             .hint = if (s == .header) header_hint else hint,
             .detail = .{ .alias = .{
                 .read = tree.getNodeSource(node),
                 .target = r.target_text,
-                .stored = try r.arena.print("{f}", .{s}),
+                .stored = stored,
             } },
         });
     }
@@ -1230,6 +1236,14 @@ test "a function with more uses of its parameter than are looked at is taken to 
         const uses: [count][9]u8 = @splat(" + a.edge".*);
         try expectAliases(start ++ @as(*const [count * 9]u8, @ptrCast(&uses)) ++ "; }", expected);
     }
+}
+
+test "a long target, and what is stored in it, are cut in their middle (#578)" {
+    const name: [500]u8 = @splat('x');
+    try expectAliases(
+        "const S = union(enum) { a, b: u8 };\nfn f(v: *T) void { v." ++ name ++ " = S.a; v." ++ name ++ " = .{ .b = 1, .c = g(v.*) }; }",
+        "2:1053 v.* -> v." ++ name[0..195] ++ " ... " ++ name[0..197] ++ ", v." ++ name[0..195] ++ " ... " ++ name[0..195] ++ ".b\n",
+    );
 }
 
 test "an initializer in parentheses is written in place, as without them" {

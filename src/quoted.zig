@@ -13,7 +13,9 @@
 //! that ends the last line goes, and so does a comment, which would take
 //! the rest of the line with it. A string of `\\` lines, which cannot be
 //! written on one, becomes `...`. What is then still long is cut in its
-//! middle. Code written on one line is quoted as it is, however long.
+//! middle. Code written on one line is quoted as it is, but for what is
+//! longer than anyone writes: a finding for each of 4,000 targets that
+//! quotes them all printed 140 MB for a file of 70 KB (#578).
 
 const std = @import("std");
 
@@ -21,13 +23,18 @@ const std = @import("std");
 /// bytes: ninety-nine in a hundred quotes of code on one line are shorter.
 const longest = 100;
 
+/// The same for code written on one line: of 10,466 quotes in reports on
+/// public code, the longest is 394.
+const longest_line = 400;
+
 const cut_mark = " ... ";
 
 /// `text`, a message or a hint, on one line. Done in place, since it never
 /// grows: what is given back is the start of `text`.
 pub fn oneLine(text: []u8) []u8 {
-    if (std.mem.findScalar(u8, text, '\n') == null) return text;
-    var l: Line = .{ .text = text };
+    const several = std.mem.findScalar(u8, text, '\n') != null;
+    if (!several and text.len <= longest_line) return text;
+    var l: Line = .{ .text = text, .several = several };
     while (l.from < text.len) switch (text[l.from]) {
         '`' => l.quote(),
         '\n' => l.join(0),
@@ -36,9 +43,20 @@ pub fn oneLine(text: []u8) []u8 {
     return text[0..l.len];
 }
 
+/// `code` no longer than is quoted of one line, for a rule that names it in
+/// more findings than it is written in, and with no quote around it. Done
+/// in place, as `oneLine` is.
+pub fn short(code: []u8) []u8 {
+    var l: Line = .{ .text = code, .several = false, .len = code.len, .from = code.len };
+    l.cut(0, longest_line);
+    return code[0..l.len];
+}
+
 /// A text being put on one line, over itself.
 const Line = struct {
     text: []u8,
+    /// Whether it is over several lines as it is given.
+    several: bool,
     /// How much of `text` is the line so far.
     len: usize = 0,
     /// Where the rest of the text is still to be read, never before `len`.
@@ -55,21 +73,21 @@ const Line = struct {
             '/' => if (l.comment()) |end| {
                 l.from = end;
             } else l.keep(1),
-            '\\' => if (l.startsWith("\\\\")) l.lines() else l.keep(1),
+            '\\' => if (l.several and l.startsWith("\\\\")) l.lines() else l.keep(1),
             '\n' => {
                 broken = true;
                 l.join(start);
             },
             else => l.keep(1),
         };
-        if (broken) l.cut(start);
+        l.cut(start, if (broken) longest else longest_line);
         // The backtick that ends it, unless the text ended first.
         if (l.from < l.text.len) l.keep(1);
     }
 
     /// Moves the next `n` bytes to the line.
     fn keep(l: *Line, n: usize) void {
-        @memmove(l.text[l.len..][0..n], l.text[l.from..][0..n]);
+        if (l.len != l.from) @memmove(l.text[l.len..][0..n], l.text[l.from..][0..n]);
         l.len += n;
         l.from += n;
     }
@@ -111,11 +129,11 @@ const Line = struct {
     }
 
     /// Cuts the quote from `start` to the end of the line in its middle, at
-    /// spaces if there are any near, when it is longer than is quoted whole.
-    fn cut(l: *Line, start: usize) void {
+    /// spaces if there are any near, when it is longer than `most`.
+    fn cut(l: *Line, start: usize, most: usize) void {
         const code = l.text[start..l.len];
-        if (code.len <= longest) return;
-        const half = (longest - cut_mark.len) / 2;
+        if (code.len <= most) return;
+        const half = (most - cut_mark.len) / 2;
         const quarter = half / 2;
         var head = quarter + (std.mem.findScalarLast(u8, code[quarter..half], ' ') orelse half - quarter);
         while (head > 0 and isContinuation(code[head])) head -= 1;
@@ -222,7 +240,7 @@ test "text around the quotes, and quotes of what is no code" {
     try expectOneLine("`http://a`", "`http://a`");
 }
 
-test "long code is cut in its middle, and only if it was over several lines" {
+test "long code is cut in its middle, sooner if it was over several lines" {
     const argument = "a_name_of_twenty_two, ";
     const three = argument ++ argument ++ argument;
     const args = three ++ argument ++ argument ++ "a_name_of_twenty_two";
@@ -237,14 +255,34 @@ test "long code is cut in its middle, and only if it was over several lines" {
     try expectOneLine("`y " ++ e ++ e ++ " ... " ++ e ++ e ++ "é`", "`y\n" ++ e ++ e ++ e ++ e ++ e ++ e ++ "`");
 }
 
+test "code on one line is cut when it is longer than anyone writes (#578)" {
+    const x: [longest_line + 1]u8 = @splat('x');
+    // As long as is quoted whole, in a text that is longer, and a byte more.
+    try expectOneLine("is `" ++ x[1..] ++ "` read", "is `" ++ x[1..] ++ "` read");
+    try expectOneLine("is `" ++ x[0..197] ++ " ... " ++ x[0..197] ++ "` read", "is `" ++ x ++ "` read");
+    var code = x;
+    try std.testing.expectEqualStrings(x[0..197] ++ " ... " ++ x[0..197], short(&code));
+    try std.testing.expectEqualStrings(x[0..12], short(code[0..12]));
+    // Each quote by itself, and what is around them not at all.
+    try expectOneLine(&x ++ " `" ++ x[0..300] ++ "` `" ++ x[0..300] ++ "`", &x ++ " `" ++ x[0..300] ++ "` `" ++ x[0..300] ++ "`");
+    // A line of a string that is not over several is no more than it says.
+    try expectOneLine("`f(\\\\a)` " ++ x, "`f(\\\\a)` " ++ x);
+}
+
 test "any bytes: one line, no longer than they were" {
     var random: std.Random.DefaultPrng = .init(507);
     const bytes = "`\n\n,()[]{}\"'\\\\/ /a.\xc3\xa9";
-    var buffer: [400]u8 = undefined;
+    var buffer: [1000]u8 = undefined;
+    var before: [buffer.len]u8 = undefined;
     for (0..20_000) |_| {
         const text = buffer[0..random.random().uintLessThan(u16, buffer.len)];
-        for (text) |*byte| byte.* = bytes[random.random().uintLessThan(u8, bytes.len)];
+        // Half of them have no line break to begin with.
+        const some = bytes[if (random.random().boolean()) 3 else 0..];
+        for (text) |*byte| byte.* = some[random.random().uintLessThan(u8, @intCast(some.len))];
+        @memcpy(before[0..text.len], text);
+        const several = std.mem.findScalar(u8, text, '\n') != null;
         const line = oneLine(text);
+        if (!several and text.len <= longest_line) try std.testing.expectEqualStrings(before[0..text.len], line);
         try std.testing.expect(line.len <= text.len);
         // Only a text that has none is given back with a line break.
         try std.testing.expectEqual(null, std.mem.findScalar(u8, line, '\n'));
