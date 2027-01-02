@@ -14,7 +14,7 @@ const quoted = @import("quoted.zig");
 
 /// Every rule, by the one lowercase word that names it in reports and in
 /// allow comments.
-pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot, unseen, shallow, mixed, untested, unequal, digits, backward, lost, seeded, overrun };
+pub const Rule = enum { escape, alias, cancel, fit, refill, owner, kept, torn, twice, sweep, unlock, wipe, freed, grow, copy, flush, cached, unrun, leak, hoard, positional, race, wrap, narrow, counter, opath, tail, buckets, handed, hollow, remainder, parsed, orphan, nameless, gone, capped, lenient, unclosed, stale, unset, skipped, moot, unseen, shallow, mixed, untested, unequal, digits, backward, lost, seeded, overrun, shifted };
 
 /// Where a value made on the stack leaves the function that made it, or,
 /// for `outer_local` and `branch_local`, the turn of the loop or the
@@ -113,6 +113,7 @@ pub const Finding = struct {
         lost: Lost,
         seeded: Seeded,
         overrun: Overrun,
+        shifted: Shifted,
         allow: Allow,
     };
 
@@ -817,6 +818,13 @@ pub const Finding = struct {
         c: []const u8,
     };
 
+    pub const Shifted = struct {
+        /// The shift as Zig groups it: `(a - b) >> n`.
+        zig: []const u8,
+        /// The operator before it: `-`, `-%` or `-|`.
+        minus: []const u8,
+    };
+
     pub const Untested = struct {
         /// The optional the `if` unwraps, as written: `before`.
         optional: []const u8,
@@ -972,6 +980,7 @@ pub const Finding = struct {
             .lost => .lost,
             .seeded => .seeded,
             .overrun => .overrun,
+            .shifted => .shifted,
             .allow => null,
         };
     }
@@ -1208,14 +1217,20 @@ fn writeMessage(w: *Writer, finding: Finding) Writer.Error!void {
         .seeded => |s| try writeSeeded(w, s),
         .overrun => |o| try writeOverrun(w, o),
         .mixed => |m| try w.print("Zig groups this as `{s}`: `&`, `^` and `|` share one precedence, left to right, where C, Rust and Python bind `&` tighter than `^` and `^` tighter than `|`, and read `{s}`", .{ m.zig, m.c }),
+        .shifted => |s| try w.print("Zig groups this as `{s}`: a shift binds looser than `{s}`, so it takes the whole difference, where a division, or a shift in Go or Swift, takes only what is beside it", .{ s.zig, s.minus }),
         .remainder => |r| try w.print("`{s}` is `@mod({s}, {s})` by hand, and its product overflows for `{s}` near its type's minimum, where `@mod` gives the answer: a panic in Debug and ReleaseSafe, undefined behavior in ReleaseFast", .{ r.expression, r.dividend, r.divisor, r.dividend }),
-        .allow => |a| switch (a) {
-            .stale => |r| try w.print("suppresses nothing: no {t} finding on the line below it", .{r}),
-            .unknown_rule => |name| try w.print("no rule named '{s}' (rules: {s})", .{ name, rule_names }),
-            .no_rule => try w.writeAll("names no rule, so it suppresses nothing"),
-            .no_reason => try w.writeAll("gives no reason, so it suppresses nothing"),
-            .trailing => try w.writeAll("applies to the line below it, not its own line"),
-        },
+        .allow => |a| try writeAllow(w, a),
+    }
+}
+
+/// An allow comment's message: why it suppresses nothing.
+fn writeAllow(w: *Writer, allow: Finding.Allow) Writer.Error!void {
+    switch (allow) {
+        .stale => |r| try w.print("suppresses nothing: no {t} finding on the line below it", .{r}),
+        .unknown_rule => |name| try w.print("no rule named '{s}' (rules: {s})", .{ name, rule_names }),
+        .no_rule => try w.writeAll("names no rule, so it suppresses nothing"),
+        .no_reason => try w.writeAll("gives no reason, so it suppresses nothing"),
+        .trailing => try w.writeAll("applies to the line below it, not its own line"),
     }
 }
 

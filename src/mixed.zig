@@ -32,6 +32,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
 const expect = @import("expect.zig");
+const quoted = @import("quoted.zig");
 const report = @import("report.zig");
 const Types = @import("types.zig").Types;
 const Finding = report.Finding;
@@ -163,19 +164,10 @@ const Chain = struct {
         try w.print(" {s} ", .{chain.tree.tokenSlice(chain.tree.nodeMainToken(chain.operators.items[k]))});
     }
 
-    /// Writes an operand as it is in the source, or `...` for one too long
-    /// to read in a message, or on more than one line. That also keeps what
-    /// is written of a chain in an operand of a chain, and so on down, from
-    /// growing with the depth.
     fn writeOperand(chain: Chain, w: *Writer, k: usize) Writer.Error!void {
-        const text = chain.tree.getNodeSource(chain.operands.items[k]);
-        const shown = text.len <= max_operand and std.mem.findScalar(u8, text, '\n') == null;
-        try w.writeAll(if (shown) text else "...");
+        try w.writeAll(quoted.operand(chain.tree.getNodeSource(chain.operands.items[k])));
     }
 };
-
-/// The longest operand quoted whole, in bytes.
-const max_operand = 60;
 
 /// Runs the rule over `source` and compares one line per finding,
 /// `line:col as Zig groups it / as C does`, in source order.
