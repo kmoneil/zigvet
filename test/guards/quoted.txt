@@ -43,12 +43,24 @@ file src/quoted.zig
 +        if (line[i] == '\\') i += 0;
 
 == code written on one line is not cut
--        if (broken) l.cut(start);
-+        if (broken or l.len > start) l.cut(start);
+-        l.cut(start, if (broken) longest else longest_line);
++        l.cut(start, longest);
+
+== unless it is longer than anyone writes
+-        l.cut(start, if (broken) longest else longest_line);
++        if (broken) l.cut(start, longest);
+
+== a text on one line that is long is looked at
+-    if (!several and text.len <= longest_line) return text;
++    if (!several) return text;
+
+== and a line of a string in it is no string of lines
+-            '\\' => if (l.several and l.startsWith("\\\\")) l.lines() else l.keep(1),
++            '\\' => if (l.startsWith("\\\\")) l.lines() else l.keep(1),
 
 == code no longer than is quoted whole is not cut
--        if (code.len <= longest) return;
-+        if (code.len < longest) return;
+-        if (code.len <= most) return;
++        if (code.len < most) return;
 
 == no character is cut in two, before the mark
 -        while (head > 0 and isContinuation(code[head])) head -= 1;
