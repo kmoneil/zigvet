@@ -6,8 +6,8 @@
 file src/overrun.zig
 
 == not in a file at its top, where comptime moves it
--        if (!cast.overruns(t) or t.bodyAround(node) == null) continue;
-+        if (!cast.overruns(t)) continue;
+-        if (t.bodyAround(node) == null) continue;
++        if (false and t.bodyAround(node) == null) continue;
 
 == not in a GPU's code
 -            if (isForGpu(tree)) return;
@@ -78,14 +78,14 @@ file src/overrun.zig
 +        if (false and !value and !syntax.lastNameIs(tree, full.ast.fn_expr, "bytesAsValue")) return null;
 
 == memory that is a vector's own, or is not shown
--            return .{ .size = numberSize(t, type_expr) orelse return null, .count = 1 };
-+            return .{ .size = numberSize(t, type_expr) orelse 1, .count = 1 };
+-            return .{ .size = null, .count = 1, .vector = Vector.of(t, type_expr) orelse return null };
++            return .{ .size = 1, .count = 1, .vector = null };
 
-== a slice of vectors is their own
+== a slice of what is neither numbers nor vectors
 -        const each = at(t, of, 0) orelse return null;
--        return .{ .size = each.size, .count = each.times(count) };
+-        return each.with(each.times(count));
 +        const each = at(t, of, 0) orelse return .{ .size = null, .count = count };
-+        return .{ .size = each.size, .count = each.times(count) };
++        return each.with(each.times(count));
 
 == a slice of what is not shown, unless it is as long as the vector
 -        return if (count > 1 and (count == v.lanes or count == v.held)) .{ .of = v.held } else null;
@@ -104,20 +104,20 @@ file src/overrun.zig
 +        return if (count > 1 and (count == v.lanes)) .{ .of = v.held } else null;
 
 == less is left past the start
--                return .{ .size = memory.size, .count = null };
-+                return .{ .size = memory.size, .count = memory.count };
+-                return memory.with(null);
++                return memory;
 
 == what comes after an element of an array
--        return .{ .size = each.size, .count = each.times(leftOf(t, indexed, index)) };
-+        return .{ .size = each.size, .count = each.times(if (leftOf(t, indexed, index) != null) 1 else null) };
+-        var memory = each.with(each.times(leftOf(t, indexed, index)));
++        var memory = each.with(each.times(if (leftOf(t, indexed, index) != null) 1 else null));
 
 == less of it is left there
 -    return std.math.sub(u64, count, ints.constant(t, index, 0) orelse return null) catch null;
 +    return std.math.sub(u64, count, 0 * (ints.constant(t, index, 0) orelse return null)) catch null;
 
 == a pointer to many says not how many
--        return if (full.size == .one) each else .{ .size = each.size, .count = null };
-+        return if (full.size == .one) each else .{ .size = each.size, .count = 1 << 20 };
+-        return if (full.size == .one) each else each.with(null);
++        return if (full.size == .one) each else each.with(1 << 20);
 
 == numbers through a name
 -    const n = meant(t, type_expr);
@@ -150,3 +150,69 @@ file src/overrun.zig
 == what a function returns
 -    if (tree.nodeTag(parent) == .@"return") return types.returned(tree, t.enclosingFn(parent) orelse return null);
 +    if (false and tree.nodeTag(parent) == .@"return") return types.returned(tree, t.enclosingFn(parent) orelse return null);
+
+# The other way round, vectors taken for their numbers (#572).
+
+file src/overrun.zig
+
+== memory that is vectors' own is right for a pointer to one
+-        if (memory.vector != null) return false;
++        if (false and memory.vector != null) return false;
+
+file src/apart.zig
+
+== vectors with no padding, and no size that overflows
+-        if (!isPadded(vector)) return null;
++        if (vector.held == 0 or vector.held > 4096) return null;
+
+== padding under LLVM alone
+-    return v.held != v.moved() or v.held != v.step();
++    return v.held != v.moved();
+
+== one element's address
+-        if (row) |r| if (memory.indexed or memory.count == 1 or !r.takesPadding(memory, vector)) return null;
++        if (row) |r| if (memory.count == 1 or !r.takesPadding(memory, vector)) return null;
+
+== one vector's own numbers
+-        if (row) |r| if (memory.indexed or memory.count == 1 or !r.takesPadding(memory, vector)) return null;
++        if (row) |r| if (memory.indexed or !r.takesPadding(memory, vector)) return null;
+
+== an array that ends within the first vector
+-            if (all <= v.held) return false;
++            if (false and all <= v.held) return false;
+
+== an array that counts LLVM's padding
+-            if (v.step() != v.held and all == memory.times(v.step())) return false;
++            if (false and v.step() != v.held and all == memory.times(v.step())) return false;
+
+== and not one of the numbers alone
+-            if (v.step() != v.held and all == memory.times(v.step())) return false;
++            if (all == memory.times(v.step())) return false;
+
+== bytes that nothing is shown to take
+-        if (row.size == 1 and v.held != v.lanes) return false;
++        if (false and row.size == 1 and v.held != v.lanes) return false;
+
+== an array as long as the vector with its padding
+-        return v.step() != v.moved() or row.size % v.step() != 0;
++        return v.step() != v.moved() or row.size % v.step() != 0 or true;
+
+== the same where only LLVM's are as long
+-        return v.step() != v.moved() or row.size % v.step() != 0;
++        return row.size % v.step() != 0;
+
+== a memset fills the padding too
+-        if (syntax.isBuiltin(tree, parent, "@memset") and tree.builtinCallParams(&buffer, parent).?[0] == whole) return null;
++        if (false and syntax.isBuiltin(tree, parent, "@memset") and tree.builtinCallParams(&buffer, parent).?[0] == whole) return null;
+
+== bytes taken back as vectors
+-    return if (element.vector == null) name else null;
++    return if (element.vector == null or true) name else null;
+
+== what takes bytes as they lie
+-    if (receivers.has(name)) return name;
++    if (receivers.has(name) or true) return name;
+
+== a type given to the cast
+-        if (!syntax.isBuiltin(t.tree, parent, "@as")) break;
++        if (true or !syntax.isBuiltin(t.tree, parent, "@as")) break;

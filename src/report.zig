@@ -149,7 +149,13 @@ pub const Finding = struct {
         others: usize,
     };
 
-    pub const Overrun = struct {
+    pub const Overrun = union(enum) {
+        vector: ToVector,
+        numbers: OfVectors,
+    };
+
+    /// A few bytes taken for a vector.
+    pub const ToVector = struct {
         /// `@ptrCast(dst[0..8])`
         cast: []const u8,
         /// `@Vector(8, u8)`
@@ -169,6 +175,23 @@ pub const Finding = struct {
             /// A pointer to many of them, or a slice.
             steps,
         };
+    };
+
+    /// Vectors with padding taken for their numbers.
+    pub const OfVectors = struct {
+        /// `@ptrCast(points)`
+        cast: []const u8,
+        /// `@Vector(2, f32)`
+        vector: []const u8,
+        /// The bytes a vector's lanes hold.
+        held: u64,
+        /// Those from one to the next, to LLVM and to Zig's own x86_64
+        /// backend.
+        apart: u64,
+        apart_own: u64,
+        /// What their bytes are given to, `writeAll`; null for a pointer to
+        /// their numbers.
+        to: ?[]const u8,
     };
 
     pub const Lost = struct {
@@ -1265,8 +1288,16 @@ fn writeSeeded(w: *Writer, s: Finding.Seeded) Writer.Error!void {
     try w.writeAll(": 8 bytes from the generator on a 64-bit target and 4 on a 32-bit one, such as wasm32, where the same seed then gives other data");
 }
 
+/// overrun's message, for either way round.
+fn writeOverrun(w: *Writer, overrun: Finding.Overrun) Writer.Error!void {
+    switch (overrun) {
+        .vector => |o| try writeToVector(w, o),
+        .numbers => |o| try writeApart(w, o),
+    }
+}
+
 /// overrun's message: what is moved for the vector, and what that does.
-fn writeOverrun(w: *Writer, o: Finding.Overrun) Writer.Error!void {
+fn writeToVector(w: *Writer, o: Finding.ToVector) Writer.Error!void {
     const plural = if (o.held == 1) "" else "s";
     const past = o.moved - o.held;
     const them = if (o.held == 1) "it" else "them";
@@ -1278,6 +1309,22 @@ fn writeOverrun(w: *Writer, o: Finding.Overrun) Writer.Error!void {
         try w.writeAll(" where a mapping ends");
     }
     try w.writeAll(", while LLVM's, in every release mode and on aarch64, is right");
+}
+
+/// overrun's other message: how much padding there is after each vector,
+/// and what it gets into.
+fn writeApart(w: *Writer, o: Finding.OfVectors) Writer.Error!void {
+    try w.print("`{s}` ", .{o.cast});
+    if (o.to) |to| try w.print("gives `{s}` the bytes of `{s}`", .{ to, o.vector }) else try w.print("takes vectors, `{s}`, for their numbers alone", .{o.vector});
+    const then = if (o.to == null) "is among the numbers" else "goes along";
+    const padding = o.apart - o.held;
+    const own = o.apart_own - o.held;
+    if (padding == 0) {
+        return w.print(", and to Zig's own x86_64 backend, the Debug default on x86_64 Linux, the {d} byte{s} of each have {d} of padding after them, which {s} there, while LLVM, in every release mode and on aarch64, adds none", .{ o.held, if (o.held == 1) "" else "s", own, then });
+    }
+    try w.print(", and the {d} bytes of each have {d} of padding after them", .{ o.held, padding });
+    if (own != padding) try w.print(", or {d} to Zig's own x86_64 backend", .{own});
+    try w.print(", which {s}", .{then});
 }
 
 /// lost's message: what goes without what, and who could have been told.
