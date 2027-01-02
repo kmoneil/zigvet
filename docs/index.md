@@ -103,7 +103,8 @@ page shows them all with what goes wrong.
   [counter](rules/counter.md), [remainder](rules/remainder.md),
   [parsed](rules/parsed.md), [digits](rules/digits.md),
   [backward](rules/backward.md), [capped](rules/capped.md),
-  [moot](rules/moot.md), [mixed](rules/mixed.md)
+  [moot](rules/moot.md), [mixed](rules/mixed.md),
+  [shifted](rules/shifted.md)
 - **Portability:** [opath](rules/opath.md), [tail](rules/tail.md),
   [overrun](rules/overrun.md), [seeded](rules/seeded.md)
 - **Builds and tests:** [cached](rules/cached.md), [unrun](rules/unrun.md),

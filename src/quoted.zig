@@ -52,6 +52,18 @@ pub fn short(code: []u8) []u8 {
     return code[0..l.len];
 }
 
+/// The longest operand quoted whole, in bytes.
+const longest_operand = 60;
+
+/// `code`, an operand, for a message that writes its operator again with
+/// other parentheses, or `...` for one too long to read there, or on more
+/// than one line. That also keeps what is written of an expression in an
+/// operand of another, and so on down, from growing with the depth.
+pub fn operand(code: []const u8) []const u8 {
+    const whole = code.len <= longest_operand and std.mem.findScalar(u8, code, '\n') == null;
+    return if (whole) code else "...";
+}
+
 /// A text being put on one line, over itself.
 const Line = struct {
     text: []u8,

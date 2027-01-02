@@ -1,0 +1,16 @@
+# shifted's guards (#583): each what keeps a report out, and the edit that
+# takes it away. Run with scripts/guardcheck.sh; with any one of them
+# gone, a test must fail.
+file src/shifted.zig
+
+== a sum, which code that means it whole does shift
+-        .sub, .sub_wrap, .sub_sat => true,
++        .sub, .sub_wrap, .sub_sat, .add => true,
+
+== a literal shifted right would have been written shifted
+-        if (tree.nodeTag(shift) == .shr and isLiteral(tree.nodeTag(taken))) continue;
++        if (false and tree.nodeTag(shift) == .shr and isLiteral(tree.nodeTag(taken))) continue;
+
+== one shifted left may be a bit
+-        if (tree.nodeTag(shift) == .shr and isLiteral(tree.nodeTag(taken))) continue;
++        if (isLiteral(tree.nodeTag(taken))) continue;

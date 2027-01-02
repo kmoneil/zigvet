@@ -109,7 +109,8 @@ tested: the first trips its rule, and the fix reports nothing.
 - capped: `@min(x, 11) * 2` overflows the `u4` it gives, and
   `@max(signed, 0) - 1` an unsigned type.
 - moot: `x -| 1` after `assert(x != 0)`, which wraps in ReleaseFast.
-- mixed: `a | b & c`, which Zig groups as `(a | b) & c`.
+- mixed: `a | b & c` is `(a | b) & c`.
+- shifted: `a - b >> n` is `(a - b) >> n`.
 - lenient: a Content-Length read with `parseInt`, which takes `+5`.
 - unseen: `@hasDecl`, or `std.json`, asks for what is not `pub`.
 - opath: a directory opened without `.iterate = true`, then listed,
@@ -1549,6 +1550,34 @@ reported.
 /// The last byte of a character's UTF-8 form.
 fn continuation(c: u21) u8 {
     return @intCast(0x80 | (c & 0x3f));
+}
+```
+
+### shifted
+
+A difference that is the left operand of a shift, with no parentheses. A
+shift binds looser than `-`, so `a - b >> 10` is `(a - b) >> 10`, where
+`a - b / 1024` is `a - (b / 1024)`. Neither the compiler nor `zig fmt`
+says so, and the number that comes out can be believed.
+
+```zig
+/// Milliseconds there and back, less the time at the server, which comes
+/// in units of 1/1024 ms.
+fn trip(total: u64, server: u64) u64 {
+    return total -| server >> 10;
+}
+```
+
+Write the parentheses. Work out which grouping the code needs before
+picking one: the shift of the one operand is most often meant, but the
+other is what the code has done so far. A sum is not reported, nor
+`n - 1 >> 3`, which can only mean the whole.
+
+```zig
+/// Milliseconds there and back, less the time at the server, which comes
+/// in units of 1/1024 ms.
+fn trip(total: u64, server: u64) u64 {
+    return total -| (server >> 10);
 }
 ```
 
